@@ -18,10 +18,17 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"time"
+
 	"errors"
+
 	"maps"
+
 	"slices"
+
 	"strings"
+
 	"testing"
 
 	platformcommon "github.com/opendatahub-io/odh-platform-utilities/api/common"
@@ -1033,8 +1040,39 @@ func persesDatasourceUnstructuredWithPlugin(t *testing.T, name, namespace string
 	return u
 }
 
-func markOperatorManagedPersesDatasource(ds *unstructured.Unstructured) {
+func markOperatorManagedPersesDatasource(m *v1alpha1.Monitoring, ds *unstructured.Unstructured) {
+
+	controller := true
 	ds.SetLabels(map[string]string{"platform.opendatahub.io/part-of": monitoringPartOf})
+
+	ds.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: v1alpha1.GroupVersion.String(),
+		Kind:       "Monitoring",
+		Name:       m.Name,
+		UID:        m.UID,
+		Controller: &controller,
+	}})
+}
+
+// monitoringWithUID gives the Monitoring CR a UID so ownership checks and the
+// fake-client Update of pending bookkeeping both work.
+func monitoringWithUID(m *v1alpha1.Monitoring) *v1alpha1.Monitoring {
+	m.UID = "monitoring-uid"
+	return m
+}
+
+func withPersesDemotionPending(t *testing.T, m *v1alpha1.Monitoring, entries ...persesDemotionPendingEntry) {
+	t.Helper()
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatalf("marshal pending entries: %v", err)
+	}
+	annotations := m.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[persesDemotionPendingAnnotation] = string(raw)
+	m.SetAnnotations(annotations)
 }
 
 func setPersesDatasourceAvailable(t *testing.T, ds *unstructured.Unstructured, observedGeneration int64) {
@@ -1058,87 +1096,74 @@ func TestDeployPersesPrometheusIntegration_DemotesThenWaitsBeforePromote(t *test
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	// Pre-upgrade: operator-managed cluster Prometheus was the Perses default.
+
 	oldDefault := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", true)
-	markOperatorManagedPersesDatasource(oldDefault)
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(oldDefault).Build()
+
+	markOperatorManagedPersesDatasource(m, oldDefault)
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, oldDefault).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
+
 	var sources []rendertemplate.TemplateSource
+
 	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+
 	if err != nil {
+
 		t.Fatalf("unexpected error: %v", err)
+
 	}
+
 	if !withheld {
+
 		t.Fatal("demotion wait must withhold Perses Prometheus templates from GC")
+
 	}
+
 	if len(sources) != 0 {
+
 		t.Fatalf("must not promote in the same reconcile as demotion Update, got %d sources", len(sources))
+
 	}
+
 	c := findCondition(m, conditions.ConditionPersesPrometheusDataSourceAvailable)
+
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != persesDemotionPendingReason {
+
 		t.Fatalf("expected WaitingForPersesDemotion, got %#v", c)
+
 	}
 
 	got := &unstructured.Unstructured{}
+
 	got.SetGroupVersionKind(gvk.PersesDatasourceV1Alpha2)
+
 	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(oldDefault), got); err != nil {
+
 		t.Fatalf("get demoted datasource: %v", err)
+
 	}
+
 	isDefault, found, err := unstructured.NestedBool(got.Object, "spec", "config", "default")
+
 	if err != nil || !found || isDefault {
+
 		t.Fatalf("old cluster default must be demoted: found=%v default=%v err=%v", found, isDefault, err)
+
 	}
-	if got.GetAnnotations()[persesPrometheusDemotionGenerationAnnotation] != persesPrometheusDemotionPendingMarker {
-		t.Fatalf("demotion must stamp pending marker atomically, got %q",
-			got.GetAnnotations()[persesPrometheusDemotionGenerationAnnotation])
-	}
-}
 
-func TestDeployPersesPrometheusIntegration_DemotionAndPendingMarkerAtomic(t *testing.T) {
-	t.Parallel()
-
-	s := newActionsTestScheme(t)
-	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
-
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
-	m.Spec.Namespace = "opendatahub"
-	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
-
-	oldDefault := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", true)
-	markOperatorManagedPersesDatasource(oldDefault)
-
-	var updates int
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(oldDefault).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				updates++
-				u, ok := obj.(*unstructured.Unstructured)
-				if !ok {
-					t.Fatalf("expected unstructured update, got %T", obj)
-				}
-				isDefault, found, err := unstructured.NestedBool(u.Object, "spec", "config", "default")
-				if err != nil || !found || isDefault {
-					t.Fatalf("atomic demotion update must clear default: found=%v default=%v err=%v", found, isDefault, err)
-				}
-				if u.GetAnnotations()[persesPrometheusDemotionGenerationAnnotation] != persesPrometheusDemotionPendingMarker {
-					t.Fatal("atomic demotion update must include pending marker in the same write")
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		}).Build()
-
-	cm := conditions.NewConditionsManager(m, m.Generation)
-	var sources []rendertemplate.TemplateSource
-	if _, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if updates != 1 {
-		t.Fatalf("demotion + pending marker must be one Update, got %d", updates)
+	// Pending state is recorded on the Monitoring CR, not on the datasource.
+	pending := loadPersesDemotionPendingEntries(m)
+	if len(pending) != 1 || pending[0].Name != persesClusterPrometheusDatasourceName || pending[0].Generation != 1 {
+		t.Fatalf("demotion must record pending entry on Monitoring CR, got %#v", pending)
 	}
 }
 
@@ -1148,37 +1173,53 @@ func TestDeployPersesPrometheusIntegration_PromotesAfterPersesReconcilesDemotion
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	// Later reconcile: demotion already persisted; Perses Available covers generation.
+
 	demoted := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
-	markOperatorManagedPersesDatasource(demoted)
+
+	markOperatorManagedPersesDatasource(m, demoted)
+
 	demoted.SetGeneration(2)
-	demoted.SetAnnotations(map[string]string{persesPrometheusDemotionGenerationAnnotation: persesPrometheusDemotionPendingMarker})
+
 	setPersesDatasourceAvailable(t, demoted, 2)
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(demoted).Build()
+
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: persesClusterPrometheusDatasourceName, Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, demoted).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
+
 	var sources []rendertemplate.TemplateSource
+
 	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+
 	if err != nil {
+
 		t.Fatalf("unexpected error: %v", err)
+
 	}
+
 	if withheld {
+
 		t.Fatal("synced demotion must not withhold templates")
+
 	}
+
 	if len(sources) != 3 {
+
 		t.Fatalf("expected templates after Perses demotion sync, got %d", len(sources))
+
 	}
-	got := &unstructured.Unstructured{}
-	got.SetGroupVersionKind(gvk.PersesDatasourceV1Alpha2)
-	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(demoted), got); err != nil {
-		t.Fatalf("get synced datasource: %v", err)
-	}
-	if got.GetAnnotations()[persesPrometheusDemotionGenerationAnnotation] != "" {
-		t.Fatal("demotion annotation must be cleared after Perses sync")
+
+	if pending := loadPersesDemotionPendingEntries(m); len(pending) != 0 {
+		t.Fatalf("pending entry must be cleared after Perses sync, got %#v", pending)
 	}
 }
 
@@ -1188,17 +1229,26 @@ func TestDeployPersesPrometheusIntegration_WaitsWhenPersesObservedGenerationStal
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	// Spec demotion landed, but Perses status still observes the pre-demotion generation.
+
 	stale := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
-	markOperatorManagedPersesDatasource(stale)
+
+	markOperatorManagedPersesDatasource(m, stale)
+
 	stale.SetGeneration(2)
-	stale.SetAnnotations(map[string]string{persesPrometheusDemotionGenerationAnnotation: persesPrometheusDemotionPendingMarker})
+
 	setPersesDatasourceAvailable(t, stale, 1)
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(stale).Build()
+
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: persesClusterPrometheusDatasourceName, Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, stale).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
 	var sources []rendertemplate.TemplateSource
@@ -1224,16 +1274,66 @@ func TestDeployPersesPrometheusIntegration_WaitsWhenAvailableLacksObservedGenera
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
+	m.Spec.Namespace = "opendatahub"
+
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	pendingDS := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
+
+	markOperatorManagedPersesDatasource(m, pendingDS)
+
+	pendingDS.SetGeneration(2)
+
+	setPersesDatasourceAvailable(t, pendingDS, 0) // Available=True but no observedGeneration
+
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: persesClusterPrometheusDatasourceName, Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, pendingDS).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+
+	var sources []rendertemplate.TemplateSource
+
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+
+	if err != nil {
+
+		t.Fatalf("unexpected error: %v", err)
+
+	}
+
+	if !withheld || len(sources) != 0 {
+
+		t.Fatalf("missing observedGeneration must withhold promote until settle, withheld=%v sources=%d", withheld, len(sources))
+	}
+}
+
+// Perses Operator v0.5.0/v0.6.1 never reports observedGeneration; the settle
+// delay from the recorded demotion time is the only available sync signal.
+func TestDeployPersesPrometheusIntegration_PromotesAfterSettleWhenAvailableLacksObservedGeneration(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
 	m.Spec.Namespace = "opendatahub"
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
-	pending := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
-	markOperatorManagedPersesDatasource(pending)
-	pending.SetGeneration(2)
-	pending.SetAnnotations(map[string]string{persesPrometheusDemotionGenerationAnnotation: persesPrometheusDemotionPendingMarker})
-	setPersesDatasourceAvailable(t, pending, 0) // Available=True but no observedGeneration
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(pending).Build()
+	settled := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
+	markOperatorManagedPersesDatasource(m, settled)
+	settled.SetGeneration(2)
+	setPersesDatasourceAvailable(t, settled, 0) // no observedGeneration
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name:       persesClusterPrometheusDatasourceName,
+		Generation: 1,
+		Since:      metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - time.Minute)},
+		ClearedAt:  &metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - 30*time.Second)},
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, settled).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
 	var sources []rendertemplate.TemplateSource
@@ -1241,9 +1341,11 @@ func TestDeployPersesPrometheusIntegration_WaitsWhenAvailableLacksObservedGenera
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !withheld || len(sources) != 0 {
-		t.Fatalf("missing observedGeneration must withhold promote, withheld=%v sources=%d", withheld, len(sources))
+	if withheld || len(sources) != 3 {
+		t.Fatalf("settled demotion must promote, withheld=%v sources=%d", withheld, len(sources))
+
 	}
+
 }
 
 func TestDeployPersesPrometheusIntegration_PromotesWhenNonDefaultHasUnrelatedUnavailable(t *testing.T) {
@@ -1252,13 +1354,17 @@ func TestDeployPersesPrometheusIntegration_PromotesWhenNonDefaultHasUnrelatedUna
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	// Already non-default, never demoted by us, Available=False for unrelated reasons.
+
 	broken := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
-	markOperatorManagedPersesDatasource(broken)
+
+	markOperatorManagedPersesDatasource(m, broken)
 	broken.SetGeneration(3)
 	if err := unstructured.SetNestedSlice(broken.Object, []any{
 		map[string]any{
@@ -1288,30 +1394,58 @@ func TestDeployPersesPrometheusIntegration_DemotionFailureBlocksPromote(t *testi
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	oldDefault := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", true)
-	markOperatorManagedPersesDatasource(oldDefault)
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(oldDefault).
+
+	markOperatorManagedPersesDatasource(m, oldDefault)
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, oldDefault).
 		WithInterceptorFuncs(interceptor.Funcs{
-			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
-				return errors.New("simulated API failure demoting default")
+
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+
+				if _, ok := obj.(*unstructured.Unstructured); ok {
+					return errors.New("simulated API failure demoting default")
+
+				}
+				return c.Update(ctx, obj, opts...)
+
 			},
 		}).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
+
 	var sources []rendertemplate.TemplateSource
+
 	_, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+
 	if err == nil {
+
 		t.Fatal("expected demotion failure to block promote")
+
 	}
+
 	if !strings.Contains(err.Error(), "demoting PersesDatasource") {
+
 		t.Fatalf("unexpected error: %v", err)
+
 	}
+
 	if len(sources) != 0 {
-		t.Fatalf("must not enqueue DS templates while foreign default demotion fails, got %d", len(sources))
+
+		t.Fatalf("must not enqueue DS templates while foreign default demotion fails, got %d sources", len(sources))
+
+	}
+
+	// Fail closed: the pending entry is recorded before the demotion write, so
+	// promotion cannot race a retried demotion.
+	if pending := loadPersesDemotionPendingEntries(m); len(pending) != 1 {
+		t.Fatalf("pending entry must survive demotion failure, got %#v", pending)
 	}
 }
 
@@ -1321,13 +1455,17 @@ func TestDeployPersesPrometheusIntegration_LeavesDesiredDefaultAlone(t *testing.
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	dsDefault := persesDatasourceUnstructured(t, persesDataSciencePrometheusDatasourceName, "opendatahub", true)
+
 	cluster := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", false)
-	markOperatorManagedPersesDatasource(cluster)
+
+	markOperatorManagedPersesDatasource(m, cluster)
 	setPersesDatasourceAvailable(t, cluster, 1)
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(dsDefault, cluster).Build()
 
@@ -1354,14 +1492,19 @@ func TestDeployPersesPrometheusIntegration_PreservesNonPrometheusDefault(t *test
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	oldPromDefault := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", true)
-	markOperatorManagedPersesDatasource(oldPromDefault)
+
+	markOperatorManagedPersesDatasource(m, oldPromDefault)
+
 	tempoDefault := persesDatasourceUnstructuredWithPlugin(t, PersesTempoDatasourceName, "opendatahub", true, "TempoDatasource")
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(oldPromDefault, tempoDefault).Build()
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, oldPromDefault, tempoDefault).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
 	var sources []rendertemplate.TemplateSource
@@ -1396,12 +1539,15 @@ func TestDeployPersesPrometheusIntegration_DoesNotMutateUserManagedDefault(t *te
 	s := newActionsTestScheme(t)
 	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
 
-	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+
 	m.Spec.Namespace = "opendatahub"
+
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 
 	userDefault := persesDatasourceUnstructured(t, "team-custom-prometheus", "opendatahub", true)
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(userDefault).Build()
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, userDefault).Build()
 
 	cm := conditions.NewConditionsManager(m, m.Generation)
 	var sources []rendertemplate.TemplateSource
@@ -1429,8 +1575,265 @@ func TestDeployPersesPrometheusIntegration_DoesNotMutateUserManagedDefault(t *te
 		t.Fatalf("get user datasource: %v", err)
 	}
 	isDefault, found, err := unstructured.NestedBool(got.Object, "spec", "config", "default")
+
 	if err != nil || !found || !isDefault {
+
 		t.Fatalf("user-managed default must be left untouched: found=%v default=%v err=%v", found, isDefault, err)
+
+	}
+
+	// The conflict is tracked (read-only, on the Monitoring CR) so its clear is awaited.
+	pending := loadPersesDemotionPendingEntries(m)
+	if len(pending) != 1 || pending[0].Name != "team-custom-prometheus" {
+		t.Fatalf("user conflict must be tracked as pending on Monitoring CR, got %#v", pending)
+	}
+}
+
+// Once the user clears a conflicting default, promotion still waits for Perses
+// to process the clear (a skip-immediately gate is a stale-default race).
+func TestDeployPersesPrometheusIntegration_WaitsForUserClearedConflictSync(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// User cleared default:true (generation advanced), but Perses still reports
+	// the pre-clear generation.
+	userCleared := persesDatasourceUnstructured(t, "team-custom-prometheus", "opendatahub", false)
+	userCleared.SetGeneration(2)
+	setPersesDatasourceAvailable(t, userCleared, 1)
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: "team-custom-prometheus", Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, userCleared).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("user-cleared conflict must wait for Perses sync, withheld=%v sources=%d", withheld, len(sources))
+	}
+	c := findCondition(m, conditions.ConditionPersesPrometheusDataSourceAvailable)
+	if c == nil || c.Reason != persesDemotionPendingReason {
+		t.Fatalf("expected WaitingForPersesDemotion after user clear, got %#v", c)
+	}
+}
+
+// Name and part-of label alone also match a user-created CR with no Monitoring
+// owner; ownership is verified before any demotion write.
+func TestDeployPersesPrometheusIntegration_UnownedReservedNameIsConflict(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// User-created lookalike: reserved name and label, but no owner reference.
+	lookalike := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", true)
+	lookalike.SetLabels(map[string]string{"platform.opendatahub.io/part-of": monitoringPartOf})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, lookalike).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("unowned reserved-name default must be a conflict, withheld=%v sources=%d", withheld, len(sources))
+	}
+	c := findCondition(m, conditions.ConditionPersesPrometheusDataSourceAvailable)
+	if c == nil || c.Reason != persesUserManagedDefaultConflictReason {
+		t.Fatalf("expected UserManagedPrometheusDefaultConflict, got %#v", c)
+	}
+
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(gvk.PersesDatasourceV1Alpha2)
+	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(lookalike), got); err != nil {
+		t.Fatalf("get lookalike datasource: %v", err)
+	}
+	isDefault, found, err := unstructured.NestedBool(got.Object, "spec", "config", "default")
+	if err != nil || !found || !isDefault {
+		t.Fatalf("unowned lookalike must not be demoted: found=%v default=%v err=%v", found, isDefault, err)
+	}
+}
+
+// A CR deleted while its entry is younger than the settle window keeps
+// blocking (the Perses operator may not have processed the deletion yet);
+// after the window the entry is dropped.
+func TestDeployPersesPrometheusIntegration_DeletedCRGraceThenDrop(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: persesClusterPrometheusDatasourceName, Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m).Build() // CR absent
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("recent deletion must keep blocking, withheld=%v sources=%d", withheld, len(sources))
+	}
+
+	// Age the entry past the settle window: the entry must be dropped.
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name:       persesClusterPrometheusDatasourceName,
+		Generation: 1,
+		Since:      metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - time.Minute)},
+	})
+	cm = conditions.NewConditionsManager(m, m.Generation)
+	sources = nil
+	withheld, err = deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if withheld || len(sources) != 3 {
+		t.Fatalf("aged deletion must drop the entry and promote, withheld=%v sources=%d", withheld, len(sources))
+	}
+}
+
+// A conflict sitting at the same generation must not rewrite the Monitoring CR
+// every reconcile: only the first observation of the clear (ClearedAt) writes.
+func TestDeployPersesPrometheusIntegration_PendingEntryStableAcrossReconciles(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	since := metav1.Time{Time: time.Now().Add(-time.Hour)}
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// User-managed default still set: entry exists from an hour ago, same generation.
+	userDefault := persesDatasourceUnstructured(t, "team-custom-prometheus", "opendatahub", true)
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: "team-custom-prometheus", Generation: 1, Since: since,
+	})
+	var monitoringUpdates int
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, userDefault).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*v1alpha1.Monitoring); ok {
+					monitoringUpdates++
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	if _, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if monitoringUpdates != 0 {
+		t.Fatalf("unchanged pending entry must not rewrite Monitoring CR, got %d updates", monitoringUpdates)
+	}
+	pending := loadPersesDemotionPendingEntries(m)
+	if len(pending) != 1 || pending[0].Since.Time.Unix() != since.Unix() {
+		t.Fatalf("entry Since must be stable across reconciles, got %#v", pending)
+	}
+}
+
+// A foreign default that reappears at a new generation (e.g. GitOps re-applied
+// default:true) is re-demoted and its pending entry refreshed.
+func TestDeployPersesPrometheusIntegration_ReDemotesOnGenerationChange(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	oldDefault := persesDatasourceUnstructured(t, persesClusterPrometheusDatasourceName, "opendatahub", true)
+	markOperatorManagedPersesDatasource(m, oldDefault)
+	oldDefault.SetGeneration(3) // re-applied at a new generation
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: persesClusterPrometheusDatasourceName, Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, oldDefault).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("re-demotion must withhold, withheld=%v sources=%d", withheld, len(sources))
+	}
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(gvk.PersesDatasourceV1Alpha2)
+	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(oldDefault), got); err != nil {
+		t.Fatalf("get datasource: %v", err)
+	}
+	isDefault, found, err := unstructured.NestedBool(got.Object, "spec", "config", "default")
+	if err != nil || !found || isDefault {
+		t.Fatalf("re-applied default must be re-demoted: found=%v default=%v err=%v", found, isDefault, err)
+	}
+	pending := loadPersesDemotionPendingEntries(m)
+
+	if len(pending) != 1 || pending[0].Generation != 3 {
+
+		t.Fatalf("pending entry must track the new generation, got %#v", pending)
+
+	}
+
+}
+
+// A pending entry whose CR is no longer a Prometheus datasource (e.g. the
+// reserved name was recreated as TempoDatasource) must not block the sync gate.
+func TestDeployPersesPrometheusIntegration_NonPrometheusPendingEntryDoesNotBlock(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	tempoDefault := persesDatasourceUnstructuredWithPlugin(t, persesClusterPrometheusDatasourceName, "opendatahub", true, "TempoDatasource")
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name: persesClusterPrometheusDatasourceName, Generation: 1, Since: metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, tempoDefault).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if withheld || len(sources) != 3 {
+		t.Fatalf("non-Prometheus pending entry must not block promote, withheld=%v sources=%d", withheld, len(sources))
+	}
+	if pending := loadPersesDemotionPendingEntries(m); len(pending) != 0 {
+		t.Fatalf("non-Prometheus pending entry must be dropped, got %#v", pending)
 	}
 }
 
