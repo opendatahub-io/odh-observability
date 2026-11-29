@@ -802,6 +802,9 @@ func deployPersesPrometheusIntegration(
 // controller is waiting on before promoting the data-science default.
 type persesDemotionPendingEntry struct {
 	Name string `json:"name"`
+	// UID of the datasource this entry was recorded from; a same-name
+	// replacement is a different object and resets the entry.
+	UID string `json:"uid,omitempty"`
 	// Generation is the metadata.generation at which the datasource was last
 	// observed with default:true. Perses has processed the demotion once its
 	// Available condition reports an observedGeneration past it.
@@ -815,6 +818,10 @@ type persesDemotionPendingEntry struct {
 	// the (possibly much older) entry creation. Written once per transition,
 	// not per reconcile.
 	ClearedAt *metav1.Time `json:"clearedAt,omitempty"`
+	// MissingSince is stamped when the CR is first observed missing, so the
+	// deletion grace measures from the observed absence — not from the
+	// (possibly much older) entry creation. Cleared when the CR reappears.
+	MissingSince *metav1.Time `json:"missingSince,omitempty"`
 }
 
 func loadPersesDemotionPendingEntries(monitoring *v1alpha1.Monitoring) []persesDemotionPendingEntry {
@@ -913,20 +920,30 @@ func reconcilePersesPrometheusDefaultDemotion(
 		// sitting for days does not write the Monitoring CR every reconcile.
 		recorded := false
 		for j := range pending {
-			if pending[j].Name == ds.GetName() {
-				if pending[j].Generation != ds.GetGeneration() {
-					pending[j].Generation = ds.GetGeneration()
-					pending[j].Since = now
-					pending[j].ClearedAt = nil
-					pendingChanged = true
-				}
-				recorded = true
-				break
+			if pending[j].Name != ds.GetName() {
+				continue
 			}
+			// A same-name replacement is a different object: reset the entry so
+			// stale timestamps cannot satisfy the next settle window.
+			if pending[j].UID != string(ds.GetUID()) {
+				pending[j] = persesDemotionPendingEntry{
+					Name: ds.GetName(), UID: string(ds.GetUID()),
+					Generation: ds.GetGeneration(), Since: now,
+				}
+				pendingChanged = true
+			} else if pending[j].Generation != ds.GetGeneration() {
+				pending[j].Generation = ds.GetGeneration()
+				pending[j].Since = now
+				pending[j].ClearedAt = nil
+				pending[j].MissingSince = nil
+				pendingChanged = true
+			}
+			recorded = true
+			break
 		}
 		if !recorded {
 			pending = append(pending, persesDemotionPendingEntry{
-				Name: ds.GetName(), Generation: ds.GetGeneration(), Since: now,
+				Name: ds.GetName(), UID: string(ds.GetUID()), Generation: ds.GetGeneration(), Since: now,
 			})
 			pendingChanged = true
 		}
@@ -999,11 +1016,17 @@ func persesDemotionSynced(
 		err := c.Get(ctx, types.NamespacedName{Name: entry.Name, Namespace: namespace}, ds)
 		if err != nil {
 			if k8serr.IsNotFound(err) {
-				// Deleted CR: give the Perses operator the settle window to process
-				// the deletion (it removes the datasource from Perses too) before
-				// dropping the entry, so a deletion while Perses is down cannot
-				// leave a stale default promoting unopposed.
-				if time.Since(entry.Since.Time) >= persesDemotionSettleDelay {
+				// Deleted CR: give the Perses operator the settle window from the
+				// FIRST observed absence to process the deletion (it removes the
+				// datasource from Perses too), so a deletion while Perses is down
+				// cannot leave a stale default promoting unopposed — and a
+				// long-lived conflict deleted just now still gets its full grace.
+				if entry.MissingSince == nil {
+					missing := metav1.Now()
+					entry.MissingSince = &missing
+					changed = true
+				}
+				if time.Since(entry.MissingSince.Time) >= persesDemotionSettleDelay {
 					changed = true
 					continue
 				}
@@ -1014,6 +1037,12 @@ func persesDemotionSynced(
 				continue
 			}
 			return "", nil, changed, fmt.Errorf("getting PersesDatasource %s/%s for demotion sync: %w", namespace, entry.Name, err)
+		}
+		// The CR reappeared (e.g. recreated after deletion): forget the
+		// previously observed absence.
+		if entry.MissingSince != nil {
+			entry.MissingSince = nil
+			changed = true
 		}
 		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
 		if err != nil {
@@ -1102,7 +1131,10 @@ func persesDatasourceSyncedWithPerses(ds *unstructured.Unstructured, entry perse
 			return false
 		}
 		if observed, has := int64FromUnstructured(cond["observedGeneration"]); has && observed > 0 {
-			return observed > entry.Generation
+			// Perses must have observed the generation containing the clear;
+			// comparing against entry.Generation would accept a generation that
+			// still carried default:true.
+			return observed >= ds.GetGeneration()
 		}
 		// No observedGeneration (Perses operator <= v0.6.1): settle delay from
 		// the observed clear, or from entry recording when the clear has not

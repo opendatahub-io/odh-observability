@@ -1301,13 +1301,15 @@ func usageLogsAwaitingCredential(monitoring *v1alpha1.Monitoring) bool {
 }
 
 // persesPrometheusDemotionPending is true while deployPersesPrometheusIntegration
-// withholds the DS default until Perses reconciles an operator-managed demotion.
+// withholds the DS default until Perses reconciles an operator-managed demotion
+// or a user-managed default conflict is cleared.
 func persesPrometheusDemotionPending(monitoring *v1alpha1.Monitoring) bool {
 	for i := range monitoring.Status.Conditions {
 		condition := &monitoring.Status.Conditions[i]
 		if condition.Type == conditions.ConditionPersesPrometheusDataSourceAvailable &&
 			condition.Status == metav1.ConditionFalse &&
-			condition.Reason == persesDemotionPendingReason {
+			(condition.Reason == persesDemotionPendingReason ||
+				condition.Reason == persesUserManagedDefaultConflictReason) {
 			return true
 		}
 	}
