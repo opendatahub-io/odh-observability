@@ -10,11 +10,13 @@ import (
 	common "github.com/opendatahub-io/odh-platform-utilities/api/common"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/opendatahub-io/odh-observability/internal/controller/conditions"
@@ -32,6 +34,12 @@ import (
 // lokiStackReadyTimeout bounds LokiStack provisioning: the Loki operator has to
 // schedule the full read/write/gateway set and have it reach Ready.
 const lokiStackReadyTimeout = 20 * time.Minute
+
+// tcpProtocol is shared by the gateway probe NetworkPolicy port.
+var tcpProtocol = corev1.ProtocolTCP
+
+// probeGatewayPort is the LokiStack gateway HTTP port for the probe NP.
+var probeGatewayPort = intstr.FromInt32(8080)
 
 // setupLogsLokiStack configures log forwarding storage and waits for its
 // LokiStack to come up. The usage logs stack stays configured throughout, so
@@ -315,7 +323,16 @@ func (tc *MonitoringTestCtx) assertAuthAdminGroupClusterRoleUntouched(t *testing
 
 // assertApplicationLogsGatewayStage1 proves Stage-1 allow/deny and Stage-2
 // foreign-NS isolation on the logs gateway: seed own+foreign markers (job-
-// scoped LogQL), view sees own marker, foreign does not leak, unbound SA 403.
+// scoped LogQL), a foreign-namespace reader confirms the foreign marker is
+// queryable, then the restricted view token must not see it, and an unbound
+// SA gets 403.
+//
+// Network access: the gateway NP admits only Vector (ingestion), Korrel8r
+// (console log correlation), and in-namespace Prometheus (metrics) — there is
+// no direct project-viewer ingress path today; the product path is console →
+// Korrel8r → gateway. The e2e opens its own run-scoped gate (a NetworkPolicy
+// admitting only this probe pod) instead of impersonating Korrel8r, so the
+// test never claims an identity it does not have.
 func (tc *MonitoringTestCtx) assertApplicationLogsGatewayStage1(t *testing.T, viewProbeSA, runID string) {
 	t.Helper()
 	tc = tc.WithT(t)
@@ -328,19 +345,28 @@ func (tc *MonitoringTestCtx) assertApplicationLogsGatewayStage1(t *testing.T, vi
 
 	deniedName := dns1123("app-logs-denied-" + runID)
 	writerName := dns1123("app-logs-writer-" + runID)
+	foreignReaderName := dns1123("app-logs-fx-reader-" + runID)
 	tokenSecretName := dns1123("app-logs-tokens-" + runID)
 	probeName := dns1123("app-logs-gw-probe-" + runID)
+	probeNPName := dns1123("app-logs-gw-probe-np-" + runID)
 	foreignNS := dns1123("app-logs-fx-" + runID)
 	const probeJob = "application-logs-rbac-probe"
+	// Run-scoped label so the test-scoped NP admits only this probe pod.
+	probeLabels := map[string]string{"e2e.odh-observability/gateway-probe": runID}
 
 	tc.ensureProbeServiceAccount(t, deniedName)
 	tc.ensureProbeServiceAccount(t, writerName)
 	tc.ensureApplicationLogsWriterRBAC(t, writerName)
 	tc.ensureProbeNamespace(t, foreignNS)
+	// Foreign reader: view in the foreign namespace so it can confirm the
+	// seeded marker is queryable there before the restricted query runs.
+	tc.ensureForeignReaderProbe(t, foreignReaderName, foreignNS)
+	tc.ensureGatewayProbeNetworkPolicy(t, probeNPName, probeLabels)
 	tc.createApplicationLogsProbeTokenSecret(t, tokenSecretName, map[string]string{
-		"view-token":   serviceAccountToken(t, tc, viewProbeSA),
-		"denied-token": serviceAccountToken(t, tc, deniedName),
-		"writer-token": serviceAccountToken(t, tc, writerName),
+		"view-token":         serviceAccountToken(t, tc, viewProbeSA),
+		"denied-token":       serviceAccountToken(t, tc, deniedName),
+		"writer-token":       serviceAccountToken(t, tc, writerName),
+		"foreign-read-token": serviceAccountToken(t, tc, foreignReaderName),
 	})
 
 	marker := fmt.Sprintf("rhoaieng-99813-marker-%s", runID)
@@ -357,6 +383,7 @@ tokdir=/var/run/secrets/gateway-probe-tokens
 VIEW_TOKEN=$(cat "$tokdir/view-token")
 DENIED_TOKEN=$(cat "$tokdir/denied-token")
 WRITER_TOKEN=$(cat "$tokdir/writer-token")
+FOREIGN_READ_TOKEN=$(cat "$tokdir/foreign-read-token")
 base=%q
 own_q=%q
 foreign_q=%q
@@ -400,6 +427,18 @@ for _ in $(seq 1 30); do
 done
 [ "$found" = "1" ] || fail "view query 200 but own marker missing"
 
+# Confirm the foreign marker is queryable via the foreign-namespace reader
+# BEFORE the restricted query: a 200-without-marker on the restricted query
+# is only a real isolation pass when the data is actually there.
+fx_visible=0
+for _ in $(seq 1 30); do
+  status=$(curl_q "$FOREIGN_READ_TOKEN" /tmp/fx-check.body "$foreign_q") || fail "foreign reader transport"
+  [ "$status" = "200" ] || fail "foreign reader got HTTP $status want 200 (reader has view in foreign ns)"
+  if grep -q "$marker" /tmp/fx-check.body; then fx_visible=1; break; fi
+  sleep 2
+done
+[ "$fx_visible" = "1" ] || fail "foreign reader 200 but foreign marker missing (ingestion lag)"
+
 status=$(curl_q "$DENIED_TOKEN" /tmp/denied.body "$own_q") || fail "denied query transport"
 [ "$status" = "403" ] || fail "denied token got HTTP $status want 403"
 
@@ -407,20 +446,17 @@ status=$(curl_q "$VIEW_TOKEN" /tmp/foreign.body "$foreign_q") || fail "foreign q
 if [ "$status" = "403" ]; then
   :
 elif [ "$status" = "200" ]; then
-  grep -q "$marker" /tmp/foreign.body && fail "foreign query leaked seeded marker"
+  grep -q "$marker" /tmp/foreign.body && fail "foreign query leaked seeded marker (marker confirmed queryable by foreign reader)"
 else
   fail "foreign query got HTTP $status want 403 or 200-without-marker"
 fi
 
-printf 'OK: own marker; denied=403; foreign isolated\n' > /dev/termination-log
+printf 'OK: own marker; foreign marker queryable; denied=403; foreign isolated\n' > /dev/termination-log
 exit 0
 `, gatewayBase, ownLogQL, foreignLogQL, marker, tc.MonitoringNamespace, foreignNS, probeJob)
 
-	tc.runSecretMountedGatewayProbe(t, probeName, tokenSecretName, script, map[string]string{
-		"app.kubernetes.io/name":      "korrel8r",
-		"app.kubernetes.io/component": "correlation",
-		"app.kubernetes.io/part-of":   "monitoring",
-	}, "gateway-stage1-probe", 3*time.Minute, "Loki gateway Stage-1")
+	tc.runSecretMountedGatewayProbe(t, probeName, tokenSecretName, script, probeLabels,
+		"gateway-stage1-probe", 4*time.Minute, "Loki gateway Stage-1")
 }
 
 func (tc *MonitoringTestCtx) ensureProbeNamespace(t *testing.T, name string) {
@@ -436,6 +472,78 @@ func (tc *MonitoringTestCtx) ensureProbeNamespace(t *testing.T, name string) {
 	}
 	t.Cleanup(func() {
 		_ = tc.Client().Delete(tc.Context(), ns)
+	})
+}
+
+// ensureForeignReaderProbe creates a ServiceAccount with a project view
+// RoleBinding in the foreign namespace so it can read that namespace's logs.
+// It exists to confirm the seeded foreign marker is queryable before the
+// restricted view token is tested against it — a restricted 200 without the
+// marker is only a real isolation pass when the data is actually there.
+func (tc *MonitoringTestCtx) ensureForeignReaderProbe(t *testing.T, saName, namespace string) {
+	t.Helper()
+	tc.ensureProbeServiceAccount(t, saName)
+	rb := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: namespace},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "view"},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: saName, Namespace: tc.MonitoringNamespace}},
+	}
+	if err := tc.Client().Create(tc.Context(), rb); err != nil && !k8serr.IsAlreadyExists(err) {
+		t.Fatalf("create foreign reader RoleBinding %s/%s: %v", namespace, saName, err)
+	}
+	t.Cleanup(func() {
+		_ = tc.Client().Delete(tc.Context(), rb)
+	})
+}
+
+// ensureGatewayProbeNetworkPolicy opens a run-scoped ingress gate to the
+// LokiStack gateway for the e2e probe pod. The production gateway NP admits
+// only Vector (ingestion), Korrel8r (console correlation), and Prometheus
+// (metrics) — there is no direct project-viewer ingress path. This test-scoped
+// policy admits only pods carrying the run-ID label, so the probe does not
+// impersonate Korrel8r and no other pod gains access.
+func (tc *MonitoringTestCtx) ensureGatewayProbeNetworkPolicy(t *testing.T, name string, probeLabels map[string]string) {
+	t.Helper()
+	np := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: tc.MonitoringNamespace,
+			Labels: map[string]string{
+				"platform.opendatahub.io/part-of": "monitoring",
+				"e2e.odh-observability/probe":     "true",
+			},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"app.kubernetes.io/name":      "lokistack",
+					"app.kubernetes.io/instance":  LokiStackName,
+					"app.kubernetes.io/component": "lokistack-gateway",
+				},
+			},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					PodSelector: &metav1.LabelSelector{MatchLabels: probeLabels},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{{
+					Protocol: &tcpProtocol,
+					Port:     &probeGatewayPort,
+				}},
+			}},
+		},
+	}
+	tc.DeleteResource(
+		WithMinimalObject(gvk.NetworkPolicy, types.NamespacedName{Name: name, Namespace: tc.MonitoringNamespace}),
+		WithIgnoreNotFound(true),
+	)
+	tc.createFixtureResource(t, gvk.NetworkPolicy, np)
+	t.Cleanup(func() {
+		tc.DeleteResource(
+			WithMinimalObject(gvk.NetworkPolicy, types.NamespacedName{Name: name, Namespace: tc.MonitoringNamespace}),
+			WithIgnoreNotFound(true),
+			WithWaitForDeletion(true),
+		)
 	})
 }
 
@@ -599,6 +707,26 @@ func subjectCanGetApplicationLogs(tc *MonitoringTestCtx, user, namespace string)
 	return review.Status.Allowed, nil
 }
 
+// openShiftViewStillGrantsApplicationLogs reports whether the OpenShift `view`
+// ClusterRole still contains the application-logs rule after our aggregate
+// ClusterRole was removed. Another operator may aggregate the same rule; in
+// that case a SAR-deny assertion would fail even though our removal worked.
+func (tc *MonitoringTestCtx) openShiftViewStillGrantsApplicationLogs(t *testing.T) bool {
+	t.Helper()
+	viewRole := &rbacv1.ClusterRole{}
+	if err := tc.Client().Get(tc.Context(), types.NamespacedName{Name: "view"}, viewRole); err != nil {
+		t.Fatalf("get OpenShift view ClusterRole: %v", err)
+	}
+	for _, rule := range viewRole.Rules {
+		if len(rule.APIGroups) == 1 && rule.APIGroups[0] == "loki.grafana.com" &&
+			len(rule.Resources) == 1 && rule.Resources[0] == "application" &&
+			len(rule.ResourceNames) == 1 && rule.ResourceNames[0] == "logs" {
+			return true
+		}
+	}
+	return false
+}
+
 // subjectGroupsForUser mirrors the groups kube-apiserver attaches to a real
 // ServiceAccount token so SAR results match gateway TokenReviews.
 func subjectGroupsForUser(user string) []string {
@@ -709,16 +837,24 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackLifecycle(t *testing.T) {
 		WithCustomErrorMsg("Removing spec.logs should only flip LokiStackAvailable to False"),
 	)
 
-	// Reverse coupling (SAR only): project view loses Stage-1 when the role is gone.
+	// Reverse coupling (SAR only): project view loses Stage-1 when the role is
+	// gone (the ClusterRole-gone assertion is above). Another operator may
+	// aggregate the same rule into `view`; the SAR deny is only asserted when
+	// no other grantor still carries the rule.
 	denySA := dns1123("app-logs-deny-after-" + strconv.FormatInt(time.Now().UnixNano(), 10))
 	tc.ensureProjectRoleProbe(t, denySA, "view")
 	denyUser := fmt.Sprintf("system:serviceaccount:%s:%s", tc.MonitoringNamespace, denySA)
-	tc.g.Eventually(func(g Gomega) {
-		allowed, err := subjectCanGetApplicationLogs(tc, denyUser, tc.MonitoringNamespace)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(allowed).To(BeFalse(),
-			"after spec.logs removal, project view must lose get application.loki.grafana.com/logs")
-	}).Should(Succeed())
+	if !tc.openShiftViewStillGrantsApplicationLogs(t) {
+		tc.g.Eventually(func(g Gomega) {
+			allowed, err := subjectCanGetApplicationLogs(tc, denyUser, tc.MonitoringNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(allowed).To(BeFalse(),
+				"after spec.logs removal, project view must lose get application.loki.grafana.com/logs")
+		}).Should(Succeed())
+	} else {
+		t.Logf("skipping SAR deny: OpenShift view ClusterRole still carries the " +
+			"application-logs rule from another grantor; our ClusterRole removal is already asserted above")
+	}
 
 	// Re-enable log forwarding (same secret/bucket as setupLogsLokiStack).
 	tc.setupLogsWithStorage(t, "s3", logsLokiSecretName)
