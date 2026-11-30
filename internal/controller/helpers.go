@@ -121,9 +121,6 @@ func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([
 	}
 	for _, namespace := range list.Items {
 		if namespace.Name == "" || namespace.DeletionTimestamp != nil {
-			if namespace.Name == fallback {
-				fallbackFound = true
-			}
 			continue
 		}
 		if namespace.Name == fallback {
