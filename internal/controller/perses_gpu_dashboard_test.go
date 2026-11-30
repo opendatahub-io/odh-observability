@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	odhLabels "github.com/opendatahub-io/odh-platform-utilities/pkg/metadata/labels"
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -127,8 +129,8 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 	wantQueries := []string{
 		"count(count by (node, gpu) (accelerator_gpu_utilization)) or vector(0)",
 		`sum(kube_node_status_capacity{resource="nvidia_com_gpu"}) or vector(-1)`,
-		"avg(accelerator_gpu_utilization)",
-		"count(accelerator_temperature_celsius > 80) or on() (count(accelerator_temperature_celsius) * 0)",
+		"avg(max by (node, gpu) (accelerator_gpu_utilization))",
+		"count(max by (node, gpu) (accelerator_temperature_celsius) > 80) or on() (count(max by (node, gpu) (accelerator_temperature_celsius)) * 0)",
 		"accelerator_gpu_utilization",
 		"accelerator_memory_used_bytes",
 		"accelerator_temperature_celsius",
@@ -154,7 +156,7 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 				t.Fatalf("unexpected resource identity: apiVersion=%q kind=%q",
 					dashboard.GetAPIVersion(), dashboard.GetKind())
 			}
-			if dashboard.GetName() != "data-science-gpu-health" || dashboard.GetNamespace() != testMonitoringNamespace {
+			if dashboard.GetName() != "dashboard-2-gpu-health-admin" || dashboard.GetNamespace() != testMonitoringNamespace {
 				t.Fatalf("unexpected dashboard metadata: name=%q namespace=%q",
 					dashboard.GetName(), dashboard.GetNamespace())
 			}
@@ -208,8 +210,7 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 				}
 			}
 
-			assertGPUDashboardCapacityUnavailableMapping(t, panels)
-			validateGPUDashboardFormatSchema(t, dashboard.Object)
+			validateGPUDashboardSchema(t, dashboard.Object)
 
 			// Series names are the one place the dashboard needs Prometheus'
 			// {{label}} syntax, which the template engine would otherwise eat.
@@ -245,56 +246,28 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 	}
 }
 
-func assertGPUDashboardCapacityUnavailableMapping(t *testing.T, panels map[string]any) {
+func validateGPUDashboardSchema(t *testing.T, dashboard any) {
 	t.Helper()
 
-	// An empty capacity result cannot distinguish zero GPUs from
-	// kube-state-metrics being unavailable. The sentinel and supported
-	// StatChart mapping make that distinction explicit in the UI.
-	advertised, ok := panels["gpusAdvertised"].(map[string]any)
-	if !ok {
-		t.Fatalf("gpusAdvertised has unexpected type %T", panels["gpusAdvertised"])
+	schemaBytes, err := os.ReadFile(filepath.Join("testdata", "perses_gpu_dashboard.schema.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	mappings, found, err := unstructured.NestedSlice(advertised, "spec", "plugin", "spec", "mappings")
-	if err != nil || !found || len(mappings) != 1 {
-		t.Fatalf("gpusAdvertised must define an unavailable mapping: found=%t error=%v", found, err)
+	var schemaDocument any
+	if err := json.Unmarshal(schemaBytes, &schemaDocument); err != nil {
+		t.Fatal(err)
 	}
-	mapping, ok := mappings[0].(map[string]any)
-	if !ok {
-		t.Fatalf("gpusAdvertised mapping has unexpected type %T", mappings[0])
-	}
-	mappingKind, _, _ := unstructured.NestedString(mapping, "kind")
-	mappingValue, _, _ := unstructured.NestedString(mapping, "spec", "value")
-	mappingResult, _, _ := unstructured.NestedString(mapping, "spec", "result", "value")
-	if mappingKind != "Value" || mappingValue != "-1" || mappingResult != "Unavailable" {
-		t.Errorf("gpusAdvertised unavailable mapping: got kind=%q value=%q result=%q",
-			mappingKind, mappingValue, mappingResult)
-	}
-}
 
-func validateGPUDashboardFormatSchema(t *testing.T, node any) {
-	t.Helper()
-
-	switch value := node.(type) {
-	case map[string]any:
-		if format, ok := value["format"].(map[string]any); ok {
-			unit, _, _ := unstructured.NestedString(format, "unit")
-			// Both target API versions support this common format set. In
-			// particular, v1alpha1 predates celsius and Perses never supported
-			// watts, so those units must not enter either dashboard template.
-			switch unit {
-			case "decimal", "percent", "bytes":
-			default:
-				t.Errorf("unsupported Perses format unit %q", unit)
-			}
-		}
-		for _, child := range value {
-			validateGPUDashboardFormatSchema(t, child)
-		}
-	case []any:
-		for _, child := range value {
-			validateGPUDashboardFormatSchema(t, child)
-		}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource("schema.json", schemaDocument); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := compiler.Compile("schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Validate(dashboard); err != nil {
+		t.Errorf("rendered dashboard does not match the Perses schema: %v", err)
 	}
 }
 
