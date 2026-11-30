@@ -276,6 +276,68 @@ func TestManagerCacheOptions_SplitNamespaces_Networking(t *testing.T) {
 }
 
 func TestManagerCacheOptions_CacheNewValidation(t *testing.T) {
+	mapper := cacheTestRESTMapper()
+
+	for _, tc := range []struct {
+		name         string
+		monitoringNS string
+		podNS        string
+		operatorName string
+	}{
+		{"split-namespaces", "redhat-ods-monitoring", "redhat-ods-applications", "odh-observability"},
+		{"same-namespace", "opendatahub", "opendatahub", "odh-observability"},
+		{"monitoring-ns-only", "redhat-ods-monitoring", "", "odh-observability"},
+		{"default-monitoring-ns", metav1.NamespaceDefault, "opendatahub", "odh-observability"},
+		{"unset-env", "", "", ""},
+		{"pod-ns-only", "", "opendatahub", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := managerCacheOptions(tc.monitoringNS, tc.podNS, tc.operatorName)
+			if err != nil {
+				t.Fatalf("managerCacheOptions failed: %v", err)
+			}
+			opts.Scheme = scheme
+			opts.Mapper = mapper
+
+			if _, err := cache.New(&rest.Config{Host: "https://localhost"}, opts); err != nil {
+				t.Fatalf("cache.New failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestManagerCacheOptions_OmitsUnavailableOptionalAPI(t *testing.T) {
+	omittedGVK := controllergvk.LokiStack
+	mapper := cacheTestRESTMapper(omittedGVK)
+	opts, available, err := managerCacheOptionsWithProbeNamespaceAndMapper(
+		"redhat-ods-monitoring",
+		"redhat-ods-applications",
+		"odh-observability",
+		"monitoring-probe",
+		mapper,
+	)
+	if err != nil {
+		t.Fatalf("managerCacheOptionsWithProbeNamespaceAndMapper failed: %v", err)
+	}
+	if _, ok := available[omittedGVK]; ok {
+		t.Fatalf("unavailable API %s was retained in the targeted routing set", omittedGVK)
+	}
+	if _, ok := targetedUnstructuredCacheGVKSet("monitoring-probe", available)[omittedGVK]; ok {
+		t.Fatalf("unavailable API %s was retained in the client routing set", omittedGVK)
+	}
+	for obj := range opts.ByObject {
+		if cacheObjectGVK(obj) == omittedGVK {
+			t.Fatalf("unavailable API %s was retained in ByObject", omittedGVK)
+		}
+	}
+
+	opts.Scheme = scheme
+	if _, err := cache.New(&rest.Config{Host: "https://localhost"}, opts); err != nil {
+		t.Fatalf("cache.New failed with an unavailable optional API: %v", err)
+	}
+}
+
+func cacheTestRESTMapper(omitted ...schema.GroupVersionKind) *meta.DefaultRESTMapper {
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{
 		corev1.SchemeGroupVersion,
 		appsv1.SchemeGroupVersion,
@@ -306,7 +368,14 @@ func TestManagerCacheOptions_CacheNewValidation(t *testing.T) {
 	} {
 		mapper.Add(entry.gv.WithKind(entry.kind), entry.scope)
 	}
+	omittedSet := make(map[schema.GroupVersionKind]struct{}, len(omitted))
+	for _, gvk := range omitted {
+		omittedSet[gvk] = struct{}{}
+	}
 	for _, targetGVK := range moncontroller.TargetedUnstructuredCacheGVKs() {
+		if _, skip := omittedSet[targetGVK]; skip {
+			continue
+		}
 		scope := meta.RESTScopeNamespace
 		switch targetGVK.Kind {
 		case "ClusterExtension", "Infrastructure", "Monitoring", "Node":
@@ -314,33 +383,7 @@ func TestManagerCacheOptions_CacheNewValidation(t *testing.T) {
 		}
 		mapper.Add(targetGVK, scope)
 	}
-
-	for _, tc := range []struct {
-		name         string
-		monitoringNS string
-		podNS        string
-		operatorName string
-	}{
-		{"split-namespaces", "redhat-ods-monitoring", "redhat-ods-applications", "odh-observability"},
-		{"same-namespace", "opendatahub", "opendatahub", "odh-observability"},
-		{"monitoring-ns-only", "redhat-ods-monitoring", "", "odh-observability"},
-		{"default-monitoring-ns", metav1.NamespaceDefault, "opendatahub", "odh-observability"},
-		{"unset-env", "", "", ""},
-		{"pod-ns-only", "", "opendatahub", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts, err := managerCacheOptions(tc.monitoringNS, tc.podNS, tc.operatorName)
-			if err != nil {
-				t.Fatalf("managerCacheOptions failed: %v", err)
-			}
-			opts.Scheme = scheme
-			opts.Mapper = mapper
-
-			if _, err := cache.New(&rest.Config{Host: "https://localhost"}, opts); err != nil {
-				t.Fatalf("cache.New failed: %v", err)
-			}
-		})
-	}
+	return mapper
 }
 
 func TestManagerCacheOptions_UnsetMonitoringNamespacePreservesStandaloneMode(t *testing.T) {

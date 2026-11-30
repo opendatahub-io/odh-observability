@@ -47,8 +47,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/restmapper"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -124,7 +126,9 @@ func main() {
 	cfg := ctrl.GetConfigOrDie()
 	ctx := ctrl.SetupSignalHandler()
 
-	cacheOpts, err := managerCacheOptionsFromEnv()
+	discoveryClient := discovery.NewDiscoveryClientForConfigOrDie(cfg)
+	restMapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(discoveryClient))
+	cacheOpts, availableTargetedGVKs, err := managerCacheOptionsFromEnvWithMapper(restMapper)
 	if err != nil {
 		setupLog.Error(err, "Unable to configure manager cache options")
 		os.Exit(1)
@@ -175,7 +179,7 @@ func main() {
 		mgr.GetClient(),
 		mgr.GetAPIReader(),
 		mgr.GetCache(),
-		targetedUnstructuredCacheGVKSet(os.Getenv("WEBHOOK_PROBE_NAMESPACE")),
+		targetedUnstructuredCacheGVKSet(os.Getenv("WEBHOOK_PROBE_NAMESPACE"), availableTargetedGVKs),
 	)
 
 	deployer := deploy.NewDeployer(
@@ -186,7 +190,6 @@ func main() {
 	)
 
 	dynamicClient := dynamic.NewForConfigOrDie(cfg)
-	discoveryClient := discovery.NewDiscoveryClientForConfigOrDie(cfg)
 
 	if err := (&moncontroller.MonitoringReconciler{
 		Client:          managerClient,
@@ -212,7 +215,7 @@ func main() {
 		// The probe namespace must carry monitoring.opendatahub.io/scrape=true for the
 		// webhook namespaceSelector to match the canary; the Helm chart provisions it.
 		if probeNamespace := os.Getenv("WEBHOOK_PROBE_NAMESPACE"); probeNamespace != "" {
-			probe := monwebhook.NewAdmissionProbe(managerClient, probeNamespace, 5*time.Minute)
+			probe := monwebhook.NewAdmissionProbe(mgr.GetClient(), probeNamespace, 5*time.Minute)
 			if err := mgr.Add(probe); err != nil {
 				setupLog.Error(err, "Unable to register webhook admission probe")
 				os.Exit(1)
