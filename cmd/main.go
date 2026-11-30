@@ -215,7 +215,15 @@ func main() {
 		// The probe namespace must carry monitoring.opendatahub.io/scrape=true for the
 		// webhook namespaceSelector to match the canary; the Helm chart provisions it.
 		if probeNamespace := os.Getenv("WEBHOOK_PROBE_NAMESPACE"); probeNamespace != "" {
-			probe := monwebhook.NewAdmissionProbe(mgr.GetClient(), probeNamespace, 5*time.Minute)
+			// Read-backs must use the live API. The PodMonitor informer may be
+			// unavailable when the optional API is installed after startup, and
+			// a stale cache can hide the webhook's mutation.
+			probe := monwebhook.NewAdmissionProbeWithReader(
+				mgr.GetClient(),
+				mgr.GetAPIReader(),
+				probeNamespace,
+				5*time.Minute,
+			)
 			if err := mgr.Add(probe); err != nil {
 				setupLog.Error(err, "Unable to register webhook admission probe")
 				os.Exit(1)
