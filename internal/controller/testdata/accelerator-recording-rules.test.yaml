@@ -34,6 +34,10 @@ tests:
         values: '75 75'
       - series: 'DCGM_FI_DEV_POWER_USAGE{namespace="team",pod="model",odh_dcgm_source="verified"}'
         values: '80 80'
+      - series: 'vllm:request_success_total{namespace="team",pod="model",llm_isvc_name="llama"}'
+        values: '12 12'
+      - series: 'vllm:request_success_total{namespace="other",pod="other-model",llm_isvc_name="other"}'
+        values: '5 5'
     promql_expr_test:
       - expr: accelerator_gpu_utilization
         eval_time: 30s
@@ -75,3 +79,8 @@ tests:
             value: 75
           - labels: 'accelerator_power_usage_watts{namespace="team",pod="model",odh_dcgm_source="verified",vendor="nvidia"}'
             value: 80
+      - expr: accelerator_gpu_utilization_inference
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_utilization_inference{namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 60

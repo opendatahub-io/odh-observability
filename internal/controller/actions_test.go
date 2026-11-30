@@ -4244,8 +4244,8 @@ func assertKorrel8rConfiguration(t *testing.T, config, metricsRule string) {
 			t.Errorf("Korrel8r config missing %q:\n%s", expected, config)
 		}
 	}
-	if !strings.Contains(metricsRule, `metric:metric:{exported_namespace="{{.metadata.namespace}}",exported_pod="{{.metadata.name}}"}`) {
-		t.Errorf("Korrel8r metrics rule must query the collector-exported workload labels, got:\n%s", metricsRule)
+	if !strings.Contains(metricsRule, `metric:metric:{namespace="{{.metadata.namespace}}",pod="{{.metadata.name}}"}`) {
+		t.Errorf("Korrel8r metrics rule must query canonical workload labels, got:\n%s", metricsRule)
 	}
 }
 

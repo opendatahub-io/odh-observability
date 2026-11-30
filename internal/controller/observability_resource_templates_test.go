@@ -78,6 +78,11 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 		if !ok {
 			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
 		}
+		wantInferenceExpr := strings.Join([]string{
+			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!=""}`,
+			`* on(namespace,pod) group_left(llm_isvc_name)`,
+			`(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total) > bool 0)`,
+		}, " ")
 		wantRules := []struct {
 			record string
 			expr   string
@@ -86,6 +91,7 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_memory_used_bytes", expr: `DCGM_FI_DEV_FB_USED * 1024 * 1024`},
 			{record: "accelerator_temperature_celsius", expr: `DCGM_FI_DEV_GPU_TEMP`},
 			{record: "accelerator_power_usage_watts", expr: `DCGM_FI_DEV_POWER_USAGE`},
+			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
