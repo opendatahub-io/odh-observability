@@ -131,8 +131,8 @@ func (tc *MonitoringTestCtx) probeTempoTraceRoundTrip(t *testing.T, gatewayName 
 // tempoTracePayload builds a single-span OTLP JSON payload for the round-trip probe.
 func tempoTracePayload(traceID, spanID string, startTime, endTime int64) string {
 	return fmt.Sprintf(`{"resourceSpans":[{`+
-		`"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"olm-upgrade-survivability"}}]},`+
-		`"scopeSpans":[{"spans":[{"traceId":"%s","spanId":"%s","name":"olm-upgrade-survivability",`+
+		`"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"tempo-trace-probe"}}]},`+
+		`"scopeSpans":[{"spans":[{"traceId":"%s","spanId":"%s","name":"tempo-trace-probe",`+
 		`"startTimeUnixNano":"%d","endTimeUnixNano":"%d"}]}]}]}`,
 		traceID, spanID, startTime, endTime)
 }
@@ -223,6 +223,7 @@ exit 1`, gatewayOTLPAddr, payload, collectorEndpoint)
 		tc.DeleteResource(WithMinimalObject(gvk.Pod, types.NamespacedName{Name: p.ingestName, Namespace: p.probeNamespace}), WithIgnoreNotFound(true))
 	})
 	if !tc.waitForFixturePodPhase(t, p.ingestName, p.probeNamespace, 6*time.Minute) {
+		tc.logProbePodOutput(t, p.ingestName, p.probeNamespace, "ingest")
 		return false
 	}
 
@@ -238,7 +239,7 @@ token=$(cat /var/run/secrets/query-token/token)
 # Short budget: the caller retries the whole push+query cycle with a fresh
 # trace, so re-querying a batch that was never stored for minutes is waste.
 for attempt in $(seq 1 12); do
-  if status=$(curl --noproxy '*' --cacert /var/run/secrets/service-ca/service-ca.crt -sS \
+  if status=$(curl --noproxy '*' --connect-timeout 5 --max-time 15 --cacert /var/run/secrets/service-ca/service-ca.crt -sS \
     -o /tmp/trace -w '%%{http_code}' -H "Authorization: Bearer $token" %q); then
     if [ "$status" = 200 ]; then cat /tmp/trace; exit 0; fi
   else
@@ -293,7 +294,25 @@ exit 1`, queryURL)
 			p.failureMsg, err, lastTokenStreamErr, lastTokenStreamStderr)
 		return false
 	}
-	return tc.waitForFixturePodPhase(t, p.queryName, tc.MonitoringNamespace, 4*time.Minute)
+	if !tc.waitForFixturePodPhase(t, p.queryName, tc.MonitoringNamespace, 4*time.Minute) {
+		tc.logProbePodOutput(t, p.queryName, tc.MonitoringNamespace, "query")
+		return false
+	}
+	return true
+}
+
+// logProbePodOutput dumps a probe pod's script output: the ingest and query
+// scripts print their last HTTP status, which is the decisive signal when a
+// round-trip attempt fails (401/403 = gateway auth, 404 = trace not stored,
+// connection-error = network policy or listener).
+func (tc *MonitoringTestCtx) logProbePodOutput(t *testing.T, name, namespace, kind string) {
+	t.Helper()
+	logs, err := tc.podLogTail(types.NamespacedName{Name: name, Namespace: namespace}, "curl", 100)
+	if err != nil {
+		t.Logf("Tempo trace probe: %s pod %s/%s logs: %v", kind, namespace, name, err)
+		return
+	}
+	t.Logf("Tempo trace probe: %s pod %s/%s output:\n%s", kind, namespace, name, logs)
 }
 
 // waitForFixturePodPhase polls a probe pod until it reaches a terminal phase
@@ -393,15 +412,15 @@ func (tc *MonitoringTestCtx) logTempoTracePathDiagnostics(t *testing.T) {
 		}
 	}
 
-	dumpPodLogs := func(instanceLabel string) {
+	dumpPodLogs := func(selector map[string]string, what string) {
 		pods := &corev1.PodList{}
 		if err := tc.Client().List(tc.Context(), pods, client.InNamespace(tc.MonitoringNamespace),
-			client.MatchingLabels{"app.kubernetes.io/instance": instanceLabel}); err != nil {
-			t.Logf("Tempo trace diagnostics: pods for %s: %v", instanceLabel, err)
+			client.MatchingLabels(selector)); err != nil {
+			t.Logf("Tempo trace diagnostics: pods for %s: %v", what, err)
 			return
 		}
 		if len(pods.Items) == 0 {
-			t.Logf("Tempo trace diagnostics: no pods found for instance %s", instanceLabel)
+			t.Logf("Tempo trace diagnostics: no pods found for %s (selector %v)", what, selector)
 			return
 		}
 		for _, pod := range pods.Items {
@@ -418,13 +437,15 @@ func (tc *MonitoringTestCtx) logTempoTracePathDiagnostics(t *testing.T) {
 		}
 	}
 
-	// Collector first: its exporter errors are the primary suspect.
-	dumpPodLogs(OpenTelemetryCollectorName)
+	// Collector first: its exporter errors are the primary suspect. The OTel
+	// operator labels collector pods app.kubernetes.io/name=<collector>-collector
+	// (app.kubernetes.io/instance is namespace-qualified and harder to match).
+	dumpPodLogs(map[string]string{"app.kubernetes.io/name": OpenTelemetryCollectorServiceName}, "collector")
 	if existing[TempoStackName] {
-		dumpPodLogs(TempoStackName)
+		dumpPodLogs(map[string]string{"app.kubernetes.io/instance": TempoStackName}, "tempo stack")
 	}
 	if existing[TempoMonolithicName] {
-		dumpPodLogs(TempoMonolithicName)
+		dumpPodLogs(map[string]string{"app.kubernetes.io/instance": TempoMonolithicName}, "tempo monolithic")
 	}
 }
 
@@ -441,11 +462,15 @@ func (tc *MonitoringTestCtx) requestTempoProbeToken(namespace, serviceAccountNam
 		return "", fmt.Errorf("create Kubernetes client for TokenRequest: %w", err)
 	}
 	expirationSeconds := int64(1800)
+	// Leave Audiences unset: the API server issues the token with its default
+	// audience (the cluster's OIDC issuer on ROSA — the same token `oc create
+	// token` mints). Forcing "https://kubernetes.default.svc" produces a token
+	// TokenReview rejects as unrecognized on ROSA, and the gateway then 401s
+	// every query.
 	tokenRequest, err := clientset.CoreV1().ServiceAccounts(namespace).CreateToken(
 		tc.Context(), serviceAccountName,
 		&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
 			ExpirationSeconds: &expirationSeconds,
-			Audiences:         []string{"https://kubernetes.default.svc"},
 		}}, metav1.CreateOptions{},
 	)
 	if err != nil {
