@@ -171,6 +171,12 @@ func main() {
 		setupLog.Error(err, "Unable to create manager")
 		os.Exit(1)
 	}
+	managerClient := moncontroller.NewTargetedCacheClient(
+		mgr.GetClient(),
+		mgr.GetAPIReader(),
+		mgr.GetCache(),
+		targetedUnstructuredCacheGVKSet(os.Getenv("WEBHOOK_PROBE_NAMESPACE")),
+	)
 
 	deployer := deploy.NewDeployer(
 		deploy.WithFieldOwner("monitoring"),
@@ -183,7 +189,7 @@ func main() {
 	discoveryClient := discovery.NewDiscoveryClientForConfigOrDie(cfg)
 
 	if err := (&moncontroller.MonitoringReconciler{
-		Client:          mgr.GetClient(),
+		Client:          managerClient,
 		Scheme:          mgr.GetScheme(),
 		Deployer:        deployer,
 		DynamicClient:   dynamicClient,
@@ -195,7 +201,7 @@ func main() {
 
 	if enableWebhook {
 		injector := &monwebhook.Injector{
-			Client:  mgr.GetClient(),
+			Client:  mgr.GetAPIReader(),
 			Decoder: admission.NewDecoder(mgr.GetScheme()),
 		}
 		if err := injector.SetupWithManager(mgr); err != nil {
@@ -206,7 +212,7 @@ func main() {
 		// The probe namespace must carry monitoring.opendatahub.io/scrape=true for the
 		// webhook namespaceSelector to match the canary; the Helm chart provisions it.
 		if probeNamespace := os.Getenv("WEBHOOK_PROBE_NAMESPACE"); probeNamespace != "" {
-			probe := monwebhook.NewAdmissionProbe(mgr.GetClient(), probeNamespace, 5*time.Minute)
+			probe := monwebhook.NewAdmissionProbe(managerClient, probeNamespace, 5*time.Minute)
 			if err := mgr.Add(probe); err != nil {
 				setupLog.Error(err, "Unable to register webhook admission probe")
 				os.Exit(1)

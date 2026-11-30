@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	platformcommon "github.com/opendatahub-io/odh-platform-utilities/api/common"
@@ -192,7 +194,7 @@ type MonitoringReconciler struct {
 // +kubebuilder:rbac:groups=route.openshift.io,resources=routes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=route.openshift.io,resources=routes/custom-host,verbs=create
 // +kubebuilder:rbac:groups=operators.coreos.com,resources=operatorconditions,verbs=get;list;watch
-// +kubebuilder:rbac:groups=operators.coreos.com,resources=clusterserviceversions,verbs=list
+// +kubebuilder:rbac:groups=operators.coreos.com,resources=clusterserviceversions,verbs=list;watch
 // +kubebuilder:rbac:groups=olm.operatorframework.io,resources=clusterextensions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=config.openshift.io,resources=apiservers;infrastructures,verbs=get;list;watch
@@ -267,6 +269,7 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 		result = requeueForCOOVersionRefresh(result, cooCompatibilityConfigured, reconcileErr)
 		result = requeueForCollectorReadiness(result, monitoring, reconcileErr)
 		result = requeueForDCGMExporterRefresh(result, monitoring, reconcileErr)
+		result = requeueForOptionalResourceRefresh(result, monitoring, reconcileErr)
 		if reconcileErr != nil {
 			message := reconcileErr.Error()
 			cm.MarkFalse(string(platformcommon.ConditionTypeReady), "ReconcileFailed", message)
@@ -441,14 +444,6 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	// Periodic requeue when logs are enabled so that namespace discovery
-	// picks up new InferenceService/LLMInferenceService deployments without
-	// a dedicated watch (the CRDs are optional and a static watch would
-	// crash the controller if KServe is not installed).
-	if monitoring.Spec.Logs != nil {
-		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
-	}
-
 	// Every earlier return after the garbage collection sweep either already
 	// requeues (CA, endpoints, logs) or returns an error and lands in backoff.
 	// Bare success is the one path that would strand a failed sweep until some
@@ -528,6 +523,24 @@ func requeueForCollectorReadiness(result ctrl.Result, monitoring *v1alpha1.Monit
 	}
 
 	result.RequeueAfter = 30 * time.Second
+	return result
+}
+
+// requeueForOptionalResourceRefresh provides a bounded fallback for optional
+// APIs whose watches were unavailable when the controller started or whose
+// external status events were missed.
+func requeueForOptionalResourceRefresh(
+	result ctrl.Result,
+	monitoring *v1alpha1.Monitoring,
+	reconcileErr error,
+) ctrl.Result {
+	if reconcileErr != nil ||
+		result != (ctrl.Result{}) ||
+		monitoring.Spec.ManagementState == platformcommon.Removed ||
+		!monitoringUsesOptionalResources(monitoring) {
+		return result
+	}
+	result.RequeueAfter = 5 * time.Minute
 	return result
 }
 
@@ -1301,6 +1314,192 @@ func namespaceWatchPredicate() predicate.Funcs {
 	}
 }
 
+func monitoringUsesOptionalResources(monitoring *v1alpha1.Monitoring) bool {
+	return monitoring.Spec.Metrics != nil ||
+		monitoring.Spec.Traces != nil ||
+		monitoring.Spec.Logs != nil ||
+		monitoring.Spec.UsageLogs != nil
+}
+
+// optionalReconcileWatchGVKs are watched only when their APIs are available.
+// Creating static watches for optional CRDs makes controller setup fail on
+// clusters where those operators are not installed.
+var optionalReconcileWatchGVKs = []schema.GroupVersionKind{ //nolint:gochecknoglobals // Immutable watch configuration.
+	controllergvk.InferenceService,
+	controllergvk.LLMInferenceService,
+	controllergvk.OperatorCondition,
+	controllergvk.ClusterServiceVersion,
+	controllergvk.ClusterExtension,
+	controllergvk.Infrastructure,
+	controllergvk.OpenTelemetryCollector,
+	controllergvk.LokiStack,
+	controllergvk.ClusterLogForwarder,
+	controllergvk.Node,
+}
+
+func (r *MonitoringReconciler) resourceAvailable(gvk schema.GroupVersionKind) (bool, error) {
+	if r.DiscoveryClient == nil {
+		return false, nil
+	}
+	resources, err := r.DiscoveryClient.ServerResourcesForGroupVersion(gvk.GroupVersion().String())
+	if err != nil {
+		if k8serr.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("discovering %s: %w", gvk, err)
+	}
+	return slices.ContainsFunc(resources.APIResources, func(resource metav1.APIResource) bool {
+		return resource.Kind == gvk.Kind
+	}), nil
+}
+
+func discoveryResourcePredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func resourceStatusPredicate(matches func(client.Object) bool) predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return matches(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return matches(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !matches(e.ObjectNew) {
+				return false
+			}
+
+			oldObject, oldOK := e.ObjectOld.(*unstructured.Unstructured)
+			newObject, newOK := e.ObjectNew.(*unstructured.Unstructured)
+			if !oldOK || !newOK {
+				return true
+			}
+
+			return oldObject.GetGeneration() != newObject.GetGeneration() ||
+				!reflect.DeepEqual(oldObject.Object["status"], newObject.Object["status"])
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func resourceExistencePredicate(matches func(client.Object) bool) predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return matches(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return matches(e.Object)
+		},
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func relevantOperatorName(name string) bool {
+	return strings.HasPrefix(name, opentelemetryOperator+".") ||
+		strings.HasPrefix(name, certManagerOperator+".") ||
+		strings.HasPrefix(name, "openshift-cert-manager-operator.") ||
+		strings.HasPrefix(name, clusterObservabilityOperator+".") ||
+		strings.HasPrefix(name, tempoOperator+".") ||
+		strings.HasPrefix(name, lokiOperator+".") ||
+		strings.HasPrefix(name, clusterLoggingOperator+".")
+}
+
+func relevantClusterServiceVersion(obj client.Object) bool {
+	return obj.GetLabels()["olm.copiedFrom"] == "" && relevantOperatorName(obj.GetName())
+}
+
+func relevantOperatorCondition(obj client.Object) bool {
+	return relevantOperatorName(obj.GetName())
+}
+
+func relevantClusterExtension(obj client.Object) bool {
+	extension, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return true
+	}
+
+	packageName, found, err := unstructured.NestedString(
+		extension.Object,
+		"spec", "source", "catalog", "packageName",
+	)
+	if err != nil {
+		return true
+	}
+	return found && relevantOperatorPackage(packageName)
+}
+
+func relevantOperatorPackage(packageName string) bool {
+	switch packageName {
+	case opentelemetryOperator,
+		certManagerOperator,
+		"openshift-cert-manager-operator",
+		clusterObservabilityOperator,
+		tempoOperator,
+		lokiOperator,
+		clusterLoggingOperator:
+		return true
+	default:
+		return false
+	}
+}
+
+func optionalReconcileWatchPredicate(watchGVK schema.GroupVersionKind) predicate.Funcs {
+	switch watchGVK {
+	case controllergvk.InferenceService, controllergvk.LLMInferenceService:
+		return discoveryResourcePredicate()
+	case controllergvk.OperatorCondition:
+		return resourceExistencePredicate(relevantOperatorCondition)
+	case controllergvk.ClusterServiceVersion:
+		return resourceStatusPredicate(relevantClusterServiceVersion)
+	case controllergvk.ClusterExtension:
+		return resourceStatusPredicate(relevantClusterExtension)
+	case controllergvk.OpenTelemetryCollector:
+		return resourceStatusPredicate(func(obj client.Object) bool {
+			return obj.GetName() == openTelemetryCollectorName
+		})
+	case controllergvk.LokiStack:
+		return resourceStatusPredicate(func(obj client.Object) bool {
+			return obj.GetName() == lokiStackResourceName ||
+				obj.GetName() == usageLogsLokiStackResourceName
+		})
+	case controllergvk.ClusterLogForwarder:
+		return resourceStatusPredicate(func(obj client.Object) bool {
+			return obj.GetName() == clusterLogForwarderResourceName
+		})
+	case controllergvk.Node:
+		return nodeTopologyPredicate()
+	default:
+		return predicate.Funcs{}
+	}
+}
+
+func nodeTopologyPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		UpdateFunc:  nodeTopologyChanged,
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func nodeTopologyChanged(e event.UpdateEvent) bool {
+	oldNode, oldOK := e.ObjectOld.(*unstructured.Unstructured)
+	newNode, newOK := e.ObjectNew.(*unstructured.Unstructured)
+	if !oldOK || !newOK {
+		return true
+	}
+	oldUnschedulable, _, _ := unstructured.NestedBool(oldNode.Object, "spec", "unschedulable")
+	newUnschedulable, _, _ := unstructured.NestedBool(newNode.Object, "spec", "unschedulable")
+	return oldUnschedulable != newUnschedulable
+}
+
 // SetupWithManager registers the controller with the manager.
 func (r *MonitoringReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toSingleton := handler.EnqueueRequestsFromMapFunc(singletonRequests)
@@ -1331,7 +1530,7 @@ func (r *MonitoringReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return obj.GetName() == targetAllocatorSecretRBACName
 		}))
 
-	return ctrl.NewControllerManagedBy(mgr).
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.Monitoring{}).
 		// Watch managed resources for drift detection.
 		Watches(&rbacv1.Role{}, toSingleton, builder.WithPredicates(targetAllocatorRBACPredicate)).
@@ -1368,6 +1567,26 @@ func (r *MonitoringReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// Metadata-only avoids caching large OpenAPI schemas in memory.
 		Watches(&extv1.CustomResourceDefinition{}, toSingleton, builder.OnlyMetadata).
 		// Reconcile when cluster APIServer TLS profile changes.
-		Watches(&configv1.APIServer{}, toSingleton, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Complete(r)
+		Watches(&configv1.APIServer{}, toSingleton, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+
+	watchLog := logf.Log.WithName("optional-resource-watch")
+	for _, watchGVK := range optionalReconcileWatchGVKs {
+		available, err := r.resourceAvailable(watchGVK)
+		if err != nil {
+			watchLog.Error(err, "Skipping optional resource watch", "gvk", watchGVK.String())
+			continue
+		}
+		if !available {
+			continue
+		}
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(watchGVK)
+		controllerBuilder = controllerBuilder.Watches(
+			obj,
+			toSingleton,
+			builder.WithPredicates(optionalReconcileWatchPredicate(watchGVK)),
+		)
+	}
+
+	return controllerBuilder.Complete(r)
 }

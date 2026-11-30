@@ -30,6 +30,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
@@ -37,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	moncontroller "github.com/opendatahub-io/odh-observability/internal/controller"
+	controllergvk "github.com/opendatahub-io/odh-observability/internal/controller/gvk"
 )
 
 func byObjectEntry[T client.Object](t *testing.T, opts cache.Options) cache.ByObject {
@@ -304,6 +306,14 @@ func TestManagerCacheOptions_CacheNewValidation(t *testing.T) {
 	} {
 		mapper.Add(entry.gv.WithKind(entry.kind), entry.scope)
 	}
+	for _, targetGVK := range moncontroller.TargetedUnstructuredCacheGVKs() {
+		scope := meta.RESTScopeNamespace
+		switch targetGVK.Kind {
+		case "ClusterExtension", "Infrastructure", "Monitoring", "Node":
+			scope = meta.RESTScopeRoot
+		}
+		mapper.Add(targetGVK, scope)
+	}
 
 	for _, tc := range []struct {
 		name         string
@@ -436,4 +446,133 @@ func TestManagerCacheOptions_SameNamespaceIncludesPlatformConfigMap(t *testing.T
 	if nsCfg.LabelSelector != nil || nsCfg.FieldSelector != nil {
 		t.Fatalf("ConfigMap same-namespace entry should be unfiltered to include odh-monitoring-config, got %+v", nsCfg)
 	}
+}
+
+func TestManagerCacheOptions_TargetsHighVolumeUnstructuredReads(t *testing.T) {
+	opts, err := managerCacheOptionsWithProbeNamespace(
+		"redhat-ods-monitoring",
+		"redhat-ods-applications",
+		"odh-observability",
+		"monitoring-probe",
+	)
+	if err != nil {
+		t.Fatalf("managerCacheOptions failed: %v", err)
+	}
+
+	for _, gvk := range moncontroller.TargetedUnstructuredCacheGVKs() {
+		found := false
+		for obj := range opts.ByObject {
+			if cacheObjectGVK(obj) == gvk {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing targeted unstructured cache entry for %s", gvk)
+		}
+	}
+
+	// The high-volume namespaced readiness reads are constrained to the
+	// monitoring namespace instead of creating cluster-wide informers.
+	for _, gvk := range []schema.GroupVersionKind{
+		{
+			Group: "opentelemetry.io", Version: "v1beta1", Kind: "OpenTelemetryCollector",
+		},
+		{
+			Group: "loki.grafana.com", Version: "v1", Kind: "LokiStack",
+		},
+	} {
+		cfg := targetedUnstructuredCacheByGVK(t, opts, gvk)
+		if len(cfg.Namespaces) != 1 {
+			t.Fatalf("%s: Namespaces len = %d, want 1", gvk, len(cfg.Namespaces))
+		}
+		if _, ok := cfg.Namespaces["redhat-ods-monitoring"]; !ok {
+			t.Fatalf("%s: missing monitoring namespace cache entry", gvk)
+		}
+	}
+
+	clfGVK := schema.GroupVersionKind{
+		Group: "observability.openshift.io", Version: "v1", Kind: "ClusterLogForwarder",
+	}
+	clfCfg := targetedUnstructuredCacheByGVK(t, opts, clfGVK)
+	if len(clfCfg.Namespaces) != 1 || clfCfg.Namespaces[moncontroller.ClusterLoggingNamespace].LabelSelector != nil {
+		t.Fatalf("ClusterLogForwarder cache config = %+v, want only unfiltered openshift-logging", clfCfg)
+	}
+}
+
+func TestManagerCacheOptions_TargetsWebhookProbeNamespace(t *testing.T) {
+	opts, err := managerCacheOptionsWithProbeNamespace(
+		"redhat-ods-monitoring",
+		"redhat-ods-applications",
+		"odh-observability",
+		"monitoring-probe",
+	)
+	if err != nil {
+		t.Fatalf("managerCacheOptionsWithProbeNamespace failed: %v", err)
+	}
+
+	for _, gvk := range []schema.GroupVersionKind{
+		{
+			Group: "monitoring.rhobs", Version: "v1", Kind: "PodMonitor",
+		},
+	} {
+		cfg := targetedUnstructuredCacheByGVK(t, opts, gvk)
+		if len(cfg.Namespaces) != 1 {
+			t.Fatalf("%s: Namespaces len = %d, want 1", gvk, len(cfg.Namespaces))
+		}
+		if _, ok := cfg.Namespaces["monitoring-probe"]; !ok {
+			t.Fatalf("%s: missing webhook probe namespace cache entry", gvk)
+		}
+	}
+
+	if _, ok := targetedUnstructuredCacheGVKSet("monitoring-probe")[controllergvk.PodMonitor]; !ok {
+		t.Fatal("PodMonitor should be routed through the cache when a probe namespace is configured")
+	}
+}
+
+func TestManagerCacheOptions_WithoutProbeNamespaceOmitsPodMonitorCaches(t *testing.T) {
+	opts, err := managerCacheOptions("redhat-ods-monitoring", "redhat-ods-applications", "odh-observability")
+	if err != nil {
+		t.Fatalf("managerCacheOptions failed: %v", err)
+	}
+
+	for obj := range opts.ByObject {
+		gvk := cacheObjectGVK(obj)
+		if gvk == controllergvk.PodMonitor {
+			t.Fatalf("PodMonitor cache entry %s should be omitted without a probe namespace", gvk)
+		}
+	}
+
+	targets := targetedUnstructuredCacheGVKSet("")
+	if _, ok := targets[controllergvk.PodMonitor]; ok {
+		t.Fatal("PodMonitor should not be routed through the cache without a probe namespace")
+	}
+}
+
+func targetedUnstructuredCacheByGVK(t *testing.T, opts cache.Options, want schema.GroupVersionKind) cache.ByObject {
+	t.Helper()
+	for obj, cfg := range opts.ByObject {
+		if cacheObjectGVK(obj) == want {
+			return cfg
+		}
+	}
+	t.Fatalf("missing cache entry for %s", want)
+	return cache.ByObject{}
+}
+
+func unstructuredObjectGVK(obj client.Object) schema.GroupVersionKind {
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		return u.GroupVersionKind()
+	}
+	return schema.EmptyObjectKind.GroupVersionKind()
+}
+
+func cacheObjectGVK(obj client.Object) schema.GroupVersionKind {
+	if gvk := unstructuredObjectGVK(obj); gvk != schema.EmptyObjectKind.GroupVersionKind() {
+		return gvk
+	}
+	if _, ok := obj.(*corev1.ConfigMap); ok {
+		return controllergvk.ConfigMap
+	}
+	return schema.EmptyObjectKind.GroupVersionKind()
 }

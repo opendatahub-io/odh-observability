@@ -30,13 +30,16 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	moncontroller "github.com/opendatahub-io/odh-observability/internal/controller"
+	controllergvk "github.com/opendatahub-io/odh-observability/internal/controller/gvk"
 )
 
 const (
@@ -49,18 +52,25 @@ func managerCacheOptionsFromEnv() (cache.Options, error) {
 	if operatorName == "" {
 		operatorName = defaultOperatorName
 	}
-	return managerCacheOptions(
+	return managerCacheOptionsWithProbeNamespace(
 		os.Getenv("MONITORING_NAMESPACE"),
 		os.Getenv("POD_NAMESPACE"),
 		operatorName,
+		os.Getenv("WEBHOOK_PROBE_NAMESPACE"),
 	)
+}
+
+func managerCacheOptions(monitoringNS, podNS, operatorName string) (cache.Options, error) {
+	return managerCacheOptionsWithProbeNamespace(monitoringNS, podNS, operatorName, "")
 }
 
 // managerCacheOptions restricts controller-runtime informer caches so cluster-wide
 // user resources (such as ConfigMaps, Secrets, Services, and Roles) cannot bloat
 // memory or trigger OOMKill, while keeping every resource read or watched by the
 // reconciler and admission webhook visible.
-func managerCacheOptions(monitoringNS, podNS, operatorName string) (cache.Options, error) {
+func managerCacheOptionsWithProbeNamespace(
+	monitoringNS, podNS, operatorName, probeNamespace string,
+) (cache.Options, error) {
 	if operatorName == "" {
 		operatorName = defaultOperatorName
 	}
@@ -103,6 +113,7 @@ func managerCacheOptions(monitoringNS, podNS, operatorName string) (cache.Option
 		&corev1.ConfigMap{}:          configMapCacheByObject(monitoringNS, podNS, monitoringSelector),
 		&discoveryv1.EndpointSlice{}: endpointSliceCache,
 	}
+	addTargetedUnstructuredCacheEntries(byObject, monitoringNS, podNS, probeNamespace, monitoringSelector)
 
 	// Secret and NetworkPolicy watches/lookups include unlabeled resources in the
 	// effective monitoring namespace (user storage/credential Secrets, the
@@ -118,6 +129,68 @@ func managerCacheOptions(monitoringNS, podNS, operatorName string) (cache.Option
 		DefaultTransform: odhcache.StripUnusedFields(),
 		ByObject:         byObject,
 	}, nil
+}
+
+func addTargetedUnstructuredCacheEntries(
+	byObject map[client.Object]cache.ByObject,
+	monitoringNS, podNS, probeNamespace string,
+	monitoringSelector labels.Selector,
+) {
+	for _, gvk := range moncontroller.TargetedUnstructuredCacheGVKs() {
+		if gvk == controllergvk.ConfigMap {
+			continue
+		}
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(gvk)
+		config, ok := targetedUnstructuredCacheByObject(
+			gvk,
+			monitoringNS,
+			podNS,
+			probeNamespace,
+			monitoringSelector,
+		)
+		if ok {
+			byObject[obj] = config
+		}
+	}
+}
+
+func targetedUnstructuredCacheGVKSet(probeNamespace string) map[schema.GroupVersionKind]struct{} {
+	targets := moncontroller.TargetedUnstructuredCacheGVKSet()
+	if probeNamespace == "" {
+		delete(targets, controllergvk.PodMonitor)
+	}
+	return targets
+}
+
+func targetedUnstructuredCacheByObject(
+	resourceGVK schema.GroupVersionKind,
+	monitoringNS, podNS, probeNamespace string,
+	monitoringSelector labels.Selector,
+) (cache.ByObject, bool) {
+	switch resourceGVK {
+	case controllergvk.ConfigMap:
+		return configMapCacheByObject(monitoringNS, podNS, monitoringSelector), true
+	case controllergvk.OpenTelemetryCollector, controllergvk.LokiStack:
+		return monitoringNamespaceUnfilteredCacheByObject(monitoringNS, monitoringSelector), true
+	case controllergvk.ClusterLogForwarder:
+		return cache.ByObject{
+			Namespaces: map[string]cache.Config{
+				moncontroller.ClusterLoggingNamespace: {},
+			},
+		}, true
+	case controllergvk.PodMonitor:
+		if probeNamespace == "" {
+			return cache.ByObject{}, false
+		}
+		return cache.ByObject{
+			Namespaces: map[string]cache.Config{
+				probeNamespace: {},
+			},
+		}, true
+	default:
+		return cache.ByObject{}, true
+	}
 }
 
 // monitoringNamespaceUnfilteredCacheByObject caches all objects of the given
