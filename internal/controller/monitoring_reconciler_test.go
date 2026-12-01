@@ -48,6 +48,7 @@ import (
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -425,6 +426,122 @@ func TestRequeueForCollectorReadiness(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequeueForDCGMExporterRefresh(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(*v1alpha1.Monitoring)
+		pending   time.Duration
+		err       error
+		want      time.Duration
+	}{
+		{
+			name: "operator installed without the exporter refreshes",
+			configure: func(m *v1alpha1.Monitoring) {
+				m.Spec.Metrics = &v1alpha1.Metrics{}
+				markDCGMMissingOperator(m)
+			},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "operator removed while the Service is gone refreshes",
+			configure: func(m *v1alpha1.Monitoring) {
+				m.Spec.Metrics = &v1alpha1.Metrics{}
+				conditions.NewConditionsManager(m, m.Generation).MarkWarning(
+					conditions.ConditionDCGMExporterAvailable, conditions.DCGMExporterServiceNotFoundReason, "gone")
+			},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "metrics not configured is not a verdict to revisit",
+			configure: func(m *v1alpha1.Monitoring) {
+				markDCGMMissingOperator(m)
+			},
+			want: 0,
+		},
+		{
+			name: "scrape opt-out keeps its NotConfigured verdict",
+			configure: func(m *v1alpha1.Monitoring) {
+				disabled := false
+				m.Spec.Metrics = &v1alpha1.Metrics{BuiltinDCGMScrapeEnabled: &disabled}
+				markDCGMMissingOperator(m)
+			},
+			want: 0,
+		},
+		{
+			name: "healthy exporter is refreshed because an uninstall can leave the Service behind",
+			configure: func(m *v1alpha1.Monitoring) {
+				m.Spec.Metrics = &v1alpha1.Metrics{}
+				conditions.NewConditionsManager(m, m.Generation).MarkTrue(conditions.ConditionDCGMExporterAvailable)
+			},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "Removed state does not schedule refreshes",
+			configure: func(m *v1alpha1.Monitoring) {
+				m.Spec.ManagementState = platformcommon.Removed
+				m.Spec.Metrics = &v1alpha1.Metrics{}
+				markDCGMMissingOperator(m)
+			},
+			want: 0,
+		},
+		{
+			name: "unknown verdict keeps its short retry",
+			configure: func(m *v1alpha1.Monitoring) {
+				m.Spec.Metrics = &v1alpha1.Metrics{}
+				markDCGMMissingOperator(m)
+			},
+			pending: 30 * time.Second,
+			want:    30 * time.Second,
+		},
+		{
+			name: "reconcile errors land in backoff instead",
+			configure: func(m *v1alpha1.Monitoring) {
+				m.Spec.Metrics = &v1alpha1.Metrics{}
+				markDCGMMissingOperator(m)
+			},
+			err:  errors.New("boom"),
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMonitoring(v1alpha1.MonitoringInstanceName)
+			tt.configure(m)
+
+			result := requeueForDCGMExporterRefresh(reconcile.Result{RequeueAfter: tt.pending}, m, tt.err)
+			if result.RequeueAfter != tt.want {
+				t.Fatalf("RequeueAfter = %s, want %s", result.RequeueAfter, tt.want)
+			}
+		})
+	}
+}
+
+func TestRequeueForDCGMExporterRefresh_PreservesCollectorRetry(t *testing.T) {
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{}
+	m.Status.Conditions = []platformcommon.Condition{{
+		Type:   conditions.ConditionOpenTelemetryCollectorAvailable,
+		Status: metav1.ConditionFalse,
+	}}
+	conditions.NewConditionsManager(m, m.Generation).MarkTrue(conditions.ConditionDCGMExporterAvailable)
+
+	result := requeueForCollectorReadiness(reconcile.Result{}, m, nil)
+	result = requeueForDCGMExporterRefresh(result, m, nil)
+
+	if result.RequeueAfter != 30*time.Second {
+		t.Fatalf("collector readiness retry must win, got %s", result.RequeueAfter)
+	}
+}
+
+// markDCGMMissingOperator leaves the verdict an exporters-only configuration
+// keeps when the operator is absent, or when it is installed with the exporter
+// disabled and no Service ever appears.
+func markDCGMMissingOperator(m *v1alpha1.Monitoring) {
+	conditions.NewConditionsManager(m, m.Generation).MarkWarning(
+		conditions.ConditionDCGMExporterAvailable, conditions.MissingOperatorReason, conditions.GPUOperatorMissingMessage)
 }
 
 // TestReconcile_Removed: Monitoring with Removed state should short-circuit, set
@@ -1641,6 +1758,148 @@ func TestGarbageCollectionOwnershipAndNamespaceScope(t *testing.T) {
 	}
 }
 
+func TestOptionalReconcileWatchPredicateFiltersIrrelevantOperatorEvents(t *testing.T) {
+	relevantCSV := &unstructured.Unstructured{}
+	relevantCSV.SetGroupVersionKind(controllergvk.ClusterServiceVersion)
+	relevantCSV.SetName(clusterObservabilityOperator + ".v1.5.0")
+
+	irrelevantCSV := relevantCSV.DeepCopy()
+	irrelevantCSV.SetName("unrelated-operator.v1.0.0")
+
+	pred := optionalReconcileWatchPredicate(controllergvk.ClusterServiceVersion)
+	if !pred.Create(event.CreateEvent{Object: relevantCSV}) {
+		t.Fatal("relevant CSV create should enqueue Monitoring")
+	}
+	if pred.Create(event.CreateEvent{Object: irrelevantCSV}) {
+		t.Fatal("irrelevant CSV create should not enqueue Monitoring")
+	}
+
+	relevantExtension := &unstructured.Unstructured{}
+	relevantExtension.SetGroupVersionKind(controllergvk.ClusterExtension)
+	if err := unstructured.SetNestedField(
+		relevantExtension.Object,
+		clusterObservabilityOperator,
+		"spec", "source", "catalog", "packageName",
+	); err != nil {
+		t.Fatalf("setting ClusterExtension package name: %v", err)
+	}
+	irrelevantExtension := relevantExtension.DeepCopy()
+	if err := unstructured.SetNestedField(
+		irrelevantExtension.Object,
+		"unrelated-operator",
+		"spec", "source", "catalog", "packageName",
+	); err != nil {
+		t.Fatalf("setting unrelated ClusterExtension package name: %v", err)
+	}
+
+	pred = optionalReconcileWatchPredicate(controllergvk.ClusterExtension)
+	if !pred.Create(event.CreateEvent{Object: relevantExtension}) {
+		t.Fatal("relevant ClusterExtension create should enqueue Monitoring")
+	}
+	if pred.Create(event.CreateEvent{Object: irrelevantExtension}) {
+		t.Fatal("irrelevant ClusterExtension create should not enqueue Monitoring")
+	}
+}
+
+func TestOptionalReconcileWatchPredicateTracksRelevantStatusChanges(t *testing.T) {
+	oldCollector := &unstructured.Unstructured{}
+	oldCollector.SetGroupVersionKind(controllergvk.OpenTelemetryCollector)
+	oldCollector.SetName(openTelemetryCollectorName)
+	oldCollector.SetNamespace("monitoring")
+	oldCollector.Object["status"] = map[string]any{
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False"},
+		},
+	}
+
+	newCollector := oldCollector.DeepCopy()
+	newCollector.Object["status"] = map[string]any{
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "True"},
+		},
+	}
+
+	pred := optionalReconcileWatchPredicate(controllergvk.OpenTelemetryCollector)
+	if !pred.Update(event.UpdateEvent{ObjectOld: oldCollector, ObjectNew: newCollector}) {
+		t.Fatal("relevant status changes should enqueue Monitoring")
+	}
+	if pred.Update(event.UpdateEvent{ObjectOld: oldCollector, ObjectNew: oldCollector.DeepCopy()}) {
+		t.Fatal("unchanged status should not enqueue Monitoring")
+	}
+
+	otherCollector := newCollector.DeepCopy()
+	otherCollector.SetName("unrelated-collector")
+	if pred.Update(event.UpdateEvent{ObjectOld: newCollector, ObjectNew: otherCollector}) {
+		t.Fatal("unrelated collector should not enqueue Monitoring")
+	}
+}
+
+func TestMonitoringUsesOptionalResources(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*v1alpha1.Monitoring)
+		want  bool
+	}{
+		{
+			name:  "empty",
+			setup: func(*v1alpha1.Monitoring) {},
+			want:  false,
+		},
+		{
+			name:  "metrics",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.Metrics = &v1alpha1.Metrics{} },
+			want:  true,
+		},
+		{
+			name:  "traces",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.Traces = &v1alpha1.Traces{} },
+			want:  true,
+		},
+		{
+			name:  "logs",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.Logs = &v1alpha1.Logs{} },
+			want:  true,
+		},
+		{
+			name:  "usage logs",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.UsageLogs = &v1alpha1.UsageLogs{} },
+			want:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			monitoring := newMonitoring(v1alpha1.MonitoringInstanceName)
+			tt.setup(monitoring)
+			if got := monitoringUsesOptionalResources(monitoring); got != tt.want {
+				t.Fatalf("monitoringUsesOptionalResources() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRequeueForOptionalResourceRefresh(t *testing.T) {
+	monitoring := newMonitoring(v1alpha1.MonitoringInstanceName)
+	monitoring.Spec.Logs = &v1alpha1.Logs{}
+
+	if got := requeueForOptionalResourceRefresh(ctrl.Result{}, monitoring, nil); got.RequeueAfter != 5*time.Minute {
+		t.Fatalf("successful optional reconcile requeue = %s, want 5m", got.RequeueAfter)
+	}
+
+	existing := ctrl.Result{RequeueAfter: time.Minute}
+	if got := requeueForOptionalResourceRefresh(existing, monitoring, nil); got != existing {
+		t.Fatalf("existing requeue changed: got %#v, want %#v", got, existing)
+	}
+	if got := requeueForOptionalResourceRefresh(ctrl.Result{}, monitoring, errors.New("reconcile failed")); got != (ctrl.Result{}) {
+		t.Fatalf("failed reconcile should use controller backoff, got %#v", got)
+	}
+
+	monitoring.Spec.ManagementState = platformcommon.Removed
+	if got := requeueForOptionalResourceRefresh(ctrl.Result{}, monitoring, nil); got != (ctrl.Result{}) {
+		t.Fatalf("removed Monitoring should not requeue, got %#v", got)
+	}
+}
+
 func TestScopedClusterRBACGarbageCollection(t *testing.T) {
 	scheme := newTestScheme(t)
 	monitoring := newMonitoring(v1alpha1.MonitoringInstanceName)
@@ -2683,6 +2942,55 @@ func TestKorrel8rEndpointSliceWatch_EnqueuesForKorrel8rAndKubernetesAPI(t *testi
 	}
 }
 
+// TestDCGMExporterServiceWatch_EnqueuesForTheExporterOnly: the GPU Operator's
+// exporter Service carries no part-of label, so the managed watch skips it and
+// this narrow predicate is the only thing that refreshes the dependency verdict
+// when the exporter is enabled or removed.
+func TestDCGMExporterServiceWatch_EnqueuesForTheExporterOnly(t *testing.T) {
+	pred := predicate.NewPredicateFuncs(isDCGMExporterService)
+	for _, test := range []struct {
+		name    string
+		service *corev1.Service
+		want    bool
+	}{
+		{
+			name: "exporter Service",
+			service: &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Namespace: dcgmExporterNamespace,
+				Name:      dcgmExporterService,
+			}},
+			want: true,
+		},
+		{
+			name: "exporter name in another namespace",
+			service: &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "other-ns",
+				Name:      dcgmExporterService,
+			}},
+			want: false,
+		},
+		{
+			name: "another Service in the GPU Operator namespace",
+			service: &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Namespace: dcgmExporterNamespace,
+				Name:      "gpu-operator",
+			}},
+			want: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := pred.Create(event.CreateEvent{Object: test.service}); got != test.want {
+				t.Errorf("Create: want %t, got %t", test.want, got)
+			}
+			// Deletion matters as much as creation: a removed exporter Service
+			// has to turn the condition back over.
+			if got := pred.Delete(event.DeleteEvent{Object: test.service}); got != test.want {
+				t.Errorf("Delete: want %t, got %t", test.want, got)
+			}
+		})
+	}
+}
+
 // TestReconcile_ObservedGenerationSet: ObservedGeneration must match the CR generation.
 func TestReconcile_ObservedGenerationSet(t *testing.T) {
 	s := newTestScheme(t)
@@ -2707,5 +3015,49 @@ func TestReconcile_ObservedGenerationSet(t *testing.T) {
 
 	if got := m.Status.ObservedGeneration; got != 7 {
 		t.Errorf("ObservedGeneration: want 7, got %d", got)
+	}
+}
+
+func TestDCGMExporterCheckPending(t *testing.T) {
+	tests := []struct {
+		name   string
+		mark   func(cm *conditions.ConditionsManager)
+		absent bool
+		want   bool
+	}{
+		{name: "condition absent", absent: true, want: false},
+		{
+			name: "unobservable check is polled",
+			mark: func(cm *conditions.ConditionsManager) {
+				cm.MarkUnknown(conditions.ConditionDCGMExporterAvailable, "ExporterCheckFailed", "boom")
+			},
+			want: true,
+		},
+		{
+			name: "available exporter is a verdict, not a retry",
+			mark: func(cm *conditions.ConditionsManager) {
+				cm.MarkTrue(conditions.ConditionDCGMExporterAvailable)
+			},
+			want: false,
+		},
+		{
+			name: "missing exporter is a verdict, not a retry",
+			mark: func(cm *conditions.ConditionsManager) {
+				cm.MarkWarning(conditions.ConditionDCGMExporterAvailable, "MissingOperator", "no GPU Operator")
+			},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMonitoring(v1alpha1.MonitoringInstanceName)
+			if !tt.absent {
+				tt.mark(conditions.NewConditionsManager(m, m.Generation))
+			}
+			if got := dcgmExporterCheckPending(m); got != tt.want {
+				t.Errorf("dcgmExporterCheckPending: want %t, got %t", tt.want, got)
+			}
+		})
 	}
 }

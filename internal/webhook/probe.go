@@ -70,16 +70,31 @@ func init() {
 // It exposes Prometheus metrics that the MonitoringWebhookAdmissionPathDown alert
 // uses to detect webhook failures.
 type AdmissionProbe struct {
-	client       client.Client
+	client       client.Reader
+	writer       client.Client
 	namespace    string
 	interval     time.Duration
 	retryTimeout time.Duration
 	log          logr.Logger
 }
 
-func NewAdmissionProbe(client client.Client, namespace string, interval time.Duration) *AdmissionProbe {
+func NewAdmissionProbe(writer client.Client, namespace string, interval time.Duration) *AdmissionProbe {
+	return NewAdmissionProbeWithReader(writer, writer, namespace, interval)
+}
+
+// NewAdmissionProbeWithReader creates a probe that writes through the supplied
+// client and reads back through the supplied reader. The live reader avoids
+// stale or unavailable optional-resource informer caches while preserving the
+// manager client for create and update operations.
+func NewAdmissionProbeWithReader(
+	writer client.Client,
+	reader client.Reader,
+	namespace string,
+	interval time.Duration,
+) *AdmissionProbe {
 	return &AdmissionProbe{
-		client:       client,
+		client:       reader,
+		writer:       writer,
 		namespace:    namespace,
 		interval:     interval,
 		retryTimeout: 10 * time.Second,
@@ -179,7 +194,7 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 	}
 
 	if err != nil {
-		if err := p.client.Create(ctx, probePodMonitor); err != nil {
+		if err := p.writer.Create(ctx, probePodMonitor); err != nil {
 			p.log.Error(err, "failed to create probe PodMonitor")
 			webhookProbeFailuresTotal.Inc()
 			return
@@ -197,7 +212,7 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 		existingAnnotations["probe-updated-at"] = now.Format(time.RFC3339)
 		existing.SetAnnotations(existingAnnotations)
 
-		if err := p.client.Update(ctx, existing); err != nil {
+		if err := p.writer.Update(ctx, existing); err != nil {
 			p.log.Error(err, "failed to update probe PodMonitor")
 			webhookProbeFailuresTotal.Inc()
 			return
@@ -227,7 +242,7 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 			lastErr = errors.New("webhook did not add the scrape label")
 
 			current.SetAnnotations(mergeAnnotation(current.GetAnnotations(), "probe-retry-at", time.Now().Format(time.RFC3339Nano)))
-			if err := p.client.Update(ctx, current); err != nil && !k8serr.IsConflict(err) {
+			if err := p.writer.Update(ctx, current); err != nil && !k8serr.IsConflict(err) {
 				lastErr = fmt.Errorf("failed to re-trigger webhook admission: %w", err)
 			}
 		}
