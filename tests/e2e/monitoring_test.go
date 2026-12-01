@@ -1165,6 +1165,7 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 
 		t.Run("Integration — Thanos ⇄ Perses datasource wiring", tc.ValidateThanosPersesDatasourceIntegration)
 		t.Run("Integration — Perses datasource proxy namespace scoping", tc.ValidatePersesDatasourceProxyNamespaceScoping)
+		t.Run("Integration — Perses cluster-wide datasource authorization", tc.ValidatePersesClusterWideDatasourceAuthorization)
 	})
 }
 

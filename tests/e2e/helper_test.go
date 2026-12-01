@@ -54,6 +54,7 @@ const (
 	ThanosQuerierProxyName                 = "data-science-thanos-querier-proxy"
 	PersesName                             = "data-science-perses"
 	PersesDatasourceName                   = "data-science-prometheus-datasource"
+	DataScienceClusterPersesDatasourceName = "data-science-cluster-prometheus-datasource"
 	ClusterPrometheusDatasourceName        = "cluster-prometheus-datasource"
 	ClusterPrometheusTenancyDatasourceName = "cluster-prometheus-tenancy-datasource"
 	ClusterPrometheusDatasourceSecret      = "cluster-prometheus-datasource-secret"

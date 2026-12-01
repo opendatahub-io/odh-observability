@@ -88,8 +88,11 @@ const (
 	PersesTempoDashboardV1Alpha1Template             = "resources/perses-tempo-dashboard-v1alpha1.tmpl.yaml"
 	PersesTempoDashboardV1Alpha2Template             = "resources/perses-tempo-dashboard-v1alpha2.tmpl.yaml"
 	PersesDatasourcePrometheusTemplate               = "resources/perses-datasource-prometheus.tmpl.yaml"
+	PersesDatasourceDataScienceClusterTemplate       = "resources/perses-datasource-data-science-cluster.tmpl.yaml"
 	PersesDatasourceClusterPrometheusTemplate        = "resources/perses-datasource-cluster-prometheus.tmpl.yaml"
 	PersesDatasourceClusterPrometheusTenancyTemplate = "resources/perses-datasource-cluster-prometheus-tenancy.tmpl.yaml"
+	PersesGPUHealthDashboardV1Alpha1Template         = "resources/perses-gpu-health-dashboard-v1alpha1.tmpl.yaml"
+	PersesGPUHealthDashboardV1Alpha2Template         = "resources/perses-gpu-health-dashboard-v1alpha2.tmpl.yaml"
 	PrometheusClusterProxyTemplate                   = "resources/data-science-prometheus-cluster-proxy.tmpl.yaml"
 	TempoServiceCAConfigMapTemplate                  = "resources/tempo-service-ca-configmap.tmpl.yaml"
 	PersesOperatorAccessNetworkPolicyTemplate        = "resources/perses-operator-access-network-policy.tmpl.yaml"
@@ -726,8 +729,61 @@ func deployPersesPrometheusIntegration(
 	*sources = append(*sources,
 		src(PersesDatasourceClusterPrometheusTemplate),
 		src(PersesDatasourceClusterPrometheusTenancyTemplate),
+		src(PersesDatasourceDataScienceClusterTemplate),
 		src(PersesDatasourcePrometheusTemplate),
 	)
+	return nil
+}
+
+// deployPersesGPUHealthDashboard deploys the GPU health dashboard when built-in
+// metrics storage is configured, Perses is installed, and the monitoring stack,
+// Thanos Querier, and Perses datasources are available. Fleet panels read the
+// accelerator recording rules through the cluster-wide Data Science datasource;
+// the workload-correlation panel reads verified attribution through the
+// namespace-scoped Data Science datasource.
+//
+// The dashboard is best-effort and reports no condition of its own: the rules
+// it reads are covered by MonitoringStackAvailable and the datasource it pins
+// by PersesPrometheusDataSourceAvailable. It carries the part-of label so the
+// garbage collector removes it when storage or Perses goes away.
+func deployPersesGPUHealthDashboard(
+	ctx context.Context,
+	c client.Client,
+	monitoring *v1alpha1.Monitoring,
+	_ *conditions.ConditionsManager,
+	sources *[]rendertemplate.TemplateSource,
+	persesVersion string,
+	persesFound bool,
+) error {
+	if monitoring.Spec.Metrics == nil || monitoring.Spec.Metrics.Storage == nil || !persesFound {
+		return nil
+	}
+
+	for _, conditionType := range []string{
+		conditions.ConditionMonitoringStackAvailable,
+		conditions.ConditionThanosQuerierAvailable,
+		conditions.ConditionPersesPrometheusDataSourceAvailable,
+	} {
+		condition := libconditions.FindStatusCondition(monitoring, conditionType)
+		if condition == nil || condition.Status != metav1.ConditionTrue {
+			return nil
+		}
+	}
+
+	_, _, dashboardGVK := persesGVKs(persesVersion)
+	exists, err := hasCRD(ctx, c, dashboardGVK)
+	if err != nil {
+		return fmt.Errorf("checking PersesDashboard CRD: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+
+	dashboardTemplate := PersesGPUHealthDashboardV1Alpha1Template
+	if persesVersion == persesV1Alpha2 {
+		dashboardTemplate = PersesGPUHealthDashboardV1Alpha2Template
+	}
+	*sources = append(*sources, src(dashboardTemplate))
 	return nil
 }
 
