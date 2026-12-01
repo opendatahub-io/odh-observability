@@ -47,7 +47,10 @@ class LiveSetupContractTests(unittest.TestCase):
         skill = (Path(SCRIPT_DIR).parent / "SKILL.md").read_text(encoding="utf-8")
         setup = skill.split("### Live cleanup", 1)[0]
         self.assertEqual(setup.count('observability.opendatahub.io/live-test-run: "${RUN_ID}"'), 6)
+        cleanup = skill.split("### Live cleanup", 1)[1]
+        self.assertNotIn("--all-namespaces", cleanup)
         recovery = skill.split("Identify an abandoned run", 1)[1].split("```bash\n", 1)[1].split("\n```", 1)[0]
+        self.assertIn(': "${MONITORING_NAMESPACE:?', recovery)
         run_id = "abcdef0123456789abcdef0123456789"
         cases = (
             ("confirmed", f"{run_id}\n{run_id}\n", False, 4),
@@ -69,6 +72,7 @@ class LiveSetupContractTests(unittest.TestCase):
                     calls.write_text("", encoding="utf-8")
                     env = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "OC_CALLS": str(calls)}
                     env["OC_FAIL_GET"] = "1" if fail_get else "0"
+                    env["MONITORING_NAMESPACE"] = "redhat-ods-monitoring"
                     subprocess.run(["bash", "-c", recovery], input=user_input, text=True,
                                    capture_output=True, check=True, env=env)
                     deletes = [line for line in calls.read_text(encoding="utf-8").splitlines()
@@ -77,6 +81,9 @@ class LiveSetupContractTests(unittest.TestCase):
                     for command in deletes:
                         self.assertIn(f"observability.opendatahub.io/live-test-run={run_id}", command)
                         self.assertIn("app.kubernetes.io/part-of=observability-logs-query-live-test", command)
+                        if "networkpolic" in command:
+                            self.assertIn("-n redhat-ods-monitoring", command)
+                            self.assertNotIn("--all-namespaces", command)
 
     def test_live_result_sanitizer_removes_raw_data_and_logql(self) -> None:
         payload = {

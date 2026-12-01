@@ -87,11 +87,12 @@ when the skill itself must be exercised against a live RHOAI cluster. It was
 validated against the RHOAI `data-science-loki` gateway and intentionally keeps
 the test caller separate from operator-owned workloads.
 
-The temporary caller needs permission to create a namespace, ServiceAccount,
+The setup operator needs permission to create a namespace, ServiceAccount,
 ConfigMaps, Pod, two narrowly scoped ClusterRoles and bindings, and one
-NetworkPolicy. A cluster administrator or an appropriately delegated test
-operator must perform the setup. The query helper does not perform these
-privileged operations.
+NetworkPolicy, plus namespace-scoped NetworkPolicy get/list/delete access in
+the monitoring namespace for cleanup. A cluster administrator or an
+appropriately delegated test operator must perform the setup. The query helper
+does not perform these privileged operations.
 
 ### Live authorization contract
 
@@ -415,16 +416,18 @@ means the temporary NetworkPolicy selector or pod labels are wrong.
 
 The setup block installs an `EXIT` trap that removes the temporary resources,
 including the cluster-scoped RBAC, when the shell exits normally. If the shell
-was restarted before the trap ran, first list the labeled resources and their
-run IDs. NetworkPolicies may be in a non-default monitoring namespace:
+was restarted before the trap ran, set `MONITORING_NAMESPACE` to the validated
+monitoring namespace used by the abandoned run, then list the labeled resources
+and their run IDs. This keeps NetworkPolicy recovery namespace-scoped:
 
 ```bash
+: "${MONITORING_NAMESPACE:?Set MONITORING_NAMESPACE to the validated monitoring namespace before cleanup}"
 LABEL=app.kubernetes.io/part-of=observability-logs-query-live-test
 RUN_LABEL=observability.opendatahub.io/live-test-run
 oc get namespaces -l "$LABEL" -L "$RUN_LABEL"
 oc get clusterroles -l "$LABEL" -L "$RUN_LABEL"
 oc get clusterrolebindings -l "$LABEL" -L "$RUN_LABEL"
-oc get networkpolicies --all-namespaces -l "$LABEL" -L "$RUN_LABEL"
+oc get networkpolicies -n "$MONITORING_NAMESPACE" -l "$LABEL" -L "$RUN_LABEL"
 ```
 
 Identify an abandoned run from the listings, not a concurrent active run. Enter
@@ -432,15 +435,16 @@ its run ID below, inspect the matching resources, and confirm the same ID before
 deleting. Deleting its namespace also removes the pod and ConfigMaps.
 
 ```bash
+: "${MONITORING_NAMESPACE:?Set MONITORING_NAMESPACE to the validated monitoring namespace before cleanup}"
 if read -r -p "Abandoned run ID: " RUN_ID && [[ "$RUN_ID" =~ ^[0-9a-f]{32}$ ]]; then
   SELECTOR="app.kubernetes.io/part-of=observability-logs-query-live-test,observability.opendatahub.io/live-test-run=${RUN_ID}"
   if oc get namespaces -l "$SELECTOR" &&
      oc get clusterroles -l "$SELECTOR" &&
      oc get clusterrolebindings -l "$SELECTOR" &&
-     oc get networkpolicies --all-namespaces -l "$SELECTOR" &&
+     oc get networkpolicies -n "$MONITORING_NAMESPACE" -l "$SELECTOR" &&
      read -r -p "Type the run ID again to delete these resources: " CONFIRM_RUN_ID &&
      [[ "$CONFIRM_RUN_ID" == "$RUN_ID" ]]; then
-    oc delete networkpolicies --all-namespaces -l "$SELECTOR" --ignore-not-found
+    oc delete networkpolicies -n "$MONITORING_NAMESPACE" -l "$SELECTOR" --ignore-not-found
     oc delete clusterrolebindings -l "$SELECTOR" --ignore-not-found
     oc delete clusterroles -l "$SELECTOR" --ignore-not-found
     oc delete namespaces -l "$SELECTOR" --ignore-not-found
