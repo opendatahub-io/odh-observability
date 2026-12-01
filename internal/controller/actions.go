@@ -609,11 +609,11 @@ func deployPersesPrometheusIntegration(
 }
 
 // deployPersesGPUHealthDashboard deploys the GPU health dashboard when built-in
-// metrics storage is configured and Perses is installed. Every query reads the
-// accelerator recording rules, which exist exactly where metrics.storage does,
-// through the cluster-wide Data Science datasource: the namespace-enforcing
-// datasource cannot serve them because the proxy injects namespace= while the
-// series' default namespace identifies the collector target, not the workload.
+// metrics storage is configured, Perses is installed, and the monitoring stack,
+// Thanos Querier, and Perses datasources are available. Fleet panels read the
+// accelerator recording rules through the cluster-wide Data Science datasource;
+// the workload-correlation panel reads verified attribution through the
+// namespace-scoped Data Science datasource.
 //
 // The dashboard is best-effort and reports no condition of its own: the rules
 // it reads are covered by MonitoringStackAvailable and the datasource it pins
@@ -630,6 +630,17 @@ func deployPersesGPUHealthDashboard(
 ) error {
 	if monitoring.Spec.Metrics == nil || monitoring.Spec.Metrics.Storage == nil || !persesFound {
 		return nil
+	}
+
+	for _, conditionType := range []string{
+		conditions.ConditionMonitoringStackAvailable,
+		conditions.ConditionThanosQuerierAvailable,
+		conditions.ConditionPersesPrometheusDataSourceAvailable,
+	} {
+		condition := libconditions.FindStatusCondition(monitoring, conditionType)
+		if condition == nil || condition.Status != metav1.ConditionTrue {
+			return nil
+		}
 	}
 
 	_, _, dashboardGVK := persesGVKs(persesVersion)

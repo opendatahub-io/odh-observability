@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"cuelang.org/go/cue"
+	"cuelang.org/go/cue/cuecontext"
+	"cuelang.org/go/cue/load"
 	odhLabels "github.com/opendatahub-io/odh-platform-utilities/pkg/metadata/labels"
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -26,18 +29,17 @@ import (
 	"github.com/opendatahub-io/odh-observability/internal/controller/conditions"
 )
 
-// The GPU panels read accelerator_* through the cluster-wide Data Science lane:
-// the default namespace label identifies the collector target rather than the
-// GPU workload, so the namespace-scoped datasource cannot serve them, and
-// OpenShift Thanos never sees the Data Science recording rules.
-const clusterPrometheusDatasourceName = "data-science-cluster-prometheus-datasource"
+// Fleet GPU panels read unattributed accelerator_* series through the
+// cluster-wide Data Science lane. The by-project panel separately uses the
+// namespace-scoped lane for verified workload attribution.
+const dataScienceClusterPrometheusDatasourceName = "data-science-cluster-prometheus-datasource"
 const dataSciencePrometheusDatasourceName = "data-science-prometheus-datasource"
 
 // The capacity panel is the one query the Data Science stack cannot answer:
 // kube-state-metrics is scraped by OpenShift Monitoring, so that panel pins the
 // OCP admin lane instead. Both lanes are caller-token and cluster-wide, so the
 // dashboard never needs a namespace-scoped datasource.
-const ocpPrometheusDatasourceName = "cluster-prometheus-datasource"
+const openShiftClusterPrometheusDatasourceName = "cluster-prometheus-datasource"
 
 // noMatchForPerses models a cluster whose API server does not serve the Perses
 // group at all, the shape hasCRD treats as "CRD absent" rather than an error.
@@ -186,9 +188,9 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 			queries := gpuDashboardQueries(t, dashboard, tt.configPath...)
 			gotQueries := make([]string, 0, len(queries))
 			for _, q := range queries {
-				wantDatasource := clusterPrometheusDatasourceName
+				wantDatasource := dataScienceClusterPrometheusDatasourceName
 				if slices.Contains(ocpLaneQueries, q.query) {
-					wantDatasource = ocpPrometheusDatasourceName
+					wantDatasource = openShiftClusterPrometheusDatasourceName
 				} else if slices.Contains(namespaceScopedQueries, q.query) {
 					wantDatasource = dataSciencePrometheusDatasourceName
 				}
@@ -210,7 +212,8 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 				}
 			}
 
-			validateGPUDashboardSchema(t, dashboard.Object)
+			validateGPUDashboardEnvelopeSchema(t, dashboard.Object)
+			validateGPUDashboardPersesPluginSchemas(t, panels)
 
 			// Series names are the one place the dashboard needs Prometheus'
 			// {{label}} syntax, which the template engine would otherwise eat.
@@ -246,10 +249,10 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 	}
 }
 
-func validateGPUDashboardSchema(t *testing.T, dashboard any) {
+func validateGPUDashboardEnvelopeSchema(t *testing.T, dashboard any) {
 	t.Helper()
 
-	schemaBytes, err := os.ReadFile(filepath.Join("testdata", "perses_gpu_dashboard.schema.json"))
+	schemaBytes, err := os.ReadFile(filepath.Join("testdata", "perses_gpu_dashboard_envelope.schema.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +270,134 @@ func validateGPUDashboardSchema(t *testing.T, dashboard any) {
 		t.Fatal(err)
 	}
 	if err := schema.Validate(dashboard); err != nil {
-		t.Errorf("rendered dashboard does not match the Perses schema: %v", err)
+		t.Errorf("rendered dashboard does not match its CR envelope schema: %v", err)
+	}
+}
+
+type persesPluginSchemas struct {
+	context *cue.Context
+	schemas map[string]cue.Value
+}
+
+func loadPersesPluginSchemas(t *testing.T, category string, useQueryBase bool) *persesPluginSchemas {
+	t.Helper()
+
+	schemasPath := filepath.Join("testdata", "perses-v0.44.0", "cue", "schemas", category)
+	entries, err := os.ReadDir(schemasPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	context := cuecontext.New()
+	schemas := make(map[string]cue.Value)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pluginPath := filepath.Join(schemasPath, entry.Name())
+		instances := load.Instances([]string{}, &load.Config{
+			Dir:     pluginPath,
+			Package: "model",
+		})
+		if len(instances) != 1 {
+			t.Fatalf("expected one CUE instance for %s, got %d", pluginPath, len(instances))
+		}
+		if instances[0].Err != nil {
+			t.Fatalf("load Perses CUE schema %s: %v", pluginPath, instances[0].Err)
+		}
+		schema := context.BuildInstance(instances[0])
+		if schema.Err() != nil {
+			t.Fatalf("build Perses CUE schema %s: %v", pluginPath, schema.Err())
+		}
+		if useQueryBase {
+			baseBytes, err := os.ReadFile(filepath.Join("testdata", "perses-v0.44.0", "base_def_query.cue"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := context.CompileBytes(baseBytes)
+			if base.Err() != nil {
+				t.Fatalf("build Perses query base schema: %v", base.Err())
+			}
+			schema = base.Unify(schema)
+			if schema.Err() != nil {
+				t.Fatalf("unify Perses query base schema %s: %v", pluginPath, schema.Err())
+			}
+		}
+		kind, err := schema.LookupPath(cue.ParsePath("kind")).String()
+		if err != nil {
+			t.Fatalf("read kind from Perses CUE schema %s: %v", pluginPath, err)
+		}
+		schemas[kind] = schema
+	}
+	return &persesPluginSchemas{context: context, schemas: schemas}
+}
+
+func validateGPUDashboardPersesPluginSchemas(t *testing.T, panels map[string]any) {
+	t.Helper()
+
+	panelSchemas := loadPersesPluginSchemas(t, "panels", false)
+	querySchemas := loadPersesPluginSchemas(t, "queries", true)
+	for panelName, rawPanel := range panels {
+		panel, ok := rawPanel.(map[string]any)
+		if !ok {
+			t.Fatalf("panel %q has unexpected type %T", panelName, rawPanel)
+		}
+		plugin, found, err := unstructured.NestedMap(panel, "spec", "plugin")
+		if err != nil || !found {
+			t.Fatalf("panel %q plugin: found=%t error=%v", panelName, found, err)
+		}
+		validatePersesPlugin(t, panelSchemas, plugin, "panel", panelName)
+
+		queries, found, err := unstructured.NestedSlice(panel, "spec", "queries")
+		if err != nil || !found {
+			t.Fatalf("panel %q queries: found=%t error=%v", panelName, found, err)
+		}
+		for queryIndex, rawQuery := range queries {
+			query, ok := rawQuery.(map[string]any)
+			if !ok {
+				t.Fatalf("panel %q query %d has unexpected type %T", panelName, queryIndex, rawQuery)
+			}
+			queryPlugin, found, err := unstructured.NestedMap(query, "spec", "plugin")
+			if err != nil || !found {
+				t.Fatalf("panel %q query %d plugin: found=%t error=%v", panelName, queryIndex, found, err)
+			}
+			validatePersesPlugin(t, querySchemas, queryPlugin, "query", fmt.Sprintf("%s[%d]", panelName, queryIndex))
+		}
+	}
+}
+
+func validatePersesPlugin(
+	t *testing.T,
+	schemas *persesPluginSchemas,
+	plugin map[string]any,
+	pluginType, name string,
+) {
+	t.Helper()
+
+	pluginBytes, err := json.Marshal(plugin)
+	if err != nil {
+		t.Fatalf("marshal %s %q: %v", pluginType, name, err)
+	}
+	value := schemas.context.CompileBytes(pluginBytes)
+	if value.Err() != nil {
+		t.Fatalf("compile %s %q: %v", pluginType, name, value.Err())
+	}
+	kind, err := value.LookupPath(cue.ParsePath("kind")).String()
+	if err != nil {
+		t.Fatalf("read %s %q kind: %v", pluginType, name, err)
+	}
+	schema, ok := schemas.schemas[kind]
+	if !ok {
+		t.Errorf("%s %q uses unknown Perses plugin kind %q", pluginType, name, kind)
+		return
+	}
+	if err := value.Unify(schema).Validate(
+		cue.Concrete(true),
+		cue.Attributes(true),
+		cue.Definitions(true),
+		cue.Hidden(true),
+	); err != nil {
+		t.Errorf("%s %q does not match Perses v0.44.0 schema: %v", pluginType, name, err)
 	}
 }
 
@@ -325,12 +455,13 @@ func TestDeployPersesGPUHealthDashboard(t *testing.T) {
 	}
 
 	tests := []struct {
-		name          string
-		metrics       *v1alpha1.Metrics
-		persesFound   bool
-		dashboardCRD  bool
-		persesVersion string
-		wantTemplate  string
+		name              string
+		metrics           *v1alpha1.Metrics
+		persesFound       bool
+		dashboardCRD      bool
+		persesVersion     string
+		missingDependency string
+		wantTemplate      string
 	}{
 		{
 			name:          "metrics not configured",
@@ -361,6 +492,30 @@ func TestDeployPersesGPUHealthDashboard(t *testing.T) {
 			persesVersion: persesV1Alpha2,
 		},
 		{
+			name:              "MonitoringStack unavailable",
+			metrics:           metricsStorage(),
+			persesFound:       true,
+			dashboardCRD:      true,
+			persesVersion:     persesV1Alpha2,
+			missingDependency: conditions.ConditionMonitoringStackAvailable,
+		},
+		{
+			name:              "ThanosQuerier unavailable",
+			metrics:           metricsStorage(),
+			persesFound:       true,
+			dashboardCRD:      true,
+			persesVersion:     persesV1Alpha2,
+			missingDependency: conditions.ConditionThanosQuerierAvailable,
+		},
+		{
+			name:              "Perses datasource unavailable",
+			metrics:           metricsStorage(),
+			persesFound:       true,
+			dashboardCRD:      true,
+			persesVersion:     persesV1Alpha2,
+			missingDependency: conditions.ConditionPersesPrometheusDataSourceAvailable,
+		},
+		{
 			name:          "v1alpha2 cluster",
 			metrics:       metricsStorage(),
 			persesFound:   true,
@@ -389,6 +544,17 @@ func TestDeployPersesGPUHealthDashboard(t *testing.T) {
 			m := newMonitoring(v1alpha1.MonitoringInstanceName)
 			m.Spec.Metrics = tt.metrics
 			cm := conditions.NewConditionsManager(m, m.Generation)
+			for _, conditionType := range []string{
+				conditions.ConditionMonitoringStackAvailable,
+				conditions.ConditionThanosQuerierAvailable,
+				conditions.ConditionPersesPrometheusDataSourceAvailable,
+			} {
+				if tt.missingDependency == conditionType {
+					cm.MarkFalse(conditionType, "DependencyUnavailable", "dependency is unavailable")
+				} else if tt.wantTemplate != "" || tt.missingDependency != "" {
+					cm.MarkTrue(conditionType)
+				}
+			}
 
 			builder := fake.NewClientBuilder().WithScheme(s)
 			if !tt.dashboardCRD {
@@ -427,6 +593,9 @@ func TestDeployPersesGPUHealthDashboard_CRDCheckFailurePropagates(t *testing.T) 
 	m := newMonitoring(v1alpha1.MonitoringInstanceName)
 	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
 	cm := conditions.NewConditionsManager(m, m.Generation)
+	cm.MarkTrue(conditions.ConditionMonitoringStackAvailable)
+	cm.MarkTrue(conditions.ConditionThanosQuerierAvailable)
+	cm.MarkTrue(conditions.ConditionPersesPrometheusDataSourceAvailable)
 
 	cli := fake.NewClientBuilder().WithScheme(s).
 		WithInterceptorFuncs(interceptor.Funcs{
