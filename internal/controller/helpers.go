@@ -59,7 +59,7 @@ func hasCRD(ctx context.Context, c client.Client, g schema.GroupVersionKind) (bo
 		Kind:    g.Kind + "List",
 	})
 
-	if err := c.List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
+	if err := uncachedReader(c).List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
 		if meta.IsNoMatchError(err) || errors.IsNotFound(err) {
 			return false, nil
 		}

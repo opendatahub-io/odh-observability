@@ -1000,7 +1000,7 @@ func hasCRDWithVersion(ctx context.Context, c client.Client, gk schema.GroupKind
 		Version: version,
 		Kind:    gk.Kind + "List",
 	})
-	if err := c.List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
+	if err := uncachedReader(c).List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
 		if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return false, nil
 		}

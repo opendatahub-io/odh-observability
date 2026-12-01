@@ -266,6 +266,20 @@ var (
 		Kind:    "ClusterServiceVersion",
 	}
 
+	// OperatorCondition (operators.coreos.com/v2).
+	OperatorCondition = schema.GroupVersionKind{
+		Group:   "operators.coreos.com",
+		Version: "v2",
+		Kind:    "OperatorCondition",
+	}
+
+	// ClusterExtension (olm.operatorframework.io/v1).
+	ClusterExtension = schema.GroupVersionKind{
+		Group:   "olm.operatorframework.io",
+		Version: "v1",
+		Kind:    "ClusterExtension",
+	}
+
 	// InstallPlan (operators.coreos.com/v1alpha1).
 	InstallPlan = schema.GroupVersionKind{
 		Group:   "operators.coreos.com",
@@ -297,6 +311,13 @@ var (
 		Group:   "",
 		Version: "v1",
 		Kind:    "ConfigMap",
+	}
+
+	// Node (v1).
+	Node = schema.GroupVersionKind{
+		Group:   "",
+		Version: "v1",
+		Kind:    "Node",
 	}
 
 	Namespace = schema.GroupVersionKind{

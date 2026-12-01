@@ -46,6 +46,10 @@ renders into; without it the operator falls back to unscoped cluster-wide
 caches, which can use excessive memory and cannot read opted-out unlabeled
 resources (see [Environment Variables](#environment-variables)).
 
+High-volume unstructured reads use explicit per-resource informer caches. CRD
+existence probes and other unstructured lookups outside that target set remain
+live API-server reads rather than enabling a global unstructured cache.
+
 ### Deploy to a Cluster
 
 ```bash

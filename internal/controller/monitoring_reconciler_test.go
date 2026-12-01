@@ -48,6 +48,7 @@ import (
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1754,6 +1755,148 @@ func TestGarbageCollectionOwnershipAndNamespaceScope(t *testing.T) {
 	withoutUID.UID = ""
 	if shouldCollectTargetAllocatorRBAC(withoutUID, &staleTargetRole, staleTargetRole.GroupVersionKind(), nil) {
 		t.Error("GC must fail closed when the Monitoring UID is unavailable")
+	}
+}
+
+func TestOptionalReconcileWatchPredicateFiltersIrrelevantOperatorEvents(t *testing.T) {
+	relevantCSV := &unstructured.Unstructured{}
+	relevantCSV.SetGroupVersionKind(controllergvk.ClusterServiceVersion)
+	relevantCSV.SetName(clusterObservabilityOperator + ".v1.5.0")
+
+	irrelevantCSV := relevantCSV.DeepCopy()
+	irrelevantCSV.SetName("unrelated-operator.v1.0.0")
+
+	pred := optionalReconcileWatchPredicate(controllergvk.ClusterServiceVersion)
+	if !pred.Create(event.CreateEvent{Object: relevantCSV}) {
+		t.Fatal("relevant CSV create should enqueue Monitoring")
+	}
+	if pred.Create(event.CreateEvent{Object: irrelevantCSV}) {
+		t.Fatal("irrelevant CSV create should not enqueue Monitoring")
+	}
+
+	relevantExtension := &unstructured.Unstructured{}
+	relevantExtension.SetGroupVersionKind(controllergvk.ClusterExtension)
+	if err := unstructured.SetNestedField(
+		relevantExtension.Object,
+		clusterObservabilityOperator,
+		"spec", "source", "catalog", "packageName",
+	); err != nil {
+		t.Fatalf("setting ClusterExtension package name: %v", err)
+	}
+	irrelevantExtension := relevantExtension.DeepCopy()
+	if err := unstructured.SetNestedField(
+		irrelevantExtension.Object,
+		"unrelated-operator",
+		"spec", "source", "catalog", "packageName",
+	); err != nil {
+		t.Fatalf("setting unrelated ClusterExtension package name: %v", err)
+	}
+
+	pred = optionalReconcileWatchPredicate(controllergvk.ClusterExtension)
+	if !pred.Create(event.CreateEvent{Object: relevantExtension}) {
+		t.Fatal("relevant ClusterExtension create should enqueue Monitoring")
+	}
+	if pred.Create(event.CreateEvent{Object: irrelevantExtension}) {
+		t.Fatal("irrelevant ClusterExtension create should not enqueue Monitoring")
+	}
+}
+
+func TestOptionalReconcileWatchPredicateTracksRelevantStatusChanges(t *testing.T) {
+	oldCollector := &unstructured.Unstructured{}
+	oldCollector.SetGroupVersionKind(controllergvk.OpenTelemetryCollector)
+	oldCollector.SetName(openTelemetryCollectorName)
+	oldCollector.SetNamespace("monitoring")
+	oldCollector.Object["status"] = map[string]any{
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False"},
+		},
+	}
+
+	newCollector := oldCollector.DeepCopy()
+	newCollector.Object["status"] = map[string]any{
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "True"},
+		},
+	}
+
+	pred := optionalReconcileWatchPredicate(controllergvk.OpenTelemetryCollector)
+	if !pred.Update(event.UpdateEvent{ObjectOld: oldCollector, ObjectNew: newCollector}) {
+		t.Fatal("relevant status changes should enqueue Monitoring")
+	}
+	if pred.Update(event.UpdateEvent{ObjectOld: oldCollector, ObjectNew: oldCollector.DeepCopy()}) {
+		t.Fatal("unchanged status should not enqueue Monitoring")
+	}
+
+	otherCollector := newCollector.DeepCopy()
+	otherCollector.SetName("unrelated-collector")
+	if pred.Update(event.UpdateEvent{ObjectOld: newCollector, ObjectNew: otherCollector}) {
+		t.Fatal("unrelated collector should not enqueue Monitoring")
+	}
+}
+
+func TestMonitoringUsesOptionalResources(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*v1alpha1.Monitoring)
+		want  bool
+	}{
+		{
+			name:  "empty",
+			setup: func(*v1alpha1.Monitoring) {},
+			want:  false,
+		},
+		{
+			name:  "metrics",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.Metrics = &v1alpha1.Metrics{} },
+			want:  true,
+		},
+		{
+			name:  "traces",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.Traces = &v1alpha1.Traces{} },
+			want:  true,
+		},
+		{
+			name:  "logs",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.Logs = &v1alpha1.Logs{} },
+			want:  true,
+		},
+		{
+			name:  "usage logs",
+			setup: func(m *v1alpha1.Monitoring) { m.Spec.UsageLogs = &v1alpha1.UsageLogs{} },
+			want:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			monitoring := newMonitoring(v1alpha1.MonitoringInstanceName)
+			tt.setup(monitoring)
+			if got := monitoringUsesOptionalResources(monitoring); got != tt.want {
+				t.Fatalf("monitoringUsesOptionalResources() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRequeueForOptionalResourceRefresh(t *testing.T) {
+	monitoring := newMonitoring(v1alpha1.MonitoringInstanceName)
+	monitoring.Spec.Logs = &v1alpha1.Logs{}
+
+	if got := requeueForOptionalResourceRefresh(ctrl.Result{}, monitoring, nil); got.RequeueAfter != 5*time.Minute {
+		t.Fatalf("successful optional reconcile requeue = %s, want 5m", got.RequeueAfter)
+	}
+
+	existing := ctrl.Result{RequeueAfter: time.Minute}
+	if got := requeueForOptionalResourceRefresh(existing, monitoring, nil); got != existing {
+		t.Fatalf("existing requeue changed: got %#v, want %#v", got, existing)
+	}
+	if got := requeueForOptionalResourceRefresh(ctrl.Result{}, monitoring, errors.New("reconcile failed")); got != (ctrl.Result{}) {
+		t.Fatalf("failed reconcile should use controller backoff, got %#v", got)
+	}
+
+	monitoring.Spec.ManagementState = platformcommon.Removed
+	if got := requeueForOptionalResourceRefresh(ctrl.Result{}, monitoring, nil); got != (ctrl.Result{}) {
+		t.Fatalf("removed Monitoring should not requeue, got %#v", got)
 	}
 }
 
