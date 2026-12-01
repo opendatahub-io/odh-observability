@@ -80,7 +80,7 @@ spec:
         # list against the rules templates so a new record cannot silently
         # reopen the hole.
         - sourceLabels: [__name__]
-          regex: accelerator_dcgm_scrape_availability|accelerator_dcgm_scrape_up|accelerator_gpu_hours_allocated|accelerator_gpu_hours_allocated_by_cluster|accelerator_gpu_hours_allocated_by_device|accelerator_gpu_hours_allocated_by_model|accelerator_gpu_hours_allocated_by_namespace|accelerator_gpu_hours_allocated_by_namespace_queue|accelerator_gpu_hours_allocated_kueue|accelerator_gpu_hours_utilized|accelerator_gpu_hours_utilized_by_namespace|accelerator_gpu_utilization|accelerator_memory_used_bytes|accelerator_pod_owner|accelerator_power_usage_watts|accelerator_temperature_celsius
+          regex: accelerator_dcgm_scrape_availability|accelerator_dcgm_scrape_up|accelerator_gpu_hours_allocated|accelerator_gpu_hours_allocated_by_cluster|accelerator_gpu_hours_allocated_by_device|accelerator_gpu_hours_allocated_by_model|accelerator_gpu_hours_allocated_by_namespace|accelerator_gpu_hours_allocated_by_namespace_queue|accelerator_gpu_hours_allocated_kueue|accelerator_gpu_hours_utilized|accelerator_gpu_hours_utilized_by_namespace|accelerator_gpu_utilization|accelerator_gpu_utilization_inference|accelerator_memory_used_bytes|accelerator_pod_owner|accelerator_power_usage_watts|accelerator_temperature_celsius
           action: drop
         - sourceLabels: [k8s_namespace_name]
           regex: (.+)
