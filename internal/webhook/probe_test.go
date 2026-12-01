@@ -59,11 +59,12 @@ func gaugeValue(t *testing.T, g interface {
 	return 0
 }
 
-// newTestProbe returns an AdmissionProbe whose retryTimeout is short so failure
-// tests don't take 10 seconds.
+// newTestProbe returns an AdmissionProbe whose steady-state budgets are short so
+// failure tests don't take 10 seconds.
 func newTestProbe(c client.Client) *AdmissionProbe {
 	p := NewAdmissionProbe(c, probeTestNamespace, time.Minute)
-	p.retryTimeout = 200 * time.Millisecond
+	p.writeRetryTimeout = 200 * time.Millisecond
+	p.readBackTimeout = 200 * time.Millisecond
 	return p
 }
 
@@ -166,7 +167,7 @@ func TestRunProbe_EnrolledNamespace_Create(t *testing.T) {
 	p := newTestProbe(c)
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.retryTimeout)
+	p.runProbe(context.Background(), p.writeRetryTimeout, p.readBackTimeout)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
 		t.Errorf("expected no new failures, got %v", got)
@@ -185,9 +186,9 @@ func TestRunProbe_EnrolledNamespace_Update(t *testing.T) {
 
 	// First run creates the canary; the second exercises the Update branch, where
 	// the probe must strip the label so the objectSelector lets the webhook run again.
-	p.runProbe(context.Background(), p.retryTimeout)
+	p.runProbe(context.Background(), p.writeRetryTimeout, p.readBackTimeout)
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.retryTimeout)
+	p.runProbe(context.Background(), p.writeRetryTimeout, p.readBackTimeout)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
 		t.Errorf("expected no new failures on second run, got %v", got)
@@ -209,7 +210,7 @@ func TestRunProbe_UnenrolledNamespace(t *testing.T) {
 			p := newTestProbe(c)
 
 			beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-			p.runProbe(context.Background(), p.retryTimeout)
+			p.runProbe(context.Background(), p.writeRetryTimeout, p.readBackTimeout)
 
 			if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 1 {
 				t.Errorf("expected exactly one new failure for unenrolled namespace, got %v", got)
@@ -229,7 +230,7 @@ func TestRunProbe_MissingNamespace(t *testing.T) {
 	p := newTestProbe(c)
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.retryTimeout)
+	p.runProbe(context.Background(), p.writeRetryTimeout, p.readBackTimeout)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 1 {
 		t.Errorf("expected exactly one new failure when the probe namespace is missing, got %v", got)
@@ -244,7 +245,7 @@ func TestRunProbe_ExistingCanaryWithStaleLabel(t *testing.T) {
 	p := newTestProbe(c)
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.retryTimeout)
+	p.runProbe(context.Background(), p.writeRetryTimeout, p.readBackTimeout)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
 		t.Errorf("expected no new failures, got %v", got)
@@ -260,7 +261,8 @@ func TestStart_DoesNotRecordSuccessBeforeProbe(t *testing.T) {
 	webhookProbeLastSuccessTimestamp.Set(0)
 	c := selectorAwareWebhookClient(t, nil)
 	p := NewAdmissionProbe(c, probeTestNamespace, time.Hour)
-	p.retryTimeout = 50 * time.Millisecond
+	p.writeRetryTimeout = 50 * time.Millisecond
+	p.readBackTimeout = 50 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -276,7 +278,8 @@ func TestStart_DoesNotRecordSuccessBeforeProbe(t *testing.T) {
 func TestStart_ContextCancellation(t *testing.T) {
 	c := selectorAwareWebhookClient(t, enrolledNamespaceLabels)
 	p := NewAdmissionProbe(c, probeTestNamespace, 100*time.Millisecond)
-	p.retryTimeout = 50 * time.Millisecond
+	p.writeRetryTimeout = 50 * time.Millisecond
+	p.readBackTimeout = 50 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
@@ -334,7 +337,7 @@ func TestRunProbe_StartupRace_NoFalseFailure(t *testing.T) {
 	p.startupTimeout = 2 * time.Second // allow a few 500ms retries
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.startupTimeout)
+	p.runProbe(context.Background(), p.startupTimeout, p.startupTimeout)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
 		t.Errorf("expected no failure during startup race, got %v (attempts=%d)", got, attempts)
@@ -369,7 +372,7 @@ func TestRunProbe_StartupRace_Update_NoFalseFailure(t *testing.T) {
 	p.startupTimeout = 2 * time.Second
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.startupTimeout)
+	p.runProbe(context.Background(), p.startupTimeout, p.startupTimeout)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
 		t.Errorf("expected no failure during startup Update race, got %v (attempts=%d)", got, attempts)
@@ -379,47 +382,68 @@ func TestRunProbe_StartupRace_Update_NoFalseFailure(t *testing.T) {
 	}
 }
 
-// TestRunProbe_ContextCancelled_NoFailure confirms that a write aborted by context
-// cancellation (shutdown) is not counted as a probe failure.
-func TestRunProbe_ContextCancelled_NoFailure(t *testing.T) {
-	base := selectorAwareWebhookClient(t, enrolledNamespaceLabels)
-
-	var attempts int
-	c := &countingUnavailableClient{Client: base, failUntil: 1 << 30, attempts: &attempts}
-
-	p := newTestProbe(c)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+// TestRunProbe_IgnoreAdmitsUnmutated_UsesStartupBudget is failurePolicy=Ignore:
+// the write is admitted without the scrape label, and the webhook only mutates
+// once endpoints exist. That lag is longer than readBackTimeout, so the first
+// probe's read-back has to use startupTimeout or it records a startup failure.
+func TestRunProbe_IgnoreAdmitsUnmutated_UsesStartupBudget(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: probeTestNamespace, Labels: enrolledNamespaceLabels}}
+	base := fake.NewClientBuilder().WithScheme(newTestScheme()).WithObjects(ns).Build()
+	p := newTestProbe(base)
+	p.readBackTimeout = 200 * time.Millisecond
+	const startupBudget = 2 * time.Second
+	p.startupTimeout = startupBudget
+	// Longer than readBackTimeout, shorter than the startup budget.
+	c := &ignoreUntilClient{Client: base, mutateAt: time.Now().Add(800 * time.Millisecond)}
+	p.client = c
+	p.writer = c
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(ctx, time.Minute)
+	start := time.Now()
+	p.runProbe(context.Background(), p.startupTimeout, p.startupTimeout)
+	elapsed := time.Since(start)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
-		t.Errorf("expected no failure when context is cancelled, got %v", got)
+		t.Errorf("expected no failure while Ignore admits unmutated within the startup budget, got %v", got)
+	}
+	if elapsed <= p.readBackTimeout {
+		t.Errorf("probe returned before the endpoint lag; poll still bounded by readBackTimeout (%s)", p.readBackTimeout)
 	}
 }
 
-// TestRunProbe_ShortBudgetFailsFast confirms the point raised in review: the short
-// retryTimeout used on steady-state ticks expires before endpoints publish, so a
-// startup-length outage under that budget is counted — which is why the first probe
-// must use the longer startupTimeout instead.
-func TestRunProbe_ShortBudgetFailsFast(t *testing.T) {
-	base := selectorAwareWebhookClient(t, enrolledNamespaceLabels)
+// TestRunProbe_ContextCancelled_NoFailure confirms that shutdown is not a probe
+// failure. The real client returns context.Canceled from Get, and IgnoreNotFound
+// does not filter that. The fake client ignores ctx, so these clients return it.
+func TestRunProbe_ContextCancelled_NoFailure(t *testing.T) {
+	t.Run("namespace Get", func(t *testing.T) {
+		p := newTestProbe(&ctxHonoringClient{Client: selectorAwareWebhookClient(t, enrolledNamespaceLabels)})
 
-	var attempts int
-	// Unavailable for ~1.5s (3 attempts at 500ms); longer than the 300ms budget below.
-	c := &countingUnavailableClient{Client: base, failUntil: 3, attempts: &attempts}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 
-	p := newTestProbe(c)
-	p.retryTimeout = 300 * time.Millisecond
+		beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
+		p.runProbe(ctx, time.Minute, time.Minute)
 
-	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), p.retryTimeout)
+		if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
+			t.Errorf("expected no failure when namespace Get sees a cancelled context, got %v", got)
+		}
+	})
 
-	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 1 {
-		t.Errorf("expected one failure when the short budget expires before endpoints publish, got %v", got)
-	}
+	t.Run("existing PodMonitor Get", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		p := newTestProbe(&cancelAfterNamespaceGet{
+			Client: selectorAwareWebhookClient(t, enrolledNamespaceLabels),
+			cancel: cancel,
+		})
+
+		beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
+		p.runProbe(ctx, time.Minute, time.Minute)
+
+		if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 0 {
+			t.Errorf("expected no failure when the existing PodMonitor Get sees a cancelled context, got %v", got)
+		}
+	})
 }
 
 // TestRunProbe_PersistentUnavailable_CountsFailure confirms that if the webhook
@@ -434,7 +458,7 @@ func TestRunProbe_PersistentUnavailable_CountsFailure(t *testing.T) {
 	p := newTestProbe(c)
 
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), 300*time.Millisecond)
+	p.runProbe(context.Background(), 300*time.Millisecond, 300*time.Millisecond)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 1 {
 		t.Errorf("expected exactly one failure when webhook stays down, got %v", got)
@@ -452,7 +476,7 @@ func TestRunProbe_InFlightWriteStopsAtBudget(t *testing.T) {
 	const budget = 200 * time.Millisecond
 	start := time.Now()
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), budget)
+	p.runProbe(context.Background(), budget, budget)
 	elapsed := time.Since(start)
 
 	if got := gaugeValue(t, webhookProbeFailuresTotal) - beforeFailures; got != 1 {
@@ -479,7 +503,7 @@ func TestRunProbe_NoRetryAfterBudget(t *testing.T) {
 	const budget = 100 * time.Millisecond
 	start := time.Now()
 	beforeFailures := gaugeValue(t, webhookProbeFailuresTotal)
-	p.runProbe(context.Background(), budget)
+	p.runProbe(context.Background(), budget, budget)
 	elapsed := time.Since(start)
 
 	if attempts != 1 {
@@ -535,4 +559,65 @@ func (c *blockUntilCancelClient) Create(ctx context.Context, obj client.Object, 
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// ctxHonoringClient returns a cancelled context from Get. The fake client does not.
+type ctxHonoringClient struct {
+	client.Client
+}
+
+func (c *ctxHonoringClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// cancelAfterNamespaceGet lets the namespace read succeed, then cancels so the
+// following PodMonitor Get observes a shutdown the way the real client would.
+type cancelAfterNamespaceGet struct {
+	client.Client
+
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterNamespaceGet) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := c.Client.Get(ctx, key, obj, opts...)
+	if _, ok := obj.(*corev1.Namespace); ok {
+		c.cancel()
+	}
+	return err
+}
+
+// ignoreUntilClient admits writes without the scrape label until mutateAt,
+// matching failurePolicy=Ignore while the webhook has no endpoints.
+type ignoreUntilClient struct {
+	client.Client
+
+	mutateAt time.Time
+}
+
+func (c *ignoreUntilClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	c.admit(obj)
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *ignoreUntilClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	c.admit(obj)
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func (c *ignoreUntilClient) admit(obj client.Object) {
+	if time.Now().Before(c.mutateAt) {
+		return
+	}
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[labelMonitoring] = "true"
+	obj.SetLabels(labels)
 }
