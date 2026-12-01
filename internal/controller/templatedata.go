@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster"
@@ -82,6 +83,11 @@ const (
 	defaultTempoMemoryLimit   = "1Gi"
 	defaultTempoCPURequest    = "100m"
 	defaultTempoMemoryRequest = "256Mi"
+
+	tempoMonolithicGatewayServiceName = "tempo-data-science-tempomonolithic-gateway"
+	tempoMonolithicGatewayOTLPPort    = 4317
+	tempoStackGatewayServiceName      = "tempo-data-science-tempostack-gateway"
+	tempoStackGatewayOTLPPort         = 8090
 
 	defaultKorrel8rCPURequest         = "50m"
 	defaultKorrel8rMemoryRequest      = "64Mi"
@@ -157,6 +163,7 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"TempoStorage":                    false,
 		"Logs":                            monitoring.Spec.Logs != nil,
 		"AcceleratorMetrics":              monitoring.Spec.Metrics != nil,
+		"ClusterName":                     clusterName(ctx, c),
 		"OperatorNamespace":               operatorNamespace,
 		"OperatorName":                    getEnvOrDefault("OPERATOR_NAME", "odh-observability"),
 		"OperatorPodPrefix":               getEnvOrDefault("OPERATOR_POD_PREFIX", "odh-observability"),
@@ -831,14 +838,18 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 
 	switch backend {
 	case v1alpha1.StorageBackendPV:
-		templateData["TempoGatewayService"] = "tempo-data-science-tempomonolithic-gateway"
-		templateData["TempoEndpoint"] = fmt.Sprintf("tempo-data-science-tempomonolithic-gateway.%s.svc.cluster.local:4317", namespace)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://tempo-data-science-tempomonolithic-gateway.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo", namespace, namespace)
+		templateData["TempoGatewayService"] = tempoMonolithicGatewayServiceName
+		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
+			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayOTLPPort)
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
+			tempoMonolithicGatewayServiceName, namespace, namespace)
 		templateData["Size"] = traces.Storage.Size
 	case v1alpha1.StorageBackendS3, v1alpha1.StorageBackendGCS:
-		templateData["TempoGatewayService"] = "tempo-data-science-tempostack-gateway"
-		templateData["TempoEndpoint"] = fmt.Sprintf("tempo-data-science-tempostack-gateway.%s.svc.cluster.local:4317", namespace)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://tempo-data-science-tempostack-gateway.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo", namespace, namespace)
+		templateData["TempoGatewayService"] = tempoStackGatewayServiceName
+		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
+			tempoStackGatewayServiceName, namespace, tempoStackGatewayOTLPPort)
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
+			tempoStackGatewayServiceName, namespace, namespace)
 		templateData["Secret"] = traces.Storage.Secret
 	}
 
@@ -893,6 +904,65 @@ func getEnvOrDefault(envVar, defaultVal string) string {
 	return defaultVal
 }
 
+// lastClusterName preserves the last observed cluster identity across
+// transient Infrastructure lookup failures: one reconcile reads prod-a, the
+// next API call times out, and the operator must not strip the cluster label
+// from already-published recording-rule and MonitoringStack series until the
+// lookup recovers. Guarded for concurrent reconciles. The operator serves a
+// single cluster per process, so a package-level cache is the right scope.
+var lastClusterName struct {
+	sync.Mutex
+
+	name string
+}
+
+func rememberClusterName(name string) {
+	lastClusterName.Lock()
+	defer lastClusterName.Unlock()
+	lastClusterName.name = name
+}
+
+func recalledClusterName() string {
+	lastClusterName.Lock()
+	defer lastClusterName.Unlock()
+	return lastClusterName.name
+}
+
+// clusterName resolves the cluster identifier used by the accelerator
+// attribution recording rules and the MonitoringStack external labels: the
+// CLUSTER_NAME env var overrides, otherwise the OpenShift Infrastructure CR's
+// status.infrastructureName. A confirmed absence of the CRD or CR (vanilla
+// Kubernetes, or the CR not yet created) leaves the cluster label unset. An
+// unavailable API, in contrast, is not a failed observation: the last
+// successfully observed identity is preserved so a temporary lookup failure
+// cannot unlabel already-published series.
+func clusterName(ctx context.Context, c client.Client) string {
+	if name := getEnvOrDefault("CLUSTER_NAME", ""); name != "" {
+		return name
+	}
+
+	infra := &unstructured.Unstructured{}
+	infra.SetGroupVersionKind(gvk.Infrastructure)
+
+	if err := c.Get(ctx, client.ObjectKey{Name: "cluster"}, infra); err != nil {
+		// A missing CRD or CR just means no cluster label; anything else is
+		// an unavailable API, not a failed observation, so the established
+		// identity stands until the lookup recovers. Either way the
+		// reconcile must never fail.
+		if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) {
+			rememberClusterName("")
+			return ""
+		}
+		logf.FromContext(ctx).Error(err, "Failed to read Infrastructure CR, keeping last observed cluster name",
+			"lastObserved", recalledClusterName())
+		return recalledClusterName()
+	}
+
+	name, _, _ := unstructured.NestedString(infra.Object, "status", "infrastructureName")
+	rememberClusterName(name)
+	return name
+}
+
 // getPersesImage returns the Perses image from environment variable or default.
 // For RHOAI deployments, this is set via the CSV (via RHOAI-Build-Config/bundle/additional-images-patch.yaml).
 // For ODH deployments, this uses the default value below.
@@ -939,7 +1009,7 @@ func hasCRDWithVersion(ctx context.Context, c client.Client, gk schema.GroupKind
 		Version: version,
 		Kind:    gk.Kind + "List",
 	})
-	if err := c.List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
+	if err := uncachedReader(c).List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
 		if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return false, nil
 		}

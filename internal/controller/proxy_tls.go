@@ -60,9 +60,13 @@ var fipsApprovedProxyCurveIDs = map[int]struct{}{
 }
 
 func addTLSData(ctx context.Context, c client.Client, templateData map[string]any) error {
+	// TLS profile and FIPS detection read cluster-scoped configuration, including
+	// kube-system/cluster-config-v1. Use the live reader because the manager
+	// cache is intentionally namespace-scoped for ConfigMaps.
+	tlsReader := uncachedReader(c)
 	minVersion, cipherSuites, curvePreferences, err := pkgtls.FromAPIServerWithCurvePreferences(
 		ctx,
-		c,
+		tlsReader,
 		pkgtls.FormatGo,
 	)
 	if err != nil {
@@ -79,7 +83,7 @@ func addTLSData(ctx context.Context, c client.Client, templateData map[string]an
 		return err
 	}
 
-	fipsEnabled, err := platformcluster.IsFipsEnabled(ctx, c)
+	fipsEnabled, err := platformcluster.IsFipsEnabled(ctx, tlsReader)
 	if err != nil {
 		return fmt.Errorf("%w: determining cluster FIPS status: %w", errProxyTLSResolutionFailed, err)
 	}

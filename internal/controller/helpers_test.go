@@ -243,7 +243,7 @@ func TestListAllNamespacesFiltersSystemAndTerminatingNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := []string{"team-a", "team-b"}
+	want := []string{"redhat-ods-monitoring", "team-a", "team-b"}
 	if len(namespaces) != len(want) {
 		t.Fatalf("expected namespaces %v, got %v", want, namespaces)
 	}

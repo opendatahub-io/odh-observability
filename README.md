@@ -46,6 +46,10 @@ renders into; without it the operator falls back to unscoped cluster-wide
 caches, which can use excessive memory and cannot read opted-out unlabeled
 resources (see [Environment Variables](#environment-variables)).
 
+High-volume unstructured reads use explicit per-resource informer caches. CRD
+existence probes and other unstructured lookups outside that target set remain
+live API-server reads rather than enabling a global unstructured cache.
+
 ### Deploy to a Cluster
 
 ```bash
@@ -109,12 +113,22 @@ endpoints returned by `observability-endpoint-discovery`. Its documentation
 covers the required inventory, caller token, service CA, query, and result
 validation steps.
 
+### Logs query skill
+
+The read-only [`observability-logs-query`](skills/observability-logs-query/SKILL.md)
+skill queries bounded RHOAI forwarded application logs through the validated
+Loki endpoints returned by `observability-endpoint-discovery`. It keeps the
+historical Loki query lane separate from usage-log ingestion and direct pod-log
+fallback, and documents caller authentication, service CA, LogQL, result
+validation, and the least-privilege live-cluster setup and cleanup path.
+
 ### Testing
 
 ```bash
 make test              # Full pipeline: codegen + fmt + vet + unit tests
 make unit-test         # Unit tests only (fastest iteration)
 make test-verbose      # Unit tests with -v
+make logs-query-test   # Python tests for all observability skills
 
 # Single test
 go test ./internal/controller/ -run TestBuildTemplateData -v

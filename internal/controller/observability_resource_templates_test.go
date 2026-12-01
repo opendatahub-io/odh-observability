@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -145,6 +147,286 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 	})
 }
 
+type attributionRuleSpec struct {
+	record  string
+	expr    string
+	labels  map[string]string
+	noLabel bool
+}
+
+type attributionGroupSpec struct {
+	name  string
+	rules []attributionRuleSpec
+}
+
+// expectedLabels returns the static labels a rendered rule must carry, or nil
+// when it must carry no labels block at all. A cluster name adds the cluster
+// label to every rule, including the otherwise unlabeled pod-owner map.
+func (s attributionRuleSpec) expectedLabels(clusterName string) map[string]string {
+	want := map[string]string{}
+	if !s.noLabel {
+		maps.Copy(want, s.labels)
+	}
+	if clusterName != "" {
+		want["cluster"] = clusterName
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	return want
+}
+
+// wantAttributionGroups pins the accelerator attribution rule contract: the
+// group names, the 15s evaluation interval (per the epic), and the exact
+// expression of every recording rule.
+func wantAttributionGroups() []attributionGroupSpec {
+	return []attributionGroupSpec{
+		{
+			name: "rhoai.accelerator.attribution",
+			rules: []attributionRuleSpec{
+				{
+					record: "accelerator_gpu_hours_allocated",
+					expr: `max by (namespace, pod, modelName, UUID, gpu, Hostname, node) ` +
+						`((count_over_time(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0) ` +
+						`and (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}) ` +
+						`== on (UUID, gpu, Hostname, node) group_left ` +
+						`max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_utilized",
+					expr: `max by (namespace, pod, modelName, UUID, gpu, Hostname, node) ` +
+						`(avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) ` +
+						`and (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}) ` +
+						`== on (UUID, gpu, Hostname, node) group_left ` +
+						`max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+			},
+		},
+		{
+			name: "rhoai.accelerator.attribution_enrichment",
+			rules: []attributionRuleSpec{
+				{
+					record: "accelerator_gpu_hours_allocated_kueue",
+					expr: `(accelerator_gpu_hours_allocated * on (namespace, pod) group_left ` +
+						`(label_kueue_x_k8s_io_cluster_queue_name, label_kueue_x_k8s_io_local_queue_name) ` +
+						`kube_pod_labels{odh_federation_source="model-resources", ` +
+						`label_kueue_x_k8s_io_cluster_queue_name=~".+"}) or ` +
+						`(accelerator_gpu_hours_allocated unless on (namespace, pod) ` +
+						`kube_pod_labels{odh_federation_source="model-resources", ` +
+						`label_kueue_x_k8s_io_cluster_queue_name=~".+"})`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_pod_owner",
+					expr: `sum by (namespace, pod, owner_kind, owner_name) ` +
+						`(kube_pod_owner{odh_federation_source="model-resources"} ` +
+						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
+					noLabel: true,
+				},
+			},
+		},
+		{
+			name: "rhoai.accelerator.allocation",
+			rules: []attributionRuleSpec{
+				{
+					record: "accelerator_gpu_hours_allocated_by_namespace",
+					expr:   `sum by (namespace) (accelerator_gpu_hours_allocated)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_cluster",
+					expr:   `sum(accelerator_gpu_hours_allocated)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_model",
+					expr:   `sum by (modelName) (accelerator_gpu_hours_allocated)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_device",
+					expr:   `sum by (namespace, modelName, UUID) (accelerator_gpu_hours_allocated)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_namespace_queue",
+					expr:   `sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_utilized_by_namespace",
+					expr:   `sum by (namespace) (accelerator_gpu_hours_utilized)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+			},
+		},
+		{
+			name: "rhoai.accelerator.scrape_health",
+			rules: []attributionRuleSpec{
+				{
+					record: "accelerator_dcgm_scrape_up",
+					expr:   `up{exported_job="rhoai-accelerator-metrics"}`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_dcgm_scrape_availability",
+					expr:   `max by (node, component) (avg_over_time(up{exported_job="rhoai-accelerator-metrics"}[3m]))`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+			},
+		},
+	}
+}
+
+// attributionRulesByName flattens the rendered PrometheusRule groups into a
+// map keyed by recording rule name.
+func attributionRulesByName(t *testing.T, resource unstructured.Unstructured) map[string]map[string]any {
+	t.Helper()
+	groups, found, err := unstructured.NestedSlice(resource.Object, "spec", "groups")
+	if err != nil || !found {
+		t.Fatalf("PrometheusRule must carry spec.groups: found=%t error=%v", found, err)
+	}
+	rulesByName := make(map[string]map[string]any)
+	for _, rawGroup := range groups {
+		group, ok := rawGroup.(map[string]any)
+		if !ok {
+			t.Fatalf("PrometheusRule group has unexpected type %T", rawGroup)
+		}
+		groupRules, ok := group["rules"].([]any)
+		if !ok {
+			t.Fatalf("PrometheusRule group %q has unexpected rules type %T", group["name"], group["rules"])
+		}
+		for _, rawRule := range groupRules {
+			rule, ok := rawRule.(map[string]any)
+			if !ok {
+				t.Fatalf("recording rule has unexpected type %T", rawRule)
+			}
+			record, ok := rule["record"].(string)
+			if !ok {
+				t.Fatalf("recording rule has unexpected record type %T", rule["record"])
+			}
+			rulesByName[record] = rule
+		}
+	}
+	return rulesByName
+}
+
+// assertAttributionRuleGroups verifies a rendered attribution PrometheusRule
+// against wantAttributionGroups, including the optional static cluster label.
+func assertAttributionRuleGroups(t *testing.T, resources []unstructured.Unstructured, clusterName string) {
+	t.Helper()
+	if len(resources) != 1 {
+		t.Fatalf("expected one PrometheusRule, got %d resources", len(resources))
+	}
+	resource := resources[0]
+	if resource.GetAPIVersion() != "monitoring.rhobs/v1" || resource.GetKind() != "PrometheusRule" {
+		t.Fatalf("unexpected resource identity: apiVersion=%q kind=%q", resource.GetAPIVersion(), resource.GetKind())
+	}
+	if resource.GetName() != "data-science-accelerator-attribution-rules" || resource.GetNamespace() != testMonitoringNamespace {
+		t.Fatalf("unexpected PrometheusRule metadata: name=%q namespace=%q", resource.GetName(), resource.GetNamespace())
+	}
+	if labels := resource.GetLabels(); len(labels) != 1 || labels["platform.opendatahub.io/part-of"] != "monitoring" {
+		t.Fatalf("unexpected PrometheusRule labels: %#v", labels)
+	}
+
+	wantGroups := wantAttributionGroups()
+	groups, found, err := unstructured.NestedSlice(resource.Object, "spec", "groups")
+	if err != nil || !found || len(groups) != len(wantGroups) {
+		t.Fatalf("expected %d PrometheusRule groups: found=%t error=%v groups=%v", len(wantGroups), found, err, groups)
+	}
+	for i, wantGroup := range wantGroups {
+		group, ok := groups[i].(map[string]any)
+		if !ok {
+			t.Fatalf("PrometheusRule group has unexpected type %T", groups[i])
+		}
+		if group["name"] != wantGroup.name || group["interval"] != "15s" {
+			t.Fatalf("unexpected PrometheusRule group: %#v", group)
+		}
+		groupRules, ok := group["rules"].([]any)
+		if !ok {
+			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
+		}
+		if len(groupRules) != len(wantGroup.rules) {
+			t.Fatalf("group %q: expected %d rules, got %d", wantGroup.name, len(wantGroup.rules), len(groupRules))
+		}
+	}
+
+	actualRules := attributionRulesByName(t, resource)
+	for _, wantGroup := range wantGroups {
+		for _, want := range wantGroup.rules {
+			rule, found := actualRules[want.record]
+			if !found {
+				t.Errorf("group %q: recording rule %q is missing", wantGroup.name, want.record)
+				continue
+			}
+			if rule["expr"] != want.expr {
+				t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
+			}
+			wantLabels := want.expectedLabels(clusterName)
+			rawLabels, hasLabels := rule["labels"]
+			if wantLabels == nil {
+				if hasLabels {
+					t.Errorf("recording rule %q must carry no static labels, got %#v", want.record, rawLabels)
+				}
+				continue
+			}
+			labels, ok := rawLabels.(map[string]any)
+			if !ok || !reflect.DeepEqual(labels, stringMap(wantLabels)) {
+				t.Errorf("recording rule %q: want labels=%#v, got %#v", want.record, wantLabels, rawLabels)
+			}
+		}
+	}
+}
+
+func TestAcceleratorAttributionRulesTemplateContract(t *testing.T) {
+	renderData := func(clusterName string) map[string]any {
+		return map[string]any{
+			"AcceleratorMetrics":       true,
+			"BuiltinDCGMScrapeEnabled": true,
+			"ClusterName":              clusterName,
+			"Namespace":                testMonitoringNamespace,
+		}
+	}
+
+	t.Run("renders the attribution rules when the built-in DCGM scrape is enabled", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, AcceleratorAttributionRulesTemplate, renderData(""))
+		assertAttributionRuleGroups(t, resources, "")
+	})
+
+	t.Run("adds the cluster label to every rule when a cluster name is set", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, AcceleratorAttributionRulesTemplate, renderData("hub-spoke-1"))
+		assertAttributionRuleGroups(t, resources, "hub-spoke-1")
+	})
+
+	t.Run("does not render rules when accelerator metrics are disabled", func(t *testing.T) {
+		data := renderData("")
+		data["AcceleratorMetrics"] = false
+		resources := renderObservabilityTemplate(t, AcceleratorAttributionRulesTemplate, data)
+		if len(resources) != 0 {
+			t.Fatalf("expected no PrometheusRule resources when accelerator metrics are disabled, got %d", len(resources))
+		}
+	})
+
+	t.Run("does not render rules when the built-in DCGM scrape is disabled", func(t *testing.T) {
+		data := renderData("")
+		data["BuiltinDCGMScrapeEnabled"] = false
+		resources := renderObservabilityTemplate(t, AcceleratorAttributionRulesTemplate, data)
+		if len(resources) != 0 {
+			t.Fatalf("expected no PrometheusRule resources when the built-in DCGM scrape is disabled, got %d", len(resources))
+		}
+	})
+}
+
+func stringMap(in map[string]string) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func TestDeployMonitoringStackWithQuerierIncludesTelemetryResources(t *testing.T) {
 	scheme := newActionsTestScheme(t)
 	registerCRDs(scheme, gvk.MonitoringStack, gvk.ThanosQuerier)
@@ -174,6 +456,7 @@ func TestDeployMonitoringStackWithQuerierIncludesTelemetryResources(t *testing.T
 		AlertmanagerProxyNetworkPolicyTemplate,
 		AlertmanagerRouteTemplate,
 		AcceleratorRecordingRulesTemplate,
+		AcceleratorAttributionRulesTemplate,
 		PrometheusRouteTemplate,
 		PrometheusServiceOverrideTemplate,
 		PrometheusNetworkPolicyTemplate,
@@ -188,6 +471,46 @@ func TestDeployMonitoringStackWithQuerierIncludesTelemetryResources(t *testing.T
 		ThanosQuerierRouteTemplate,
 	}
 	assertTemplatePaths(t, sources, wantSources)
+}
+
+func TestMonitoringStackExternalLabelsFollowClusterName(t *testing.T) {
+	renderData := func(clusterName string) map[string]any {
+		return map[string]any{
+			"Namespace":        testMonitoringNamespace,
+			"StorageSize":      "5Gi",
+			"Replicas":         int64(2),
+			"StorageRetention": "90d",
+			"CPULimit":         "1",
+			"MemoryLimit":      "512Mi",
+			"CPURequest":       "100m",
+			"MemoryRequest":    "256Mi",
+			"ClusterName":      clusterName,
+		}
+	}
+
+	t.Run("adds the cluster external label when a cluster name is set", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, MonitoringStackTemplate, renderData("hub-spoke-1"))
+		if len(resources) != 1 {
+			t.Fatalf("expected one MonitoringStack, got %d resources", len(resources))
+		}
+		external, found, err := unstructured.NestedMap(resources[0].Object, "spec", "prometheusConfig", "externalLabels")
+		if err != nil || !found {
+			t.Fatalf("MonitoringStack must carry externalLabels: found=%t error=%v", found, err)
+		}
+		if external["cluster"] != "hub-spoke-1" {
+			t.Fatalf("unexpected externalLabels: %#v", external)
+		}
+	})
+
+	t.Run("omits externalLabels when no cluster name is set", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, MonitoringStackTemplate, renderData(""))
+		if len(resources) != 1 {
+			t.Fatalf("expected one MonitoringStack, got %d resources", len(resources))
+		}
+		if _, found, _ := unstructured.NestedMap(resources[0].Object, "spec", "prometheusConfig", "externalLabels"); found {
+			t.Fatal("MonitoringStack must not carry externalLabels without a cluster name")
+		}
+	})
 }
 
 func TestTempoRouteTargetsTheSecureGateway(t *testing.T) {
@@ -425,6 +748,25 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 		}
 	}
 
+	adminConfig, found, err := unstructured.NestedString(configMap.Object, "data", "kube-rbac-proxy-admin.yaml")
+	if err != nil || !found {
+		t.Fatalf("Thanos proxy cluster-wide authorization config is missing: found=%t error=%v", found, err)
+	}
+	for _, expected := range []string{
+		"apiGroup: monitoring.coreos.com",
+		"resource: prometheuses",
+		"subresource: api",
+		"name: k8s",
+		"verb: get",
+	} {
+		if !strings.Contains(adminConfig, expected) {
+			t.Errorf("Thanos proxy cluster-wide config must contain %q, got %q", expected, adminConfig)
+		}
+	}
+	if strings.Contains(adminConfig, "byQueryParameter") {
+		t.Errorf("cluster-wide config must not rewrite a namespace, got %q", adminConfig)
+	}
+
 	deployment := findRenderedResource(t, resources, "Deployment", "data-science-thanos-querier-proxy")
 	serviceAccount, found, err := unstructured.NestedString(
 		deployment.Object, "spec", "template", "spec", "serviceAccountName",
@@ -433,9 +775,10 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 		t.Fatalf("Thanos proxy must use its service account: found=%t value=%q error=%v", found, serviceAccount, err)
 	}
 	containers := nestedSliceAt(t, deployment, "spec", "template", "spec", "containers")
-	if len(containers) != 3 {
-		t.Fatalf("Thanos proxy must have kube-rbac-proxy, method-gate and prom-label-proxy containers, got %d", len(containers))
+	if len(containers) != 5 {
+		t.Fatalf("Thanos proxy must have the scoped and cluster-wide proxy/method-gate pairs plus prom-label-proxy, got %d", len(containers))
 	}
+	assertContainerPortNamesAreValid(t, containers)
 	assertContainerArgs(t, findContainer(t, containers, "kube-rbac-proxy"),
 		"--secure-listen-address=0.0.0.0:8443",
 		"--upstream=http://127.0.0.1:9092/",
@@ -461,10 +804,54 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 		"--upstream=http://127.0.0.1:9091",
 		"--allow-form-post",
 	)
+	assertContainerArgs(t, findContainer(t, containers, "method-gate-admin"),
+		"--listen=127.0.0.1:9093",
+		"--upstream=http://thanos-querier-data-science-thanos-querier."+testMonitoringNamespace+".svc.cluster.local:10902",
+		"--allow-form-post",
+	)
+	assertContainerArgs(t, findContainer(t, containers, "kube-rbac-proxy-admin"),
+		"--secure-listen-address=0.0.0.0:8444",
+		"--upstream=http://127.0.0.1:9093/",
+		"--config-file=/etc/kube-rbac-proxy/kube-rbac-proxy-admin.yaml",
+		"--tls-cert-file=/etc/tls/private/tls.crt",
+		"--tls-private-key-file=/etc/tls/private/tls.key",
+		"--tls-min-version="+proxyTLSVersion12,
+	)
 	service := findRenderedResource(t, resources, "Service", "data-science-thanos-querier-proxy")
 	ports := nestedSlice(t, service, "spec", "ports")
-	if len(ports) != 1 || asMap(t, ports[0])["port"] != int64(8443) || asMap(t, ports[0])["targetPort"] != "https" {
-		t.Fatalf("Thanos proxy Service must expose HTTPS port 8443: %#v", ports)
+	if len(ports) != 2 ||
+		asMap(t, ports[0])["port"] != int64(8443) || asMap(t, ports[0])["targetPort"] != "https" ||
+		asMap(t, ports[1])["port"] != int64(8444) || asMap(t, ports[1])["targetPort"] != "https-admin" {
+		t.Fatalf("Thanos proxy Service must expose HTTPS 8443 (scoped) and 8444 (cluster-wide): %#v", ports)
+	}
+}
+
+func TestThanosQuerierClusterWideLaneRequiresExplicitMetricsAccess(t *testing.T) {
+	resources := renderObservabilityTemplate(t, ThanosQuerierProxyTemplate, proxyTemplateData())
+	configMap := findRenderedResource(t, resources, "ConfigMap", "data-science-thanos-querier-proxy-config")
+	adminConfig, found, err := unstructured.NestedString(configMap.Object, "data", "kube-rbac-proxy-admin.yaml")
+	if err != nil || !found {
+		t.Fatalf("Thanos proxy cluster-wide authorization config is missing: found=%t error=%v", found, err)
+	}
+
+	// A caller allowed to read node metrics must not thereby gain arbitrary
+	// Data Science PromQL access. The lane requires the explicit OpenShift
+	// cluster-metrics permission granted by cluster-monitoring-view.
+	for _, forbidden := range []string{"apiGroup: metrics.k8s.io", "resource: nodes"} {
+		if strings.Contains(adminConfig, forbidden) {
+			t.Fatalf("cluster-wide lane must not authorize node-metrics-only callers with %q:\n%s", forbidden, adminConfig)
+		}
+	}
+	for _, required := range []string{
+		"apiGroup: monitoring.coreos.com",
+		"resource: prometheuses",
+		"subresource: api",
+		"name: k8s",
+		"verb: get",
+	} {
+		if !strings.Contains(adminConfig, required) {
+			t.Fatalf("cluster-wide lane must require explicit metrics access %q:\n%s", required, adminConfig)
+		}
 	}
 }
 
@@ -477,8 +864,8 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 		t.Fatalf("Thanos proxy NetworkPolicy must select the proxy pods: found=%t value=%q error=%v", found, selector, err)
 	}
 	ingress := nestedSlice(t, policy, "spec", "ingress")
-	if len(ingress) != 2 {
-		t.Fatalf("Thanos proxy NetworkPolicy must have gateway and Perses ingress rules, got %d", len(ingress))
+	if len(ingress) != 3 {
+		t.Fatalf("Thanos proxy NetworkPolicy must have gateway and both Perses ingress rules, got %d", len(ingress))
 	}
 
 	gatewayRule := asMap(t, ingress[0])
@@ -519,6 +906,20 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 	persesPorts, ok := persesRule["ports"].([]any)
 	if !ok || len(persesPorts) != 1 || asMap(t, persesPorts[0])["port"] != int64(8443) {
 		t.Fatalf("Thanos proxy NetworkPolicy Perses rule must allow HTTPS 8443: %#v", persesRule["ports"])
+	}
+
+	adminRule := asMap(t, ingress[2])
+	adminFrom, ok := adminRule["from"].([]any)
+	if !ok || len(adminFrom) != 1 {
+		t.Fatalf("Thanos proxy NetworkPolicy cluster-wide rule must have one ingress source, got %#v", adminRule["from"])
+	}
+	adminSelector, found, err := unstructured.NestedStringMap(asMap(t, asMap(t, adminFrom[0])["podSelector"]), "matchLabels")
+	if err != nil || !found || !reflect.DeepEqual(adminSelector, wantPerses) {
+		t.Fatalf("cluster-wide lane must be reachable from Perses only: got %#v, error=%v", adminSelector, err)
+	}
+	adminPorts, ok := adminRule["ports"].([]any)
+	if !ok || len(adminPorts) != 1 || asMap(t, adminPorts[0])["port"] != int64(8444) {
+		t.Fatalf("Thanos proxy NetworkPolicy must allow Perses on the cluster-wide port 8444: %#v", adminRule["ports"])
 	}
 }
 
@@ -1496,6 +1897,7 @@ func TestDeployPersesPrometheusIntegrationSelectsDatasourceTemplates(t *testing.
 			wantPersesDatasources := []string{
 				PersesDatasourceClusterPrometheusTemplate,
 				PersesDatasourceClusterPrometheusTenancyTemplate,
+				PersesDatasourceDataScienceClusterTemplate,
 				PersesDatasourcePrometheusTemplate,
 			}
 			assertTemplatePaths(t, sources, wantPersesDatasources)
@@ -1775,6 +2177,36 @@ func findContainer(t *testing.T, containers []any, name string) map[string]any {
 	}
 	t.Fatalf("container %q was not rendered", name)
 	return nil
+}
+
+// assertContainerPortNamesAreValid enforces the API server's IANA_SVC_NAME cap
+// on container port names. Nothing in the Go types or the renderer catches it,
+// and because each Deployment is applied as one object a single over-long name
+// rejects the whole apply, which leaves the controller reconcile-erroring rather
+// than reporting one bad field.
+func assertContainerPortNamesAreValid(t *testing.T, containers []any) {
+	t.Helper()
+	ianaServiceName := regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	for _, rawContainer := range containers {
+		container := asMap(t, rawContainer)
+		ports, _, err := unstructured.NestedSlice(container, "ports")
+		if err != nil {
+			t.Fatalf("container %q ports: %v", container["name"], err)
+		}
+		for _, rawPort := range ports {
+			name, _ := asMap(t, rawPort)["name"].(string)
+			if name == "" {
+				continue
+			}
+			if len(name) > 15 {
+				t.Errorf("container %q port name %q is %d characters; the API server caps it at 15",
+					container["name"], name, len(name))
+			}
+			if !ianaServiceName.MatchString(name) {
+				t.Errorf("container %q port name %q is not a valid IANA service name", container["name"], name)
+			}
+		}
+	}
 }
 
 func assertContainerArgs(t *testing.T, container map[string]any, expected ...string) {
