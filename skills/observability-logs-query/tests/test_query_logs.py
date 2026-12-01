@@ -5,10 +5,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import sys
+import threading
+import time
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -271,6 +275,68 @@ class QueryLogsTests(unittest.TestCase):
         request = opener.open.call_args.args[0]
         self.assertEqual(request.method, "GET")
         self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+
+    def test_deadline_interrupts_slow_streaming_body(self) -> None:
+        class SlowBodyHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"null"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                for index, byte in enumerate(body):
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    if index < len(body) - 1:
+                        time.sleep(0.1)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowBodyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+
+        args = search_args(timeout=0.25, ca_file=None)
+        previous_handler = signal.getsignal(signal.SIGALRM)
+        start = time.monotonic()
+        with patch.dict(os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}):
+            with self.assertRaises(query_logs.QueryError) as context:
+                query_logs.request_loki(f"http://127.0.0.1:{server.server_port}", {}, args)
+
+        self.assertEqual(context.exception.kind, "transport_error")
+        self.assertIn("deadline exceeded", context.exception.message)
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertEqual(signal.getsignal(signal.SIGALRM), previous_handler)
+
+    def test_deadline_does_not_override_active_timer_or_run_in_worker_thread(self) -> None:
+        handler = signal.getsignal(signal.SIGALRM)
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        try:
+            with self.assertRaises(query_logs.QueryError):
+                with query_logs.request_deadline(0.1):
+                    self.fail("active timer must not be replaced")
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+            self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+        errors: list[str] = []
+
+        def run_in_thread() -> None:
+            try:
+                with query_logs.request_deadline(0.1):
+                    self.fail("a worker thread must not take over SIGALRM")
+            except query_logs.QueryError as error:
+                errors.append(error.kind)
+
+        thread = threading.Thread(target=run_in_thread)
+        thread.start()
+        thread.join()
+        self.assertEqual(errors, ["transport_error"])
 
     def test_rejects_oversized_success_and_error_responses(self) -> None:
         args = search_args(max_response_bytes=1, ca_file=None)

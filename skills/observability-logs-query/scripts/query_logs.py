@@ -8,8 +8,11 @@ import json
 import math
 import os
 import re
+import signal
 import ssl
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -495,6 +498,30 @@ def read_limited(response: Any, maximum: int) -> bytes:
     return b"".join(chunks)
 
 
+@contextmanager
+def request_deadline(timeout: float) -> Iterator[None]:
+    """Interrupt even a slow-streaming socket read at the wall-clock deadline."""
+    if not hasattr(signal, "setitimer") or not hasattr(signal, "SIGALRM"):
+        raise QueryError("transport_error", "request deadlines require POSIX interval timers", 4)
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    if any(signal.getitimer(signal.ITIMER_REAL)):
+        raise QueryError("transport_error", "cannot use request deadline while another timer is active", 4)
+
+    def expire(signum: int, frame: Any) -> None:
+        raise TimeoutError("Loki request deadline exceeded")
+
+    try:
+        signal.signal(signal.SIGALRM, expire)
+    except ValueError as error:
+        raise QueryError("transport_error", "request deadlines require the main thread", 4) from error
+    try:
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
 def response_warnings(payload: dict[str, Any]) -> list[str]:
     warnings = payload.get("warnings", [])
     if (
@@ -574,22 +601,27 @@ def request_loki(
     request = Request(request_url, headers=headers, method="GET")
     try:
         opener = build_opener(NoRedirectHandler(), HTTPSHandler(context=context))
-        with opener.open(request, timeout=args.timeout) as response:
-            raw = read_limited(response, args.max_response_bytes)
-    except HTTPError as error:
-        message = str(error.reason)
-        warnings: list[str] = []
-        try:
-            payload = json.loads(read_limited(error, args.max_response_bytes))
-            if isinstance(payload, dict):
-                message = response_message(payload.get("error") or payload.get("message") or message)
-                warnings = response_warnings(payload)
-        except QueryError as response_error:
-            if response_error.kind == "response_too_large":
-                raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
-        raise QueryError("http_error", f"Loki endpoint returned HTTP {error.code}: {message}", 4, warnings) from error
+        with request_deadline(args.timeout):
+            try:
+                with opener.open(request, timeout=args.timeout) as response:
+                    raw = read_limited(response, args.max_response_bytes)
+            except HTTPError as error:
+                message = str(error.reason)
+                warnings: list[str] = []
+                try:
+                    with error:
+                        payload = json.loads(read_limited(error, args.max_response_bytes))
+                    if isinstance(payload, dict):
+                        message = response_message(payload.get("error") or payload.get("message") or message)
+                        warnings = response_warnings(payload)
+                except QueryError as response_error:
+                    if response_error.kind == "response_too_large":
+                        raise
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+                raise QueryError(
+                    "http_error", f"Loki endpoint returned HTTP {error.code}: {message}", 4, warnings
+                ) from error
     except (URLError, TimeoutError, OSError) as error:
         raise QueryError("transport_error", f"Loki request failed: {error}", 4) from error
     try:

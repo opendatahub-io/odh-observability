@@ -472,8 +472,10 @@ temporary RBAC and NetworkPolicy shape used above.
 - The default maximum search window is 24 hours. Results are limited to at
   most 500 entries, with a default of 100. The default direction is
   `backward`; use `forward` for oldest-first results.
-- The helper enforces a 120-second maximum request timeout and a 5 MiB maximum
-  response by default.
+- The helper enforces a 120-second maximum wall-clock request deadline and a
+  5 MiB maximum response by default. The deadline covers connection setup,
+  response headers, body streaming, and error-body reads; incoming bytes do not
+  reset it.
 - The normal RHOAI logs lane uses tenant `application` and the discovered
   `X-Scope-OrgID: application` header. The helper rejects any other tenant or
   scope; do not substitute a tenant from user input.
