@@ -894,10 +894,19 @@ func savePersesDemotionPendingEntries(ctx context.Context, c client.Client, moni
 		}
 		annotations[persesDemotionPendingAnnotation] = string(raw)
 	}
-	monitoring.SetAnnotations(annotations)
-	if err := c.Update(ctx, monitoring); err != nil {
+	// Write through a copy: the typed client decodes the Update response into
+	// the object it is handed, and that response carries the STORED status —
+	// decoding it into `monitoring` would revert condition changes made in
+	// memory this round before the final status patch diffs against them.
+	// Only the resource version is carried back (which also preserves
+	// optimistic concurrency for any later write in the same round).
+	update := monitoring.DeepCopy()
+	update.SetAnnotations(annotations)
+	if err := c.Update(ctx, update); err != nil {
 		return fmt.Errorf("persisting Perses demotion pending state: %w", err)
 	}
+	monitoring.SetAnnotations(annotations)
+	monitoring.SetResourceVersion(update.GetResourceVersion())
 	return nil
 }
 
