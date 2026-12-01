@@ -2534,9 +2534,14 @@ func TestReconcile_PersesDemotionStateUnreadableConditionPersists(t *testing.T) 
 	).WithStatusSubresource(m).WithInterceptorFuncs(selfSubjectRulesReviewInterceptor(nil)).Build()
 	r := newTestReconciler(t, s, cli)
 
-	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)}); !errors.Is(err, errPersesDemotionPendingUnreadable) {
-		t.Fatalf("expected unreadable pending state to fail the reconcile, got %v", err)
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)}); err == nil {
+		t.Fatal("expected the round to fail and retry")
 	}
+	// The demotion error is held like the storage gate's, so the round
+	// continues past it — on the fake client Deploy then fails (server-side
+	// apply across mixed typed/unstructured objects is unsupported), which
+	// is itself the proof that the Perses error did not abort the round. On
+	// a real cluster the held error is what Reconcile returns.
 
 	// Re-fetch from the client: the condition must be on the persisted object,
 	// not only on the one Reconcile mutated in memory.

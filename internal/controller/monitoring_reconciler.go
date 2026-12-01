@@ -664,8 +664,14 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 
 	persesPrometheusWithheld, err := deployPersesPrometheusIntegration(
 		ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound)
-	if err != nil {
-		return nil, nil, nil, err
+	persesErr := err
+	if persesErr != nil {
+		// Hold the error the way the storage gate holds its verdict: a Perses
+		// demotion failure (including unreadable pending state) must not brick
+		// the whole operator. Withhold and GC-shield the Perses Prometheus
+		// datasources, let every other component render, deploy and collect,
+		// then surface the error so the round still retries.
+		persesPrometheusWithheld = true
 	}
 
 	// The storage gate runs ahead of every claimant it reports on. Its error
@@ -688,7 +694,7 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("rendering templates: %w", err)
 	}
-	return desired, withheldComponents, storageErr, nil
+	return desired, withheldComponents, errors.Join(storageErr, persesErr), nil
 }
 
 func (r *MonitoringReconciler) preparePrometheusWebTLSCA(

@@ -844,15 +844,22 @@ type persesDemotionPendingEntry struct {
 }
 
 func loadPersesDemotionPendingEntries(monitoring *v1alpha1.Monitoring) ([]persesDemotionPendingEntry, error) {
-	raw := monitoring.GetAnnotations()[persesDemotionPendingAnnotation]
-	if raw == "" {
-		// An absent annotation is the "nothing pending" state this controller
+	raw, has := monitoring.GetAnnotations()[persesDemotionPendingAnnotation]
+	if !has {
+		// A missing annotation is the "nothing pending" state this controller
 		// writes when the last entry clears, and the annotation is
 		// controller-owned: only external tampering removes it mid-flight. If
 		// that happens, an in-flight demotion loses its wait and promotion may
 		// proceed before Perses syncs — accepted, because the alternative
 		// (treating absence as pending) would block every clean install forever.
 		return nil, nil
+	}
+	if raw == "" {
+		// savePersesDemotionPendingEntries deletes the key once the last entry
+		// clears, so a present-but-empty annotation is not a state this
+		// controller writes: treat it as corruption and fail closed.
+		return nil, fmt.Errorf("%w: annotation %s is present but empty",
+			errPersesDemotionPendingUnreadable, persesDemotionPendingAnnotation)
 	}
 	var pending []persesDemotionPendingEntry
 	if err := json.Unmarshal([]byte(raw), &pending); err != nil {

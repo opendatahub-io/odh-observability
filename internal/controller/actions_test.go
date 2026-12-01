@@ -1722,9 +1722,10 @@ func TestDeployPersesPrometheusIntegration_CorruptedPendingStateFailsClosed(t *t
 	t.Parallel()
 
 	for name, raw := range map[string]string{
-		"invalid JSON": "{not json",
-		"JSON null":    "null",
-		"empty array":  "[]",
+		"invalid JSON":      "{not json",
+		"JSON null":         "null",
+		"empty array":       "[]",
+		"present but empty": "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
