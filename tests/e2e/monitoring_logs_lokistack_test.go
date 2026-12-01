@@ -218,6 +218,7 @@ func (tc *MonitoringTestCtx) ValidateApplicationLogsProjectRBAC(t *testing.T) {
 	}
 
 	tc.assertApplicationLogsGatewayStage1(t, dns1123("app-logs-view-"+runID), runID)
+	tc.assertUsageLogsGatewayStage2(t, dns1123("app-logs-view-"+runID), runID)
 }
 
 func dns1123(name string) string {
@@ -547,6 +548,129 @@ func (tc *MonitoringTestCtx) ensureGatewayProbeNetworkPolicy(t *testing.T, name 
 	})
 }
 
+// assertUsageLogsGatewayStage2 proves that a project-viewer token gets
+// Stage-2 namespace isolation on the USAGE LokiStack gateway — independent
+// of UI dashboard filtering. The test opens a run-scoped NetworkPolicy gate
+// (same pattern as the application-logs probe) because the production usage
+// gateway NP admits only the collector, Perses, and the tenancy proxy.
+// This is the server-side access check the review asked for: even if a
+// viewer bypasses the UI, the gateway still enforces namespace isolation.
+func (tc *MonitoringTestCtx) assertUsageLogsGatewayStage2(t *testing.T, viewProbeSA, runID string) {
+	t.Helper()
+	tc = tc.WithT(t)
+
+	usageGatewayService := UsageLogsLokiStackName + "-gateway-http"
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.Service, types.NamespacedName{Name: usageGatewayService, Namespace: tc.MonitoringNamespace}),
+		WithCustomErrorMsg("usage-logs LokiStack gateway Service must exist before Stage-2 HTTP probe"),
+	)
+
+	tokenSecretName := dns1123("usage-gw-tokens-" + runID)
+	probeName := dns1123("usage-gw-probe-" + runID)
+	probeNPName := dns1123("usage-gw-probe-np-" + runID)
+	foreignNS := dns1123("usage-gw-fx-" + runID)
+	probeLabels := map[string]string{"e2e.odh-observability/usage-gw-probe": runID}
+
+	tc.ensureProbeNamespace(t, foreignNS)
+	tc.ensureUsageGatewayProbeNetworkPolicy(t, probeNPName, probeLabels)
+	tc.createApplicationLogsProbeTokenSecret(t, tokenSecretName, map[string]string{
+		"view-token": serviceAccountToken(t, tc, viewProbeSA),
+	})
+
+	ownLogQL := fmt.Sprintf(`{kubernetes_namespace_name=%q}`, tc.MonitoringNamespace)
+	foreignLogQL := fmt.Sprintf(`{kubernetes_namespace_name=%q}`, foreignNS)
+	gatewayBase := fmt.Sprintf(
+		"https://%s.%s.svc.cluster.local:8080/api/logs/v1/application/loki/api/v1",
+		usageGatewayService, tc.MonitoringNamespace,
+	)
+	script := fmt.Sprintf(`set -eu
+fail() { printf 'FAILED: %%s\n' "$1" > /dev/termination-log; exit 1; }
+ca=/var/run/secrets/service-ca/service-ca.crt
+tokdir=/var/run/secrets/gateway-probe-tokens
+VIEW_TOKEN=$(cat "$tokdir/view-token")
+base=%q
+own_q=%q
+foreign_q=%q
+start=$(( $(date +%%s) - 3600 ))000000000
+end=$(( $(date +%%s) + 120 ))000000000
+
+curl_q() {
+  tok="$1"; out="$2"; q="$3"
+  curl --noproxy '*' -sS --max-time 60 --cacert "$ca" \
+    -H "Authorization: Bearer ${tok}" -G \
+    --data-urlencode "query=${q}" \
+    --data-urlencode "start=${start}" \
+    --data-urlencode "end=${end}" \
+    --data-urlencode "limit=1" \
+    -o "$out" -w '%%{http_code}' "$base/query_range"
+}
+
+# Stage-1 passes (project viewer has aggregated get application/logs);
+# Stage-2 allows own namespace — may return 200 with empty result (no usage
+# logs in this namespace) but must NOT return 403.
+status=$(curl_q "$VIEW_TOKEN" /tmp/own.body "$own_q") || fail "own query transport"
+[ "$status" = "200" ] || fail "own ns got HTTP $status want 200 (Stage-1+2 must allow own namespace)"
+
+# Stage-2 blocks the foreign namespace even though Stage-1 passes.
+status=$(curl_q "$VIEW_TOKEN" /tmp/foreign.body "$foreign_q") || fail "foreign query transport"
+[ "$status" = "403" ] || fail "foreign ns got HTTP $status want 403 (Stage-2 must deny foreign namespace)"
+
+printf 'OK: own=200 foreign=403\n' > /dev/termination-log
+exit 0
+`, gatewayBase, ownLogQL, foreignLogQL)
+
+	tc.runSecretMountedGatewayProbe(t, probeName, tokenSecretName, script, probeLabels,
+		"usage-gateway-stage2-probe", 3*time.Minute, "Usage gateway Stage-2")
+}
+
+// ensureUsageGatewayProbeNetworkPolicy opens a run-scoped ingress gate to the
+// USAGE LokiStack gateway for the e2e probe pod. The production usage gateway
+// NP admits only the collector, Perses, and the tenancy proxy; this test-scoped
+// policy admits only pods carrying the run-ID label.
+func (tc *MonitoringTestCtx) ensureUsageGatewayProbeNetworkPolicy(t *testing.T, name string, probeLabels map[string]string) {
+	t.Helper()
+	np := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: tc.MonitoringNamespace,
+			Labels: map[string]string{
+				"platform.opendatahub.io/part-of": "monitoring",
+				"e2e.odh-observability/probe":     "true",
+			},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"app.kubernetes.io/component": "lokistack-gateway",
+					"app.kubernetes.io/instance":  UsageLogsLokiStackName,
+				},
+			},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					PodSelector: &metav1.LabelSelector{MatchLabels: probeLabels},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{{
+					Protocol: &tcpProtocol,
+					Port:     &probeGatewayPort,
+				}},
+			}},
+		},
+	}
+	tc.DeleteResource(
+		WithMinimalObject(gvk.NetworkPolicy, types.NamespacedName{Name: name, Namespace: tc.MonitoringNamespace}),
+		WithIgnoreNotFound(true),
+	)
+	tc.createFixtureResource(t, gvk.NetworkPolicy, np)
+	t.Cleanup(func() {
+		tc.DeleteResource(
+			WithMinimalObject(gvk.NetworkPolicy, types.NamespacedName{Name: name, Namespace: tc.MonitoringNamespace}),
+			WithIgnoreNotFound(true),
+			WithWaitForDeletion(true),
+		)
+	})
+}
+
 func (tc *MonitoringTestCtx) ensureApplicationLogsWriterRBAC(t *testing.T, writerName string) {
 	t.Helper()
 	writerRole := &rbacv1.ClusterRole{
@@ -838,23 +962,25 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackLifecycle(t *testing.T) {
 	)
 
 	// Reverse coupling (SAR only): project view loses Stage-1 when the role is
-	// gone (the ClusterRole-gone assertion is above). Another operator may
-	// aggregate the same rule into `view`; the SAR deny is only asserted when
-	// no other grantor still carries the rule.
+	// gone (the ClusterRole-gone assertion is above). RBAC aggregation is
+	// asynchronous, so a stale rule from our own (now-deleted) ClusterRole can
+	// linger in `view` briefly — wait for it to age out before deciding.
+	// If another operator also aggregates the rule, it never disappears and
+	// the SAR deny is skipped after the bounded wait.
 	denySA := dns1123("app-logs-deny-after-" + strconv.FormatInt(time.Now().UnixNano(), 10))
 	tc.ensureProjectRoleProbe(t, denySA, "view")
 	denyUser := fmt.Sprintf("system:serviceaccount:%s:%s", tc.MonitoringNamespace, denySA)
-	if !tc.openShiftViewStillGrantsApplicationLogs(t) {
-		tc.g.Eventually(func(g Gomega) {
-			allowed, err := subjectCanGetApplicationLogs(tc, denyUser, tc.MonitoringNamespace)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(allowed).To(BeFalse(),
-				"after spec.logs removal, project view must lose get application.loki.grafana.com/logs")
-		}).Should(Succeed())
-	} else {
-		t.Logf("skipping SAR deny: OpenShift view ClusterRole still carries the " +
-			"application-logs rule from another grantor; our ClusterRole removal is already asserted above")
-	}
+	tc.g.Eventually(func(g Gomega) {
+		g.Expect(tc.openShiftViewStillGrantsApplicationLogs(t)).To(BeFalse(),
+			"aggregated application-logs rule should age out of view after our ClusterRole is deleted (aggregation is async)")
+	}, "2m", "5s").Should(Succeed())
+
+	tc.g.Eventually(func(g Gomega) {
+		allowed, err := subjectCanGetApplicationLogs(tc, denyUser, tc.MonitoringNamespace)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(allowed).To(BeFalse(),
+			"after spec.logs removal, project view must lose get application.loki.grafana.com/logs")
+	}).Should(Succeed())
 
 	// Re-enable log forwarding (same secret/bucket as setupLogsLokiStack).
 	tc.setupLogsWithStorage(t, "s3", logsLokiSecretName)
