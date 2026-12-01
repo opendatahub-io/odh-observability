@@ -36,13 +36,18 @@ spec:
         # Correlate trusted DCGM workload attribution with inference request
         # counters. The boolean count is 1 whenever a matching vLLM series
         # exists, so the GPU value is preserved and inference labels are added.
-        # If either side is absent, no correlated series is emitted; the
-        # device-level accelerator rules above remain available.
+        # Pods with multiple inference identities are excluded to keep the join
+        # unambiguous. If either side is absent, no correlated series is
+        # emitted; the device-level accelerator rules above remain available.
         - record: accelerator_gpu_utilization_inference
           expr: >-
             accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!=""}
             * on(namespace,pod) group_left(llm_isvc_name)
+            (
             (count by(namespace,pod,llm_isvc_name) (vllm:request_success_total) > bool 0)
+            unless on(namespace,pod)
+            (count by(namespace,pod) (count by(namespace,pod,llm_isvc_name) (vllm:request_success_total)) > 1)
+            )
           labels:
             vendor: nvidia
 {{- end }}

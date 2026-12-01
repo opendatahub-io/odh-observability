@@ -81,7 +81,11 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 		wantInferenceExpr := strings.Join([]string{
 			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!=""}`,
 			`* on(namespace,pod) group_left(llm_isvc_name)`,
+			`(`,
 			`(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total) > bool 0)`,
+			`unless on(namespace,pod)`,
+			`(count by(namespace,pod) (count by(namespace,pod,llm_isvc_name) (vllm:request_success_total)) > 1)`,
+			`)`,
 		}, " ")
 		wantRules := []struct {
 			record string

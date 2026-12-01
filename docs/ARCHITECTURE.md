@@ -127,16 +127,21 @@ available, `accelerator_gpu_utilization_inference` joins them on the canonical
 `namespace` and `pod` labels. The rule preserves GPU utilization and attaches
 the inference service identity (`llm_isvc_name`). If DCGM pod mapping is
 disabled or a matching inference series is absent, the correlated rule emits no
-series; the device-level accelerator metrics remain available. Administrators
-must enable DCGM pod mapping in the NVIDIA GPU Operator. RHOAI does not
-configure the GPU Operator on their behalf.
+series. A pod reporting multiple inference identities is also excluded to keep
+the join unambiguous; the device-level accelerator metrics remain available.
+Administrators must enable DCGM pod mapping in the NVIDIA GPU Operator. RHOAI
+does not configure the GPU Operator on their behalf.
 
 The underlying query is:
 
 ```promql
 accelerator_gpu_utilization{odh_dcgm_source="verified", namespace!="", pod!=""}
 * on(namespace, pod) group_left(llm_isvc_name)
-(count by(namespace, pod, llm_isvc_name) (vllm:request_success_total) > bool 0)
+(
+  (count by(namespace, pod, llm_isvc_name) (vllm:request_success_total) > bool 0)
+  unless on(namespace, pod)
+  (count by(namespace, pod) (count by(namespace, pod, llm_isvc_name) (vllm:request_success_total)) > 1)
+)
 ```
 
 **Migration:** the isolated built-in scrape does not follow redirects. For an exporter that previously redirected HTTP to HTTPS, configure direct HTTPS using `builtinDCGMTLS`, or use the HTTPS monitor above with the built-in scrape disabled. The latter keeps DCGM collection but does not provide trusted model attribution. Do not leave both enabled for the same target.
