@@ -47,8 +47,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/restmapper"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -124,7 +126,9 @@ func main() {
 	cfg := ctrl.GetConfigOrDie()
 	ctx := ctrl.SetupSignalHandler()
 
-	cacheOpts, err := managerCacheOptionsFromEnv()
+	discoveryClient := discovery.NewDiscoveryClientForConfigOrDie(cfg)
+	restMapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(discoveryClient))
+	cacheOpts, availableTargetedGVKs, err := managerCacheOptionsFromEnvWithMapper(restMapper)
 	if err != nil {
 		setupLog.Error(err, "Unable to configure manager cache options")
 		os.Exit(1)
@@ -171,6 +175,12 @@ func main() {
 		setupLog.Error(err, "Unable to create manager")
 		os.Exit(1)
 	}
+	managerClient := moncontroller.NewTargetedCacheClient(
+		mgr.GetClient(),
+		mgr.GetAPIReader(),
+		mgr.GetCache(),
+		targetedUnstructuredCacheGVKSet(os.Getenv("WEBHOOK_PROBE_NAMESPACE"), availableTargetedGVKs),
+	)
 
 	deployer := deploy.NewDeployer(
 		deploy.WithFieldOwner("monitoring"),
@@ -180,10 +190,9 @@ func main() {
 	)
 
 	dynamicClient := dynamic.NewForConfigOrDie(cfg)
-	discoveryClient := discovery.NewDiscoveryClientForConfigOrDie(cfg)
 
 	if err := (&moncontroller.MonitoringReconciler{
-		Client:          mgr.GetClient(),
+		Client:          managerClient,
 		Scheme:          mgr.GetScheme(),
 		Deployer:        deployer,
 		DynamicClient:   dynamicClient,
@@ -195,7 +204,7 @@ func main() {
 
 	if enableWebhook {
 		injector := &monwebhook.Injector{
-			Client:  mgr.GetClient(),
+			Client:  mgr.GetAPIReader(),
 			Decoder: admission.NewDecoder(mgr.GetScheme()),
 		}
 		if err := injector.SetupWithManager(mgr); err != nil {
@@ -206,7 +215,15 @@ func main() {
 		// The probe namespace must carry monitoring.opendatahub.io/scrape=true for the
 		// webhook namespaceSelector to match the canary; the Helm chart provisions it.
 		if probeNamespace := os.Getenv("WEBHOOK_PROBE_NAMESPACE"); probeNamespace != "" {
-			probe := monwebhook.NewAdmissionProbe(mgr.GetClient(), probeNamespace, 5*time.Minute)
+			// Read-backs must use the live API. The PodMonitor informer may be
+			// unavailable when the optional API is installed after startup, and
+			// a stale cache can hide the webhook's mutation.
+			probe := monwebhook.NewAdmissionProbeWithReader(
+				mgr.GetClient(),
+				mgr.GetAPIReader(),
+				probeNamespace,
+				5*time.Minute,
+			)
 			if err := mgr.Add(probe); err != nil {
 				setupLog.Error(err, "Unable to register webhook admission probe")
 				os.Exit(1)

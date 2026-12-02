@@ -48,6 +48,17 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.11'
+
+      - name: Set up envtest
+        run: |
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3-0.20261103101737-9603adbb18be
+          setup_envtest="$(go env GOPATH)/bin/setup-envtest"
+          assets="$("$setup_envtest" use 1.37.0 -p path)"
+          echo "KUBEBUILDER_ASSETS=${assets}" >> "$GITHUB_ENV"
+
       - name: Install promtool
         working-directory: ${{ runner.temp }}
         env:
