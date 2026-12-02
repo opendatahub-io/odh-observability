@@ -65,10 +65,6 @@ const (
 
 	defaultLokiStorageClassName = "gp3-csi"
 
-	// defaultApplicationsNamespace mirrors the DSCInitialization applicationsNamespace
-	// where MaaS (and its usage-tenancy-proxy) runs.
-	defaultApplicationsNamespace = "redhat-ods-applications"
-
 	defaultTracesSampleRatio = "0.1"
 	defaultTracesBackend     = "pv"
 	defaultTracesRetention   = "2160h"
@@ -144,23 +140,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	if gatewayNamespace != "" && !dns1123LabelRe.MatchString(gatewayNamespace) {
 		return nil, fmt.Errorf("invalid GATEWAY_NAMESPACE %q: expected a DNS-1123 namespace name", gatewayNamespace)
 	}
-	// The MaaS application namespace hosts the usage-tenancy-proxy that reads
-	// the usage-logs LokiStack gateway. It is not the monitoring namespace, so
-	// the usage-logs gateway NetworkPolicy needs it to scope the proxy peer.
-	// Resolution order: explicit APPLICATIONS_NAMESPACE override, then the
-	// DSCInitialization applicationsNamespace (that CR owns the namespace),
-	// then the RHOAI default. Resolved only when usage logs are configured:
-	// ApplicationsNamespace is referenced solely by the usage-logs gateway
-	// NetworkPolicy template (missingkey=error only bites on referenced keys),
-	// so clusters without usage logs pay no DSCI probes.
-	var applicationsNamespace string
-	if monitoring.Spec.UsageLogs != nil {
-		var err error
-		applicationsNamespace, err = resolveApplicationsNamespace(ctx, c)
-		if err != nil {
-			return nil, err
-		}
-	}
+	// The usage tenancy proxy is rendered by MaaS into the monitoring
+	// namespace beside the LokiStack, so the usage-logs gateway NetworkPolicy
+	// scopes its peer to this namespace (see the template).
 
 	isSNO, err := openshift.IsSingleNodeCluster(ctx, c)
 	if err != nil {
@@ -200,12 +182,6 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"Korrel8rSessionTimeout":          "5m",
 		"TargetAllocatorServiceAccount":   targetAllocatorServiceAccountName,
 		"TargetAllocatorSecretNamespaces": []string{monitoringNamespace},
-	}
-	// ApplicationsNamespace is set only when resolved (usage logs configured):
-	// an empty value would render an empty namespaceSelector label if a
-	// template ever referenced it outside the usage-logs gate.
-	if monitoring.Spec.UsageLogs != nil {
-		templateData["ApplicationsNamespace"] = applicationsNamespace
 	}
 
 	addResourceData(templateData)
@@ -1034,76 +1010,6 @@ func hasCRDWithVersion(ctx context.Context, c client.Client, gk schema.GroupKind
 		return false, fmt.Errorf("hasCRDWithVersion: %w", err)
 	}
 	return true, nil
-}
-
-// resolveApplicationsNamespace returns the namespace hosting MaaS and its
-// usage-tenancy-proxy. An explicit APPLICATIONS_NAMESPACE override wins;
-// otherwise the DSCInitialization applicationsNamespace is used when the CRD
-// and a CR exist (that CR owns the namespace), otherwise the RHOAI default.
-// This keeps the usage-logs gateway proxy peer in step with the platform
-// configuration instead of a detached second source of truth.
-//
-// Cost note: the DSCI probes are two uncached list calls per invocation,
-// the same pattern the perses CRD check already uses per reconcile. This is
-// accepted deliberately instead of a process-wide memo: the applicationsNamespace
-// is immutable per CR but a memo would serve stale values across DSCI
-// delete/recreate and race parallel tests.
-func resolveApplicationsNamespace(ctx context.Context, c client.Client) (string, error) {
-	if override := os.Getenv("APPLICATIONS_NAMESPACE"); override != "" {
-		if !dns1123LabelRe.MatchString(override) {
-			return "", fmt.Errorf("invalid APPLICATIONS_NAMESPACE %q: expected a DNS-1123 namespace name", override)
-		}
-		return override, nil
-	}
-	ns, err := resolveApplicationsNamespaceFromDSCI(ctx, c)
-	if err != nil {
-		return "", err
-	}
-	if ns == "" {
-		return defaultApplicationsNamespace, nil
-	}
-	return ns, nil
-}
-
-// resolveApplicationsNamespaceFromDSCI reads the applicationsNamespace from
-// the cluster's DSCInitialization CR (v2, then v1). Empty when no CRD/CR
-// carries the field.
-func resolveApplicationsNamespaceFromDSCI(ctx context.Context, c client.Client) (string, error) {
-	dsciGK := schema.GroupKind{Group: "dscinitialization.opendatahub.io", Kind: "DSCInitialization"}
-	for _, version := range []string{"v2", "v1"} {
-		exists, err := hasCRDWithVersion(ctx, c, dsciGK, version)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			continue
-		}
-		list := &unstructured.UnstructuredList{}
-		list.SetGroupVersionKind(schema.GroupVersionKind{
-			Group: dsciGK.Group, Version: version, Kind: dsciGK.Kind + "List",
-		})
-		if err := c.List(ctx, list); err != nil {
-			return "", fmt.Errorf("listing DSCInitialization (%s): %w", version, err)
-		}
-		for i := range list.Items {
-			ns, found, err := unstructured.NestedString(list.Items[i].Object, "spec", "applicationsNamespace")
-			if err != nil {
-				return "", fmt.Errorf("reading DSCInitialization applicationsNamespace: %w", err)
-			}
-			if !found || ns == "" {
-				continue
-			}
-			if !dns1123LabelRe.MatchString(ns) {
-				return "", fmt.Errorf("invalid DSCInitialization applicationsNamespace %q: expected a DNS-1123 namespace name", ns)
-			}
-			if len(list.Items) > 1 {
-				logf.FromContext(ctx).Info("multiple DSCInitialization CRs found; using the first with applicationsNamespace",
-					"dscinitialization", list.Items[i].GetName(), "count", len(list.Items))
-			}
-			return ns, nil
-		}
-	}
-	return "", nil
 }
 
 // persesGVKs returns the Perses, PersesDatasource, and PersesDashboard GVKs for the given version.

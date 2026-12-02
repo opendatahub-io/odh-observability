@@ -699,8 +699,8 @@ func (tc *MonitoringTestCtx) ValidateUsageLogsCollectorNetworkPolicies(t *testin
 			`),
 			jq.Match(`
 				[.spec.ingress[] | select(.from[0].podSelector.matchLabels.app == "usage-tenancy-proxy") |
-					.from[0].namespaceSelector.matchLabels."kubernetes.io/metadata.name" != null] == [true]
-			`),
+					.from[0].namespaceSelector.matchLabels."kubernetes.io/metadata.name"] == ["%s"]
+			`, tc.MonitoringNamespace),
 			jq.Match(`
 				[.spec.ingress[] | select(
 					.from[0].namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "openshift-console"

@@ -3785,7 +3785,7 @@ func TestUsageLogsNetworkPoliciesAgreeAcrossActions(t *testing.T) {
 		collectorPodName: collectorName + "-collector",
 		lokiStackName:    lokiStackName,
 		namespace:        m.Spec.Namespace,
-	}, data)
+	})
 }
 
 type usageLogsNetworkPolicyPeers struct {
@@ -3862,7 +3862,7 @@ func assertUsageLogsCollectorConfig(t *testing.T, collector *unstructured.Unstru
 	}
 }
 
-func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPeers, data map[string]any) {
+func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPeers) {
 	t.Helper()
 
 	collector := &networkingv1.NetworkPolicy{}
@@ -3917,17 +3917,13 @@ func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPe
 		t.Errorf("LokiStack NetworkPolicy must select the %q gateway pods, got %v", peers.lokiStackName, got)
 	}
 	// Three peers reach the gateway: collector (write), Perses (operator
-	// dashboards), and usage-tenancy-proxy (MaaS org/user-filtered reads, running
-	// in the MaaS application namespace). openshift-console is intentionally
-	// excluded so project Stage-1 cannot bypass the tenancy proxy.
+	// dashboards), and usage-tenancy-proxy (MaaS org/user-filtered reads).
+	// openshift-console is intentionally excluded so project Stage-1 cannot
+	// bypass the tenancy proxy.
 	if len(lokiStack.Spec.Ingress) != 3 {
 		t.Fatalf("expected the collector, Perses, and tenancy proxy ingress rules on the LokiStack NetworkPolicy, got %d", len(lokiStack.Spec.Ingress))
 	}
-	applicationsNamespace, ok := data["ApplicationsNamespace"].(string)
-	if !ok || applicationsNamespace == "" {
-		t.Fatal("ApplicationsNamespace should be a non-empty string in template data")
-	}
-	assertUsageLogsTenancyProxyPeerScoped(t, lokiStack, applicationsNamespace)
+	assertUsageLogsTenancyProxyPeerScoped(t, lokiStack)
 	admitted := map[string]bool{}
 	for _, rule := range lokiStack.Spec.Ingress {
 		if !networkPolicyAllowsIngressPort(rule, 8080) {
@@ -3951,9 +3947,9 @@ func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPe
 }
 
 // assertUsageLogsTenancyProxyPeerScoped asserts the usage-tenancy-proxy peer
-// crosses namespaces only to the MaaS application namespace (the proxy does
-// not run beside the LokiStack), and that no other peer crosses at all.
-func assertUsageLogsTenancyProxyPeerScoped(t *testing.T, lokiStack *networkingv1.NetworkPolicy, applicationsNamespace string) {
+// is scoped to the monitoring namespace where MaaS renders it (beside the
+// LokiStack), and that no other peer crosses namespaces.
+func assertUsageLogsTenancyProxyPeerScoped(t *testing.T, lokiStack *networkingv1.NetworkPolicy) {
 	t.Helper()
 	for _, rule := range lokiStack.Spec.Ingress {
 		for _, peer := range rule.From {
@@ -3963,11 +3959,11 @@ func assertUsageLogsTenancyProxyPeerScoped(t *testing.T, lokiStack *networkingv1
 			}
 			if name == "usage-tenancy-proxy" {
 				if peer.NamespaceSelector == nil ||
-					peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != applicationsNamespace {
-					t.Errorf("tenancy proxy peer must be scoped to the applications namespace %q, got %#v", applicationsNamespace, peer)
+					peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != lokiStack.GetNamespace() {
+					t.Errorf("tenancy proxy peer must be scoped to the monitoring namespace %q, got %#v", lokiStack.GetNamespace(), peer)
 				}
 			} else if peer.NamespaceSelector != nil {
-				t.Errorf("only the tenancy proxy may cross namespaces, peer %q got %#v", name, peer)
+				t.Errorf("only the tenancy proxy may declare a namespace selector, peer %q got %#v", name, peer)
 			}
 		}
 	}

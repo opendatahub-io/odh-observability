@@ -85,10 +85,11 @@ func TestOperandNetworkPolicyTemplatesContract(t *testing.T) {
 		{
 			// The usage logs gateway, guarded by the usage logs LokiStack deployment
 			// alongside the stack it fronts. It admits the collector, Perses, and the
-			// usage tenancy proxy (cross-namespace, in the MaaS application namespace).
-			// The console is intentionally excluded so project Stage-1 cannot bypass
-			// the tenancy proxy; unlike the general-logs gateway it admits no Korrel8r
-			// and no Prometheus.
+			// usage tenancy proxy (MaaS renders it into the monitoring namespace,
+			// so its peer carries an explicit same-namespace selector). The console
+			// is intentionally excluded so project Stage-1 cannot bypass the tenancy
+			// proxy; unlike the general-logs gateway it admits no Korrel8r and no
+			// Prometheus.
 			name:       "usage logs loki stack gateway",
 			template:   "resources/usage-logs-lokistack-network-policy.tmpl.yaml",
 			policyName: "data-science-usage-logs-lokistack-allow",
@@ -108,7 +109,6 @@ func TestOperandNetworkPolicyTemplatesContract(t *testing.T) {
 			resources := renderObservabilityTemplate(t, tt.template, map[string]any{
 				"Namespace":              testMonitoringNamespace,
 				"GatewayNamespace":       "",
-				"ApplicationsNamespace":  "redhat-ods-applications",
 				"LokiStackName":          "data-science-lokistack",
 				"UsageLogsLokiStackName": "data-science-usage-logs-lokistack",
 				"UsageLogsCollectorName": "data-science-usage-logs",

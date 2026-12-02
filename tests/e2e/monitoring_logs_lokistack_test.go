@@ -752,11 +752,14 @@ func (tc *MonitoringTestCtx) ensureUsageGatewayProbeNetworkPolicy(t *testing.T, 
 }
 
 // assertUsageGatewayTenancyProxyPeer proves the production usage gateway NP
-// actually admits the supported read path: a pod labeled like the MaaS
-// usage-tenancy-proxy in the namespace the NP's namespaceSelector declares
-// reaches the gateway, and an unlabeled pod in the same namespace does not.
-// The proxy namespace is read from the rendered policy, so the test follows
-// the operator configuration instead of hardcoding it.
+// actually admits the supported read path. MaaS renders the tenancy proxy
+// into the monitoring namespace beside the LokiStack (maas-controller
+// RenderKustomize with the monitoring namespace), so the NP must scope the
+// proxy peer to exactly that namespace. The test asserts the rendered
+// namespaceSelector against the expected monitoring namespace (NOT read
+// back from the policy — that would pass with any wrong value), then proves
+// the path: a pod with the proxy's labels in the monitoring namespace
+// reaches the gateway, and a pod with no labels there is denied.
 func (tc *MonitoringTestCtx) assertUsageGatewayTenancyProxyPeer(t *testing.T, runID string) {
 	t.Helper()
 	tc = tc.WithT(t)
@@ -796,52 +799,26 @@ func (tc *MonitoringTestCtx) assertUsageGatewayTenancyProxyPeer(t *testing.T, ru
 	if proxyNamespace == "" {
 		t.Fatal("usage gateway NP must scope the usage-tenancy-proxy peer to a namespace")
 	}
-	// The proxy namespace (e.g. redhat-ods-applications) pre-dates the test and
-	// is owned by the platform — create it only if absent and NEVER register
-	// deletion cleanup. Deleting it would tear down MaaS and the operator.
-	tc.ensureSharedProbeNamespace(t, proxyNamespace)
+	if proxyNamespace != tc.MonitoringNamespace {
+		t.Fatalf("tenancy proxy peer must be scoped to the monitoring namespace %q (MaaS renders the proxy there), got %q",
+			tc.MonitoringNamespace, proxyNamespace)
+	}
 
 	usageGatewayService := UsageLogsLokiStackName + "-gateway-http"
 	gatewayBase := fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/logs/v1/application/loki/api/v1",
 		usageGatewayService, tc.MonitoringNamespace)
 
-	// The admitted pod carries the production tenancy-proxy labels, so the
-	// production NP must match it. The denied pod carries ONLY the run-ID label:
-	// this stays denied only because the run-scoped probe NP's peer is a bare
-	// podSelector (same-namespace as the NP). If that probe NP is ever made
-	// cross-namespace, the denied pod must lose the run-ID label too.
-	tc.runUsageGatewayNetworkAdmissionProbe(t, dns1123("usage-gw-proxy-ok-"+runID), proxyNamespace,
-		map[string]string{"app": "usage-tenancy-proxy", "e2e.odh-observability/usage-gw-probe": runID},
+	// The admitted pod carries the production tenancy-proxy label in the
+	// monitoring namespace, so the production NP must match it. The denied pod
+	// carries NO labels at all: the run-scoped Stage-2 probe NP admits pods
+	// with the run-ID label in this namespace, so the denied pod must not have
+	// it (nor any other label a gateway NP peer matches).
+	tc.runUsageGatewayNetworkAdmissionProbe(t, dns1123("usage-gw-proxy-ok-"+runID), tc.MonitoringNamespace,
+		map[string]string{"app": "usage-tenancy-proxy"},
 		gatewayBase, true, "tenancy-proxy-labeled pod")
-	tc.runUsageGatewayNetworkAdmissionProbe(t, dns1123("usage-gw-proxy-deny-"+runID), proxyNamespace,
-		map[string]string{"e2e.odh-observability/usage-gw-probe": runID},
+	tc.runUsageGatewayNetworkAdmissionProbe(t, dns1123("usage-gw-proxy-deny-"+runID), tc.MonitoringNamespace,
+		map[string]string{},
 		gatewayBase, false, "unlabeled pod")
-}
-
-// ensureSharedProbeNamespace ensures a namespace that may pre-date the test
-// (e.g. the MaaS application namespace) exists and is active. Unlike
-// ensureProbeNamespace it never registers deletion cleanup: the namespace can
-// be owned by the platform.
-func (tc *MonitoringTestCtx) ensureSharedProbeNamespace(t *testing.T, name string) {
-	t.Helper()
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	err := tc.Client().Get(tc.Context(), client.ObjectKeyFromObject(ns), &corev1.Namespace{})
-	switch {
-	case k8serr.IsNotFound(err):
-		if err := tc.Client().Create(tc.Context(), ns); err != nil && !k8serr.IsAlreadyExists(err) {
-			t.Fatalf("create shared probe namespace %s: %v", name, err)
-		}
-		// Wait for Active so pods created right after don't race a terminating
-		// or still-activating namespace.
-		tc.g.Eventually(func(g Gomega) {
-			fresh := &corev1.Namespace{}
-			g.Expect(tc.Client().Get(tc.Context(), types.NamespacedName{Name: name}, fresh)).To(Succeed())
-			g.Expect(fresh.Status.Phase).To(Equal(corev1.NamespaceActive),
-				"shared probe namespace %s should become Active", name)
-		}).Should(Succeed())
-	case err != nil:
-		t.Fatalf("get shared probe namespace %s: %v", name, err)
-	}
 }
 
 // runUsageGatewayNetworkAdmissionProbe runs a curl-only pod and asserts pure

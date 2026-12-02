@@ -36,16 +36,18 @@ spec:
     - protocol: TCP
       port: 8080
   # The usage tenancy proxy reads usage logs through the gateway (MaaS org/user
-  # filters). It runs in the MaaS application namespace, not beside the LokiStack,
-  # so the peer is scoped to that namespace instead of relying on a same-namespace
-  # podSelector that would never match it.
+  # filters). MaaS renders the proxy into the monitoring namespace beside the
+  # LokiStack (maas-controller RenderKustomize with the monitoring namespace),
+  # so the peer is explicitly scoped to this namespace. An explicit
+  # namespaceSelector documents that intent; a bare podSelector would rely on
+  # the implicit same-namespace semantics.
   # CROSS-REPO CONTRACT: the `app: usage-tenancy-proxy` label is owned by the
   # MaaS deployment. If MaaS relabels its proxy, this selector stops admitting
   # it — coordinate label changes with the MaaS owners.
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: {{.ApplicationsNamespace}}
+          kubernetes.io/metadata.name: {{.Namespace}}
       podSelector:
         matchLabels:
           app: usage-tenancy-proxy

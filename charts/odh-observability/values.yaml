@@ -20,12 +20,6 @@ monitoringNamespace: ""
 # selector, while deployment overlays may provide a namespace-specific source.
 gatewayNamespace: ""
 
-# Namespace hosting MaaS and its usage-tenancy-proxy; scopes the proxy peer
-# of the usage-logs LokiStack gateway NetworkPolicy. Empty (default) lets the
-# operator resolve it from the DSCInitialization applicationsNamespace; set it
-# only to pin an explicit override (mirrors gatewayNamespace's role).
-applicationsNamespace: ""
-
 image:
   repository: quay.io/opendatahub/odh-observability
   tag: odh-stable

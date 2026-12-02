@@ -51,12 +51,6 @@ spec:
               value: {{ include "odh-observability.webhookProbeNamespace" . | quote }}
             - name: GATEWAY_NAMESPACE
               value: {{ .Values.gatewayNamespace | quote }}
-            # Namespace hosting MaaS and its usage-tenancy-proxy; scopes the
-            # usage-logs gateway NetworkPolicy proxy peer. Empty = resolve from
-            # the DSCInitialization applicationsNamespace; a value pins an
-            # explicit override.
-            - name: APPLICATIONS_NAMESPACE
-              value: {{ .Values.applicationsNamespace | quote }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
