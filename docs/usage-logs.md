@@ -184,6 +184,16 @@ only. The tenancy-proxy peer is scoped to the monitoring namespace — MaaS
 renders the proxy beside the LokiStack, and the explicit namespaceSelector
 documents that intent.
 
+**Current limitation (MaaS-managed clusters):** the proxy's upstream is
+hardcoded to the MaaS-rendered `usage` LokiStack
+(`usage-gateway-http.<namespace>.svc:8080`), and MaaS's
+`usage-tenancy-proxy-egress-restrict` NetworkPolicy only allows egress to
+that stack on 8080. Until MaaS points the proxy at the operator-managed
+usage LokiStack (and admits it in its egress policy), the tenancy-proxy peer
+above admits no traffic in practice on clusters where MaaS deploys its own
+`usage` stack. The peer is correct for the operator-managed read path and
+becomes live as soon as MaaS follows it.
+
 For the locally managed store in `redhat-ods-monitoring`, the read base URL is:
 
 ```text

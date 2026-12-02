@@ -752,14 +752,18 @@ func (tc *MonitoringTestCtx) ensureUsageGatewayProbeNetworkPolicy(t *testing.T, 
 }
 
 // assertUsageGatewayTenancyProxyPeer proves the production usage gateway NP
-// actually admits the supported read path. MaaS renders the tenancy proxy
-// into the monitoring namespace beside the LokiStack (maas-controller
-// RenderKustomize with the monitoring namespace), so the NP must scope the
-// proxy peer to exactly that namespace. The test asserts the rendered
-// namespaceSelector against the expected monitoring namespace (NOT read
-// back from the policy — that would pass with any wrong value), then proves
-// the path: a pod with the proxy's labels in the monitoring namespace
-// reaches the gateway, and a pod with no labels there is denied.
+// admits a pod carrying the tenancy proxy's identity: the `app:
+// usage-tenancy-proxy` label in the monitoring namespace where MaaS renders
+// the proxy (maas-controller RenderKustomize with the monitoring namespace).
+// It does NOT exercise the real proxy Deployment: on MaaS-managed clusters
+// the proxy's upstream and egress NetworkPolicy point at the MaaS-rendered
+// `usage` LokiStack, so it cannot reach this gateway regardless of this NP
+// (see docs/usage-logs.md). A synthetic pod with the same identity is the
+// closest executable check available on a MaaS-free e2e cluster.
+// The rendered namespaceSelector is asserted equal to the expected
+// monitoring namespace (NOT read back from the policy — that would pass
+// with any wrong value); a labeled pod there must reach the gateway and a
+// pod with no labels must be denied.
 func (tc *MonitoringTestCtx) assertUsageGatewayTenancyProxyPeer(t *testing.T, runID string) {
 	t.Helper()
 	tc = tc.WithT(t)

@@ -3952,6 +3952,9 @@ func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPe
 // LokiStack), and that no other peer crosses namespaces.
 func assertUsageLogsTenancyProxyPeerScoped(t *testing.T, lokiStack *networkingv1.NetworkPolicy) {
 	t.Helper()
+	if lokiStack.GetNamespace() == "" {
+		t.Fatal("LokiStack NetworkPolicy must carry a namespace; an empty one would render a never-matching namespaceSelector")
+	}
 	for _, rule := range lokiStack.Spec.Ingress {
 		for _, peer := range rule.From {
 			name := peer.PodSelector.MatchLabels["app.kubernetes.io/name"]
