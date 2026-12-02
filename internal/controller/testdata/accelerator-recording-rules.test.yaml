@@ -15,6 +15,10 @@ tests:
         values: '0.6 0.6'
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="ambiguous",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="ambiguous"}'
         values: '0.7 0.7'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="missing-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="missing-identity"}'
+        values: '0.3 0.3'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="empty-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="empty-identity"}'
+        values: '0.4 0.4'
       # A trusted sample without a pod remains in the collector namespace.
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="monitoring",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team"}'
         values: '0.1 0.1'
@@ -42,6 +46,10 @@ tests:
         values: '9 9'
       - series: 'vllm:request_success_total{namespace="team",pod="ambiguous",llm_isvc_name="mistral"}'
         values: '7 7'
+      - series: 'vllm:request_success_total{namespace="team",pod="missing-identity"}'
+        values: '3 3'
+      - series: 'vllm:request_success_total{namespace="team",pod="empty-identity",llm_isvc_name=""}'
+        values: '4 4'
       - series: 'vllm:request_success_total{namespace="other",pod="other-model",llm_isvc_name="other"}'
         values: '5 5'
     promql_expr_test:
@@ -58,6 +66,10 @@ tests:
             value: 60
           - labels: 'accelerator_gpu_utilization{namespace="team",pod="ambiguous",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="ambiguous",vendor="nvidia"}'
             value: 70
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="missing-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="missing-identity",vendor="nvidia"}'
+            value: 30
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="empty-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="empty-identity",vendor="nvidia"}'
+            value: 40
           - labels: 'accelerator_gpu_utilization{namespace="monitoring",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",vendor="nvidia"}'
             value: 10
       - expr: accelerator_memory_used_bytes
@@ -92,3 +104,23 @@ tests:
         exp_samples:
           - labels: 'accelerator_gpu_utilization_inference{namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",llm_isvc_name="llama",vendor="nvidia"}'
             value: 60
+      - expr: accelerator_vllm_inference_identity
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="model",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="ambiguous",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="ambiguous",llm_isvc_name="mistral",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="other",pod="other-model",llm_isvc_name="other",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_vllm_inference_identity_count
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="team",pod="model",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="team",pod="ambiguous",vendor="nvidia"}'
+            value: 2
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="other",pod="other-model",vendor="nvidia"}'
+            value: 1

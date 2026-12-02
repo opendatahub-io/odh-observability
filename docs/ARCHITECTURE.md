@@ -128,19 +128,27 @@ available, `accelerator_gpu_utilization_inference` joins them on the canonical
 the inference service identity (`llm_isvc_name`). If DCGM pod mapping is
 disabled or a matching inference series is absent, the correlated rule emits no
 series. A pod reporting multiple inference identities is also excluded to keep
-the join unambiguous; the device-level accelerator metrics remain available.
+the join unambiguous. Inference identities must be non-empty; missing or empty
+`llm_isvc_name` values fail closed. The device-level accelerator metrics remain
+available.
 Administrators must enable DCGM pod mapping in the NVIDIA GPU Operator. RHOAI
 does not configure the GPU Operator on their behalf.
 
 The underlying query is:
 
 ```promql
+record: accelerator_vllm_inference_identity
+(count by(namespace, pod, llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)
+
+record: accelerator_vllm_inference_identity_count
+count by(namespace, pod) (accelerator_vllm_inference_identity)
+
 accelerator_gpu_utilization{odh_dcgm_source="verified", namespace!="", pod!=""}
 * on(namespace, pod) group_left(llm_isvc_name)
 (
-  (count by(namespace, pod, llm_isvc_name) (vllm:request_success_total) > bool 0)
+  accelerator_vllm_inference_identity
   unless on(namespace, pod)
-  (count by(namespace, pod) (count by(namespace, pod, llm_isvc_name) (vllm:request_success_total)) > 1)
+  (accelerator_vllm_inference_identity_count > 1)
 )
 ```
 
