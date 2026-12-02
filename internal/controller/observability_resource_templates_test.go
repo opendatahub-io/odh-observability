@@ -1282,6 +1282,7 @@ func TestLokiStackTemplatesCarryComponentLabel(t *testing.T) {
 		"ClusterLoggingNamespace":              "openshift-logging",
 		"KubernetesAPIServerCIDRs":             []string{"172.20.0.1/32"},
 		"InferenceNamespaces":                  []string{"redhat-ods-applications"},
+		"ApplicationsNamespace":                "redhat-ods-applications",
 	}
 
 	// Must stay in step with the two pipeline actions' templates in

@@ -270,7 +270,7 @@ ResourceQuota `used` is quota-accounted requests or limits, not measured CPU con
 
 Lifecycle is owned by log forwarding (`spec.logs`): the role is created/removed with that stack. The rule has no LokiStack identity, so while it exists any `openshift-logging` tenant-mode gateway — including the usage-logs stack — can accept Stage-1; Stage-2 (OPA) still limits returned data to the caller's namespaces. Removing `spec.logs` removes the role even if `spec.usageLogs` remains.
 
-**Usage-log read path:** because Stage-1 is shared and OPA only filters by namespace, the usage-logs gateway NetworkPolicy must not admit `openshift-console`. Tenant reads go through the MaaS usage-tenancy-proxy (org/user filters); Perses remains for operator dashboards.
+**Usage-log read path:** because Stage-1 is shared and OPA only filters by namespace, the usage-logs gateway NetworkPolicy must not admit `openshift-console`. Tenant reads go through the MaaS usage-tenancy-proxy (org/user filters), whose peer is namespace-scoped to the MaaS application namespace (`APPLICATIONS_NAMESPACE`); Perses remains for operator dashboards.
 
 ### Korrel8r (Signal Correlation)
 

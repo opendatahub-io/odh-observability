@@ -180,7 +180,10 @@ Do not point the OpenShift console logging view at this gateway. Project
 Stage-1 RBAC plus namespace-only Stage-2 would let a project viewer query usage
 logs directly and skip the proxy's organization/user filters. The usage
 LokiStack NetworkPolicy admits the collector, Perses, and the usage-tenancy-proxy
-only.
+only. The tenancy-proxy peer is scoped to the MaaS application namespace —
+resolved from the DSCInitialization `applicationsNamespace`, overridable with
+the operator `APPLICATIONS_NAMESPACE` env (default `redhat-ods-applications`) —
+because the proxy does not run beside the LokiStack.
 
 For the locally managed store in `redhat-ods-monitoring`, the read base URL is:
 

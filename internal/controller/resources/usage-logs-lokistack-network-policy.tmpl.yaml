@@ -8,6 +8,9 @@ metadata:
     platform.opendatahub.io/component: loki-usage-logs
 spec:
   # Protects the loki gateway pods (the ones RECEIVING the connection).
+  # openshift-console is intentionally NOT a peer: project Stage-1 aggregation
+  # plus OPA's namespace-only Stage-2 would let a project viewer bypass the
+  # tenancy proxy's org/user filters. Tenant reads go through the proxy below.
   podSelector:
     matchLabels:
       app.kubernetes.io/component: lokistack-gateway
@@ -33,10 +36,17 @@ spec:
     - protocol: TCP
       port: 8080
   # The usage tenancy proxy reads usage logs through the gateway (MaaS org/user
-  # filters). Do not admit openshift-console: project Stage-1 aggregation plus
-  # OPA's namespace-only Stage-2 would let a project viewer bypass that proxy.
+  # filters). It runs in the MaaS application namespace, not beside the LokiStack,
+  # so the peer is scoped to that namespace instead of relying on a same-namespace
+  # podSelector that would never match it.
+  # CROSS-REPO CONTRACT: the `app: usage-tenancy-proxy` label is owned by the
+  # MaaS deployment. If MaaS relabels its proxy, this selector stops admitting
+  # it — coordinate label changes with the MaaS owners.
   - from:
-    - podSelector:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{.ApplicationsNamespace}}
+      podSelector:
         matchLabels:
           app: usage-tenancy-proxy
     ports:
