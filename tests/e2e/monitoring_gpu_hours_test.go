@@ -477,6 +477,9 @@ func (tc *MonitoringTestCtx) awaitDCGMFailureMetrics(t *testing.T, rootCAs *x509
 
 	query := fmt.Sprintf(`accelerator_gpu_clock_throttle_reason{UUID=%q}`, gpu)
 	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
+		if len(response.Data.Result) != 3 {
+			return fmt.Errorf("expected exactly three throttle-reason samples: results=%v", response.Data.Result)
+		}
 		reasons := make(map[string]bool, 3)
 		for _, result := range response.Data.Result {
 			if len(result.Value) != 2 || result.Value[1] != "1" {
