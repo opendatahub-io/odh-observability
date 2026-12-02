@@ -88,6 +88,21 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_memory_used_bytes", expr: `DCGM_FI_DEV_FB_USED * 1024 * 1024`},
 			{record: "accelerator_temperature_celsius", expr: `DCGM_FI_DEV_GPU_TEMP`},
 			{record: "accelerator_power_usage_watts", expr: `DCGM_FI_DEV_POWER_USAGE`},
+			{record: "accelerator_gpu_xid_errors", expr: `DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR`},
+			{record: "accelerator_gpu_ecc_sbe_volatile_total", expr: `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL`},
+			{record: "accelerator_gpu_ecc_dbe_volatile_total", expr: `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL`},
+			{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS or DCGM_FI_DEV_CLOCKS_EVENT_REASONS`},
+			{record: "accelerator_gpu_clock_throttle_reason", expr: strings.Join([]string{
+				`label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 16) % 2) > 0, "reason", "sync_boost", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 32) % 2) > 0, "reason", "sw_thermal", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 64) % 2) > 0, "reason", "hw_thermal", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")`,
+			}, " ")},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
