@@ -418,8 +418,10 @@ func deployDCGMExporterDependency(
 		return nil
 	}
 
+	// The DCGM exporter Service lives in the GPU operator's namespace, which the
+	// namespace-scoped Service informer cache does not serve; read it live.
 	svc := &corev1.Service{}
-	err := c.Get(ctx, types.NamespacedName{Namespace: dcgmExporterNamespace, Name: dcgmExporterService}, svc)
+	err := uncachedReader(c).Get(ctx, types.NamespacedName{Namespace: dcgmExporterNamespace, Name: dcgmExporterService}, svc)
 	if err != nil {
 		if !k8serr.IsNotFound(err) {
 			markDCGMExporterUnobservable(ctx, cm,
@@ -469,7 +471,9 @@ func deployDCGMExporterDependency(
 // evidence that the exporter is still serving.
 func dcgmExporterReady(ctx context.Context, c client.Client) (bool, error) {
 	endpointSlices := &discoveryv1.EndpointSliceList{}
-	if err := c.List(ctx, endpointSlices,
+	// EndpointSlice informers are scoped away from the GPU operator namespace;
+	// read live so the readiness check works regardless of cache scoping.
+	if err := uncachedReader(c).List(ctx, endpointSlices,
 		client.InNamespace(dcgmExporterNamespace),
 		client.MatchingLabels{discoveryv1.LabelServiceName: dcgmExporterService}); err != nil {
 		return false, fmt.Errorf("listing DCGM exporter endpoint slices: %w", err)
