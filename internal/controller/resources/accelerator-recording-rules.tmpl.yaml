@@ -69,4 +69,33 @@ spec:
             or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")
           labels:
             vendor: nvidia
+        # Correlate trusted DCGM workload attribution with inference request
+        # counters. The identity rules require a non-empty inference identity
+        # and record one series per identity, while the identity count records
+        # how many identities each pod exposes. The final join preserves the
+        # GPU value, attaches the inference identity, and excludes pods with
+        # multiple identities to keep group_left unambiguous. If either side is
+        # absent, no correlated series is emitted; the device-level accelerator
+        # rules above remain available.
+        - record: accelerator_vllm_inference_identity
+          expr: >-
+            (count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)
+          labels:
+            vendor: nvidia
+        - record: accelerator_vllm_inference_identity_count
+          expr: >-
+            count by(namespace,pod) (accelerator_vllm_inference_identity)
+          labels:
+            vendor: nvidia
+        - record: accelerator_gpu_utilization_inference
+          expr: >-
+            accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
 {{- end }}

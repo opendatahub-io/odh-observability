@@ -125,7 +125,7 @@ func TestKorrel8rRHOAIInferenceRulesRenderRepresentativeObjects(t *testing.T) {
 	}
 }
 
-func TestKorrel8rRHOAIMetricsRuleUsesCollectorExportedPodLabels(t *testing.T) {
+func TestKorrel8rRHOAIMetricsRuleUsesCanonicalPodLabels(t *testing.T) {
 	configTemplate, err := resourcesFS.ReadFile(Korrel8rConfigTemplate)
 	if err != nil {
 		t.Fatalf("reading Korrel8r ConfigMap template: %v", err)
@@ -161,9 +161,9 @@ func TestKorrel8rRHOAIMetricsRuleUsesCollectorExportedPodLabels(t *testing.T) {
 	got := renderKorrel8rQuery(t, rule.Result.Query, map[string]any{
 		"metadata": map[string]any{"namespace": "inference", "name": "llama-pod"},
 	})
-	const want = `metric:metric:{exported_namespace="inference",exported_pod="llama-pod"}`
+	const want = `metric:metric:{namespace="inference",pod="llama-pod"}`
 	if got != want {
-		t.Fatalf("RHOAI metrics rule must query the collector's exported workload labels:\nwant: %s\n got: %s", want, got)
+		t.Fatalf("RHOAI metrics rule must query canonical workload labels:\nwant: %s\n got: %s", want, got)
 	}
 }
 

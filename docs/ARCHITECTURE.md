@@ -124,6 +124,43 @@ The DCGM filter includes XID, volatile single-bit and double-bit ECC errors, and
 
 Only the built-in job has trusted model attribution. An isolated receiver requests that job's targets for its own collector replica over TargetAllocator mTLS, checks the discovered GPU-operator namespace and pod name, and refuses redirects. It marks the samples and copies the DCGM exporter's workload namespace and pod; the MonitoringStack promotes them only when both are present. Selected monitors and OTLP inputs cannot set these reserved labels. The TargetAllocator-managed receiver still scrapes the built-in job to preserve allocation, but discards its samples; this costs an extra scrape per allocated target without exporting duplicate DCGM samples. The trust boundary assumes the `nvidia-gpu-operator` namespace, its exporter and the TargetAllocator are trusted; when using HTTP it also assumes a trusted network path. HTTPS monitors remain supported, but their workload attribution is not trusted: disabling the built-in job leaves model GPU attribution unavailable rather than accepting tenant-controlled relabelings. Missing workload labels likewise remain unattributed.
 
+When the exporter supplies both workload labels and vLLM request counters are
+available, `accelerator_gpu_utilization_inference` joins them on the canonical
+`namespace` and `pod` labels and requires both trusted DCGM workload labels.
+The rule preserves GPU utilization and attaches the inference service identity
+(`llm_isvc_name`). If DCGM pod mapping is disabled, either workload label is
+missing, or a matching inference series is absent, the correlated rule emits no
+series. A pod reporting multiple inference identities is also excluded to keep
+the join unambiguous. Inference identities must be non-empty; missing or empty
+`llm_isvc_name` values fail closed. The device-level accelerator metrics remain
+available.
+Administrators must enable DCGM pod mapping in the NVIDIA GPU Operator. RHOAI
+does not configure the GPU Operator on their behalf.
+
+The underlying query is:
+
+```promql
+record: accelerator_vllm_inference_identity
+(count by(namespace, pod, llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)
+
+record: accelerator_vllm_inference_identity_count
+count by(namespace, pod) (accelerator_vllm_inference_identity)
+
+accelerator_gpu_utilization{
+  odh_dcgm_source="verified",
+  namespace!="",
+  pod!="",
+  odh_dcgm_workload_namespace!="",
+  odh_dcgm_workload_pod!="",
+}
+* on(namespace, pod) group_left(llm_isvc_name)
+(
+  accelerator_vllm_inference_identity
+  unless on(namespace, pod)
+  (accelerator_vllm_inference_identity_count > 1)
+)
+```
+
 **Migration:** the isolated built-in scrape does not follow redirects. For an exporter that previously redirected HTTP to HTTPS, configure direct HTTPS using `builtinDCGMTLS`, or use the HTTPS monitor above with the built-in scrape disabled. The latter keeps DCGM collection but does not provide trusted model attribution. Do not leave both enabled for the same target.
 
 ## Action Functions

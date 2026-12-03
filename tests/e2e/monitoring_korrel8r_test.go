@@ -90,7 +90,7 @@ func (tc *MonitoringTestCtx) ValidateKorrel8rResources(t *testing.T) {
 		WithMinimalObject(gvk.ConfigMap, types.NamespacedName{Name: "korrel8r-config", Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			jq.Match(`.data."korrel8r.yaml" | contains("domain: k8s") and contains("domain: metric") and contains("/etc/korrel8r/custom/rhoai-metrics.yaml")`),
-			jq.Match(`.data."rhoai-metrics.yaml" | contains("exported_namespace=\"{{.metadata.namespace}}\"") and contains("exported_pod=\"{{.metadata.name}}\"")`),
+			jq.Match(`.data."rhoai-metrics.yaml" | contains("metric:metric:{namespace=\"{{.metadata.namespace}}\",pod=\"{{.metadata.name}}\"}")`),
 			jq.Match(`
 				.data."korrel8r.yaml" | contains("/etc/korrel8r/rules/all.yaml") and
 				contains("/etc/korrel8r/custom/rhai-inference-rules.yaml")

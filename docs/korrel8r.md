@@ -203,8 +203,8 @@ Acceptance results from a known RHOAI pod are:
 For a complete three-edge end-to-end check, enable all of metrics, traces, and
 logs, then use a RHOAI-owned workload that exposes a scraped metric, emits OTLP
 traces to the data-science collector, and writes to stdout. Verify the metric
-independently in Thanos using
-`exported_namespace`/`exported_pod`, then send the bounded Korrel8r goals
+independently in Thanos using the canonical `namespace`/`pod` labels, then send
+the bounded Korrel8r goals
 request. The response must contain the three edges from `k8s:Pod.v1` to
 `metric:metric`, `trace:span`, and `log:application`. Check that the
 ClusterLogForwarder is `Ready=True` and its Vector DaemonSet has ready pods

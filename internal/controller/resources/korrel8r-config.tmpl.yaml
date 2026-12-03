@@ -152,5 +152,5 @@ data:
           domain: metric
         result:
           query: |-
-            metric:metric:{exported_namespace="{{ "{{" }}.metadata.namespace{{ "}}" }}",exported_pod="{{ "{{" }}.metadata.name{{ "}}" }}"}
+            metric:metric:{namespace="{{ "{{" }}.metadata.namespace{{ "}}" }}",pod="{{ "{{" }}.metadata.name{{ "}}" }}"}
 {{- end}}

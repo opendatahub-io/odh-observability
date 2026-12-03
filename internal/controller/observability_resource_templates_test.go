@@ -80,6 +80,15 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 		if !ok {
 			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
 		}
+		wantInferenceExpr := strings.Join([]string{
+			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}`,
+			`* on(namespace,pod) group_left(llm_isvc_name)`,
+			`(`,
+			`accelerator_vllm_inference_identity`,
+			`unless on(namespace,pod)`,
+			`(accelerator_vllm_inference_identity_count > 1)`,
+			`)`,
+		}, " ")
 		wantRules := []struct {
 			record string
 			expr   string
@@ -103,6 +112,9 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")`,
 				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")`,
 			}, " ")},
+			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
+			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
+			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))

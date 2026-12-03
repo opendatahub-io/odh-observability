@@ -14,9 +14,9 @@ import (
 // endpoint must promote the collector's k8sattributes-enriched
 // k8s_namespace_name/k8s_pod_name labels to namespace/pod via
 // metricRelabelings, must not set honorLabels (which would trust
-// workload-supplied labels and drop the exported_namespace/exported_pod
-// labels Korrel8r relies on), and must reject workload-supplied series that
-// seed the reserved recording-rule output names.
+// workload-supplied canonical labels and bypass collector-derived
+// attribution), and must reject workload-supplied series that seed the
+// reserved recording-rule output names.
 func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //nolint:gocyclo // Validate related trust-boundary relabel rules together.
 	resources := renderObservabilityTemplate(t, CollectorServiceMonitorsTemplate, map[string]any{
 		"Namespace":      "redhat-ods-monitoring",
