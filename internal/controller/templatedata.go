@@ -145,6 +145,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	if gatewayNamespace != "" && !dns1123LabelRe.MatchString(gatewayNamespace) {
 		return nil, fmt.Errorf("invalid GATEWAY_NAMESPACE %q: expected a DNS-1123 namespace name", gatewayNamespace)
 	}
+	// The usage tenancy proxy is rendered by MaaS into the monitoring
+	// namespace beside the LokiStack, so the usage-logs gateway NetworkPolicy
+	// scopes its peer to this namespace (see the template).
 
 	isSNO, err := openshift.IsSingleNodeCluster(ctx, c)
 	if err != nil {
