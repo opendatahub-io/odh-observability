@@ -272,7 +272,9 @@ func (tc *MonitoringTestCtx) ensureProjectRoleProbe(t *testing.T, saName, cluste
 		}
 	}
 	t.Cleanup(func() {
-		_ = tc.Client().Delete(tc.Context(), rb)
+		if err := tc.Client().Delete(tc.Context(), rb); !ignoreNotFoundOrForbidden(err) {
+			t.Logf("cleanup project role probe RoleBinding %s: %v", saName, err)
+		}
 	})
 }
 
@@ -500,7 +502,9 @@ func (tc *MonitoringTestCtx) ensureProbeNamespace(t *testing.T, name string) {
 		t.Fatalf("get probe namespace %s: %v", name, err)
 	}
 	t.Cleanup(func() {
-		_ = tc.Client().Delete(tc.Context(), ns)
+		if err := tc.Client().Delete(tc.Context(), ns); !ignoreNotFoundOrForbidden(err) {
+			t.Logf("cleanup probe namespace %s: %v", name, err)
+		}
 	})
 }
 
@@ -521,7 +525,9 @@ func (tc *MonitoringTestCtx) ensureForeignReaderProbe(t *testing.T, saName, name
 		t.Fatalf("create foreign reader RoleBinding %s/%s: %v", namespace, saName, err)
 	}
 	t.Cleanup(func() {
-		_ = tc.Client().Delete(tc.Context(), rb)
+		if err := tc.Client().Delete(tc.Context(), rb); !ignoreNotFoundOrForbidden(err) {
+			t.Logf("cleanup foreign reader RoleBinding %s/%s: %v", namespace, saName, err)
+		}
 	})
 }
 
@@ -795,7 +801,7 @@ func (tc *MonitoringTestCtx) assertUsageGatewayTenancyProxyPeer(t *testing.T, ru
 	if err != nil {
 		t.Fatalf("fetch usage gateway NetworkPolicy: %v", err)
 	}
-	proxyNamespace := ""
+	proxyPeers := 0
 	ingressRules, found, err := unstructured.NestedSlice(np.Object, "spec", "ingress")
 	if err != nil || !found {
 		t.Fatalf("usage gateway NP has no ingress rules: found=%t err=%v", found, err)
@@ -815,18 +821,23 @@ func (tc *MonitoringTestCtx) assertUsageGatewayTenancyProxyPeer(t *testing.T, ru
 			if peerApp != "usage-tenancy-proxy" {
 				continue
 			}
-			proxyNamespace, _, err = unstructured.NestedString(peer, "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name")
+			proxyPeers++
+			// Every matching peer is validated in the loop, not just the last
+			// one: Kubernetes combines peers, so even one all-namespaces
+			// tenancy-proxy peer would admit labeled pods from other
+			// namespaces while a later correct peer masks it.
+			peerNamespace, _, err := unstructured.NestedString(peer, "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name")
 			if err != nil {
 				t.Fatalf("reading tenancy proxy peer namespaceSelector: %v", err)
 			}
+			if peerNamespace != tc.MonitoringNamespace {
+				t.Fatalf("tenancy proxy peer %d must be scoped to the monitoring namespace %q (MaaS renders the proxy there), got %q",
+					proxyPeers, tc.MonitoringNamespace, peerNamespace)
+			}
 		}
 	}
-	if proxyNamespace == "" {
+	if proxyPeers == 0 {
 		t.Fatal("usage gateway NP must scope the usage-tenancy-proxy peer to a namespace")
-	}
-	if proxyNamespace != tc.MonitoringNamespace {
-		t.Fatalf("tenancy proxy peer must be scoped to the monitoring namespace %q (MaaS renders the proxy there), got %q",
-			tc.MonitoringNamespace, proxyNamespace)
 	}
 
 	usageGatewayService := UsageLogsLokiStackName + "-gateway-http"
@@ -977,7 +988,9 @@ func (tc *MonitoringTestCtx) ensureApplicationLogsWriterRBAC(t *testing.T, write
 	// Register cleanup for the role immediately after its creation: if the
 	// binding create below fails, the role is still removed.
 	t.Cleanup(func() {
-		_ = tc.Client().Delete(tc.Context(), writerRole)
+		if err := tc.Client().Delete(tc.Context(), writerRole); !ignoreNotFoundOrForbidden(err) {
+			t.Logf("cleanup writer ClusterRole %s: %v", writerName, err)
+		}
 	})
 	if err := tc.Client().Create(tc.Context(), writerBinding); err != nil && !k8serr.IsAlreadyExists(err) {
 		t.Fatalf("create writer ClusterRoleBinding: %v", err)
@@ -985,7 +998,9 @@ func (tc *MonitoringTestCtx) ensureApplicationLogsWriterRBAC(t *testing.T, write
 	// Binding cleanup is registered after the role's, so LIFO order deletes
 	// the binding first.
 	t.Cleanup(func() {
-		_ = tc.Client().Delete(tc.Context(), writerBinding)
+		if err := tc.Client().Delete(tc.Context(), writerBinding); !ignoreNotFoundOrForbidden(err) {
+			t.Logf("cleanup writer ClusterRoleBinding %s: %v", writerName, err)
+		}
 	})
 }
 
@@ -1317,7 +1332,11 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackLifecycle(t *testing.T) {
 	if !ruleAgedOut {
 		if grantor := tc.otherApplicationLogsGrantor(t); grantor != "" {
 			t.Logf("view still carries the application-logs rule from %q; skipping the SAR deny (our ClusterRole is gone)", grantor)
-		} else if stillGrants, err := tc.openShiftViewStillGrantsApplicationLogs(t); err == nil && !stillGrants {
+		} else if stillGrants, err := tc.openShiftViewStillGrantsApplicationLogs(t); err != nil {
+			// The fallback lookup itself failed: report that, not a claim about
+			// the rule still being present.
+			t.Fatalf("rechecking whether view still grants application logs: %v", err)
+		} else if !stillGrants {
 			// The rule aged out between the last poll and the grantor list
 			// (e.g. another operator removed its grantor during the sleep):
 			// the deny is now observable, so run it instead of failing.
