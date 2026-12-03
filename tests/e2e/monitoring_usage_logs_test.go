@@ -685,25 +685,28 @@ func (tc *MonitoringTestCtx) ValidateUsageLogsCollectorNetworkPolicies(t *testin
 			jq.Match(`.spec.podSelector.matchLabels."app.kubernetes.io/component" == "lokistack-gateway"`),
 			jq.Match(`.spec.podSelector.matchLabels."app.kubernetes.io/instance" == "%s"`, UsageLogsLokiStackName),
 			jq.Match(`.spec.policyTypes == ["Ingress"]`),
-			// Exactly three peers: collector (writes), Perses, usage-tenancy-proxy.
-			// Console is excluded so project Stage-1 cannot bypass MaaS org/user filters.
+			// Exactly three rules with exactly one peer each: collector
+			// (writes), Perses, usage-tenancy-proxy. Flattened across every
+			// rule's from[] so an extra peer in ANY position (e.g. a console
+			// peer appended after the expected one) is rejected.
 			jq.Match(`.spec.ingress | length == 3`),
+			jq.Match(`[.spec.ingress[].from[]] | length == 3`),
 			jq.Match(`
-				[.spec.ingress[] | select(.from[0].podSelector.matchLabels."app.kubernetes.io/name" == "%s")] | length == 1
+				[.spec.ingress[].from[] | select(.podSelector.matchLabels."app.kubernetes.io/name" == "%s")] | length == 1
 			`, UsageLogsCollectorName+"-collector"),
 			jq.Match(`
-				[.spec.ingress[] | select(.from[0].podSelector.matchLabels."app.kubernetes.io/name" == "data-science-perses")] | length == 1
+				[.spec.ingress[].from[] | select(.podSelector.matchLabels."app.kubernetes.io/name" == "data-science-perses")] | length == 1
 			`),
 			jq.Match(`
-				[.spec.ingress[] | select(.from[0].podSelector.matchLabels.app == "usage-tenancy-proxy")] | length == 1
+				[.spec.ingress[].from[] | select(.podSelector.matchLabels.app == "usage-tenancy-proxy")] | length == 1
 			`),
 			jq.Match(`
-				[.spec.ingress[] | select(.from[0].podSelector.matchLabels.app == "usage-tenancy-proxy") |
-					.from[0].namespaceSelector.matchLabels."kubernetes.io/metadata.name"] == ["%s"]
+				[.spec.ingress[].from[] | select(.podSelector.matchLabels.app == "usage-tenancy-proxy") |
+					.namespaceSelector.matchLabels."kubernetes.io/metadata.name"] == ["%s"]
 			`, tc.MonitoringNamespace),
 			jq.Match(`
-				[.spec.ingress[] | select(
-					.from[0].namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "openshift-console"
+				[.spec.ingress[].from[] | select(
+					.namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "openshift-console"
 				)] | length == 0
 			`),
 			jq.Match(`

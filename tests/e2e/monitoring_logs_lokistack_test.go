@@ -380,6 +380,11 @@ func (tc *MonitoringTestCtx) assertApplicationLogsGatewayStage1(t *testing.T, vi
 	marker := fmt.Sprintf("rhoaieng-99813-marker-%s", runID)
 	ownLogQL := fmt.Sprintf(`{kubernetes_namespace_name=%q,job=%q}`, tc.MonitoringNamespace, probeJob)
 	foreignLogQL := fmt.Sprintf(`{kubernetes_namespace_name=%q,job=%q}`, foreignNS, probeJob)
+	// Broad query: no namespace selector. Stage-2 must not leak the foreign
+	// marker here either — same contract as the usage-gateway probe: either
+	// the gateway rejects unscoped queries (403), or it rewrites them to the
+	// caller's namespace (200 with the own marker and no foreign marker).
+	broadLogQL := fmt.Sprintf(`{job=%q}`, probeJob)
 	gatewayBase := fmt.Sprintf(
 		"https://%s.%s.svc.cluster.local:8080/api/logs/v1/application/loki/api/v1",
 		gatewayService, tc.MonitoringNamespace,
@@ -395,6 +400,7 @@ FOREIGN_READ_TOKEN=$(cat "$tokdir/foreign-read-token")
 base=%q
 own_q=%q
 foreign_q=%q
+broad_q=%q
 marker=%q
 own_ns=%q
 foreign_ns=%q
@@ -459,9 +465,20 @@ else
   fail "foreign query got HTTP $status want 403 or 200-without-marker"
 fi
 
-printf 'OK: own marker; foreign marker queryable; denied=403; foreign isolated\n' > /dev/termination-log
+# Broad query (no namespace selector) must not leak the foreign marker.
+status=$(curl_q "$VIEW_TOKEN" /tmp/broad.body "$broad_q") || fail "broad query transport"
+if [ "$status" = "403" ]; then
+  :
+elif [ "$status" = "200" ]; then
+  grep -q "$marker" /tmp/broad.body || fail "broad query 200 but own marker missing (rewrite should scope to caller namespace)"
+  if grep -q "$foreign_ns" /tmp/broad.body; then fail "broad query leaked foreign namespace streams"; fi
+else
+  fail "broad query got HTTP $status want 403 or 200"
+fi
+
+printf 'OK: own marker; foreign marker queryable; denied=403; foreign isolated; broad isolated\n' > /dev/termination-log
 exit 0
-`, gatewayBase, ownLogQL, foreignLogQL, marker, tc.MonitoringNamespace, foreignNS, probeJob)
+`, gatewayBase, ownLogQL, foreignLogQL, broadLogQL, marker, tc.MonitoringNamespace, foreignNS, probeJob)
 
 	tc.runSecretMountedGatewayProbe(t, probeName, tokenSecretName, script, probeLabels,
 		"gateway-stage1-probe", 4*time.Minute, "Loki gateway Stage-1")
@@ -953,12 +970,18 @@ func (tc *MonitoringTestCtx) ensureApplicationLogsWriterRBAC(t *testing.T, write
 	if err := tc.Client().Create(tc.Context(), writerRole); err != nil && !k8serr.IsAlreadyExists(err) {
 		t.Fatalf("create writer ClusterRole: %v", err)
 	}
+	// Register cleanup for the role immediately after its creation: if the
+	// binding create below fails, the role is still removed.
+	t.Cleanup(func() {
+		_ = tc.Client().Delete(tc.Context(), writerRole)
+	})
 	if err := tc.Client().Create(tc.Context(), writerBinding); err != nil && !k8serr.IsAlreadyExists(err) {
 		t.Fatalf("create writer ClusterRoleBinding: %v", err)
 	}
+	// Binding cleanup is registered after the role's, so LIFO order deletes
+	// the binding first.
 	t.Cleanup(func() {
 		_ = tc.Client().Delete(tc.Context(), writerBinding)
-		_ = tc.Client().Delete(tc.Context(), writerRole)
 	})
 }
 

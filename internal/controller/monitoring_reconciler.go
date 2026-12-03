@@ -103,6 +103,13 @@ const (
 // to decide which stacks the storage gate left standing, and
 // shouldCollectOwnedResource reads it for the by-kind fallback that covers
 // resources predating componentLabel.
+// Order matters: componentLokiUsageLogs (which renders the usage-gateway
+// NetworkPolicy without the openshift-console peer) is deployed BEFORE
+// componentLokiLogs (which creates the application-logs Stage-1
+// ClusterRole), so within a reconcile the console ingress is removed
+// before the project Stage-1 grant is written. NetworkPolicy enforcement
+// by the CNI is not observable, so a hard gate is not possible; the
+// remaining window is the CNI's sub-second apply lag only.
 var lokiComponents = []string{componentLokiUsageLogs, componentLokiLogs}
 
 //nolint:goconst // Resource names intentionally mirror the rendered RBAC templates.

@@ -10,7 +10,7 @@ spec:
   # Protects the loki gateway pods (the ones RECEIVING the connection).
   # openshift-console is intentionally NOT a peer: project Stage-1 aggregation
   # plus OPA's namespace-only Stage-2 would let a project viewer bypass the
-  # tenancy proxy's org/user filters. Tenant reads go through the proxy below.
+  # tenancy proxy's user filters. Tenant reads go through the proxy below.
   podSelector:
     matchLabels:
       app.kubernetes.io/component: lokistack-gateway
@@ -35,8 +35,8 @@ spec:
     ports:
     - protocol: TCP
       port: 8080
-  # The usage tenancy proxy reads usage logs through the gateway (MaaS org/user
-  # filters). MaaS renders the proxy into the monitoring namespace beside the
+  # The usage tenancy proxy reads usage logs through the gateway (MaaS user
+  # filters: it injects user_id into every query). MaaS renders the proxy into the monitoring namespace beside the
   # LokiStack (maas-controller RenderKustomize with the monitoring namespace),
   # so the peer is explicitly scoped to this namespace. An explicit
   # namespaceSelector documents that intent; a bare podSelector would rely on

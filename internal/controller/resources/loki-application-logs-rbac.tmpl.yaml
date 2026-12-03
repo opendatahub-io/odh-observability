@@ -7,7 +7,8 @@
 # Owned by spec.logs. No LokiStack identity, so usage-logs gateways also accept
 # Stage-1 while the role exists; Stage-2 (OPA) still NS-filters. Usage-log
 # reads stay on the MaaS tenancy proxy / Perses path — the usage gateway NP
-# must not admit openshift-console (would bypass org/user filters).
+# must not admit openshift-console (would bypass the tenancy proxy's
+# user filters).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

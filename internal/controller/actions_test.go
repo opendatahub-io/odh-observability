@@ -3918,7 +3918,7 @@ func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPe
 		t.Errorf("LokiStack NetworkPolicy must select the %q gateway pods, got %v", peers.lokiStackName, got)
 	}
 	// Three peers reach the gateway: collector (write), Perses (operator
-	// dashboards), and usage-tenancy-proxy (MaaS org/user-filtered reads).
+	// dashboards), and usage-tenancy-proxy (MaaS user-filtered reads).
 	// openshift-console is intentionally excluded so project Stage-1 cannot
 	// bypass the tenancy proxy.
 	if len(lokiStack.Spec.Ingress) != 3 {
