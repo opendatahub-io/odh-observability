@@ -167,6 +167,16 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackDeployment(t *testing.T) {
 	)
 }
 
+// lokiApplicationLogsRule matches the Stage-1 rule this PR aggregates into
+// the OpenShift project roles. Shared by the RBAC validation and the
+// logs lifecycle (re-enable) test.
+const lokiApplicationLogsRule = `([.rules[] | select(
+	.apiGroups == ["loki.grafana.com"] and
+	.resources == ["application"] and
+	.resourceNames == ["logs"] and
+	.verbs == ["get"]
+)] | length) == 1`
+
 // ValidateApplicationLogsProjectRBAC checks Stage-1 project log query access.
 // Cluster-wide Stage-1 is Auth's data-science-admingroupcluster-role; this role
 // only adds project Stage-1 via OpenShift admin/edit/view aggregation (no CRB).
@@ -175,12 +185,6 @@ func (tc *MonitoringTestCtx) ValidateApplicationLogsProjectRBAC(t *testing.T) {
 	tc = tc.WithT(t)
 
 	const applicationLogsViewRole = "data-science-application-logs-view"
-	const lokiApplicationLogsRule = `([.rules[] | select(
-		.apiGroups == ["loki.grafana.com"] and
-		.resources == ["application"] and
-		.resourceNames == ["logs"] and
-		.verbs == ["get"]
-	)] | length) == 1`
 
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.ClusterRole, types.NamespacedName{Name: applicationLogsViewRole}),
@@ -1313,10 +1317,16 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackLifecycle(t *testing.T) {
 	if !ruleAgedOut {
 		if grantor := tc.otherApplicationLogsGrantor(t); grantor != "" {
 			t.Logf("view still carries the application-logs rule from %q; skipping the SAR deny (our ClusterRole is gone)", grantor)
+		} else if stillGrants, err := tc.openShiftViewStillGrantsApplicationLogs(t); err == nil && !stillGrants {
+			// The rule aged out between the last poll and the grantor list
+			// (e.g. another operator removed its grantor during the sleep):
+			// the deny is now observable, so run it instead of failing.
+			ruleAgedOut = true
 		} else {
 			t.Fatalf("aggregated application-logs rule still in view after %v and no other grantor carries it", aggregationAgeOutTimeout)
 		}
-	} else {
+	}
+	if ruleAgedOut {
 		tc.g.Eventually(func(g Gomega) {
 			allowed, err := subjectCanGetApplicationLogs(tc, denyUser, tc.MonitoringNamespace)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -1345,6 +1355,10 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackLifecycle(t *testing.T) {
 			WithCustomErrorMsg("NetworkPolicy %s should be recreated when spec.logs is re-enabled", name),
 		)
 	}
+	// Labels alone do not prove the grant: a recreated ClusterRole with the
+	// right labels but no get rule would pass a label-only check. Assert the
+	// rule itself, then confirm the same project-bound account that observed
+	// the deny regains allow - the full off -> gone -> on -> back contract.
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.ClusterRole, types.NamespacedName{Name: applicationLogsViewRole}),
 		WithCondition(And(
@@ -1352,9 +1366,16 @@ func (tc *MonitoringTestCtx) ValidateLogsLokiStackLifecycle(t *testing.T) {
 			jq.Match(`.metadata.labels["rbac.authorization.k8s.io/aggregate-to-edit"] == "true"`),
 			jq.Match(`.metadata.labels["rbac.authorization.k8s.io/aggregate-to-view"] == "true"`),
 			jq.Match(`.metadata.labels["platform.opendatahub.io/component"] == "loki-logs"`),
+			jq.Match(lokiApplicationLogsRule),
 		)),
-		WithCustomErrorMsg("data-science-application-logs-view should be recreated when spec.logs is re-enabled"),
+		WithCustomErrorMsg("data-science-application-logs-view should be recreated with the Stage-1 rule when spec.logs is re-enabled"),
 	)
+	tc.g.Eventually(func(g Gomega) {
+		allowed, err := subjectCanGetApplicationLogs(tc, denyUser, tc.MonitoringNamespace)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(allowed).To(BeTrue(),
+			"after spec.logs is re-enabled, project view must regain get application.loki.grafana.com/logs")
+	}).Should(Succeed())
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.Monitoring, types.NamespacedName{Name: tc.MonitoringCRName}),
 		WithCondition(And(
