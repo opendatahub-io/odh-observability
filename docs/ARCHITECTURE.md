@@ -126,9 +126,10 @@ Only the built-in job has trusted model attribution. An isolated receiver reques
 
 When the exporter supplies both workload labels and vLLM request counters are
 available, `accelerator_gpu_utilization_inference` joins them on the canonical
-`namespace` and `pod` labels. The rule preserves GPU utilization and attaches
-the inference service identity (`llm_isvc_name`). If DCGM pod mapping is
-disabled or a matching inference series is absent, the correlated rule emits no
+`namespace` and `pod` labels and requires both trusted DCGM workload labels.
+The rule preserves GPU utilization and attaches the inference service identity
+(`llm_isvc_name`). If DCGM pod mapping is disabled, either workload label is
+missing, or a matching inference series is absent, the correlated rule emits no
 series. A pod reporting multiple inference identities is also excluded to keep
 the join unambiguous. Inference identities must be non-empty; missing or empty
 `llm_isvc_name` values fail closed. The device-level accelerator metrics remain
@@ -145,7 +146,13 @@ record: accelerator_vllm_inference_identity
 record: accelerator_vllm_inference_identity_count
 count by(namespace, pod) (accelerator_vllm_inference_identity)
 
-accelerator_gpu_utilization{odh_dcgm_source="verified", namespace!="", pod!=""}
+accelerator_gpu_utilization{
+  odh_dcgm_source="verified",
+  namespace!="",
+  pod!="",
+  odh_dcgm_workload_namespace!="",
+  odh_dcgm_workload_pod!="",
+}
 * on(namespace, pod) group_left(llm_isvc_name)
 (
   accelerator_vllm_inference_identity

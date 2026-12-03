@@ -81,7 +81,7 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
 		}
 		wantInferenceExpr := strings.Join([]string{
-			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!=""}`,
+			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}`,
 			`* on(namespace,pod) group_left(llm_isvc_name)`,
 			`(`,
 			`accelerator_vllm_inference_identity`,
