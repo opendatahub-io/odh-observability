@@ -98,4 +98,51 @@ spec:
             )
           labels:
             vendor: nvidia
+        # Enrich all four health gauges using the same unambiguous identity
+        # contract as utilization. Missing trusted pod mapping emits no workload
+        # series; device-level health records above remain available.
+        - record: accelerator_memory_used_bytes_inference
+          expr: >-
+            accelerator_memory_used_bytes{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        - record: accelerator_temperature_celsius_inference
+          expr: >-
+            accelerator_temperature_celsius{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        - record: accelerator_power_usage_watts_inference
+          expr: >-
+            accelerator_power_usage_watts{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        # Apply rate to the original exporter counters so ECC resets are
+        # handled before any enrichment/aggregation. These diagnostics express
+        # errors per second over five minutes; the *_total records remain totals.
+        - record: accelerator_gpu_ecc_sbe_errors_per_second
+          expr: rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])
+          labels:
+            vendor: nvidia
+        - record: accelerator_gpu_ecc_dbe_errors_per_second
+          expr: rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])
+          labels:
+            vendor: nvidia
 {{- end }}
