@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -27,9 +28,11 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster/olm"
 	libconditions "github.com/opendatahub-io/odh-platform-utilities/pkg/controller/conditions"
+	odhLabels "github.com/opendatahub-io/odh-platform-utilities/pkg/metadata/labels"
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -122,6 +126,38 @@ const (
 	legacyClusterPrometheusTenancyDatasourceSecret = "cluster-prometheus-tenancy-datasource-secret"
 	legacyPersesDatasourceServiceAccount           = "data-science-prometheus-cluster-proxy"
 
+	// Desired Perses Prometheus default after scoping restore. Operator-managed
+	// legacy Prometheus datasources still marked default:true must be demoted
+	// and Perses-reconciled before this CR is applied, or Perses can reject the
+	// upgrade (dual-default).
+	persesDataSciencePrometheusDatasourceName = "data-science-prometheus-datasource"
+	persesPrometheusDatasourcePluginKind      = "PrometheusDatasource"
+	persesDatasourceAvailableConditionType    = "Available"
+	persesDemotionPendingReason               = "WaitingForPersesDemotion"
+	persesUserManagedDefaultConflictReason    = "UserManagedPrometheusDefaultConflict"
+	persesDemotionStateUnreadableReason       = "PersesDemotionPendingStateUnreadable"
+	persesDemotionFailedReason                = "PersesDemotionFailed"
+	// Annotation on the Monitoring CR listing foreign Prometheus PersesDatasource
+	// defaults whose demotion this controller is waiting on. Pending state lives
+	// here — never on the datasource CRs — so user-managed CRs are not mutated and
+	// a crash between recording and demoting fails closed (the entry keeps
+	// blocking promotion until the demotion is synced).
+	persesDemotionPendingAnnotation = "platform.opendatahub.io/perses-prometheus-demotion-pending"
+	// Perses Operator v0.5.0 and v0.6.1 set the Available condition without
+	// observedGeneration, so generation-based proof of sync is impossible there.
+	// Fall back to a settle delay from the last default:true observation: the
+	// Perses operator reconciles datasources from a metadata watch, so its push
+	// to the Perses API follows the spec change within this window.
+	// TODO(RHOAIENG-103303): validate this delay against a live Perses cluster.
+	persesDemotionSettleDelay = 2 * time.Minute
+	// Shared literal for the Kubernetes default namespace and PersesDatasource
+	// spec.config.default field (goconst).
+	defaultName = "default"
+
+	// Operator-rendered Perses Prometheus datasources that must stay non-default.
+	persesClusterPrometheusDatasourceName        = "cluster-prometheus-datasource"
+	persesClusterPrometheusTenancyDatasourceName = "cluster-prometheus-tenancy-datasource"
+
 	PersesTempoDatasourceName = "tempo-datasource"
 	PersesTempoDashboardName  = "data-science-tempo-traces"
 
@@ -138,6 +174,12 @@ const (
 	openTelemetryCollectorName           = "data-science-collector"
 	tlsSecretPendingReason               = "TLSSecretPending"
 )
+
+// errPersesDemotionPendingUnreadable marks a Monitoring CR whose demotion
+// pending-state annotation cannot be trusted. The reconcile fails closed on
+// it; deployPersesPrometheusIntegration surfaces it as a condition so the
+// operator can see which annotation to fix.
+var errPersesDemotionPendingUnreadable = errors.New("perses demotion pending state unreadable")
 
 //go:embed resources monitoring
 var resourcesFS embed.FS
@@ -679,6 +721,8 @@ func deployPersesTempoIntegration(
 // built-in metrics storage is configured (Thanos Querier URL).
 // persesVersion and persesFound are pre-resolved by the reconciler to avoid
 // redundant API calls across the three Perses action functions.
+// withheld is true when templates are skipped so collectGarbage must shield
+// existing perses-prometheus resources (do not append default:true meanwhile).
 func deployPersesPrometheusIntegration(
 	ctx context.Context,
 	c client.Client,
@@ -687,35 +731,71 @@ func deployPersesPrometheusIntegration(
 	sources *[]rendertemplate.TemplateSource,
 	persesVersion string,
 	persesFound bool,
-) error {
+) (bool, error) {
 	if monitoring.Spec.Metrics == nil || monitoring.Spec.Metrics.Storage == nil {
 		cm.MarkNotConfigured(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			conditions.MetricsNotConfiguredReason,
 			"Prometheus datasource requires metrics.storage to be configured")
-		return nil
+		return false, nil
 	}
 
 	if !persesFound {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			"PersesDatasourceCRDNotFoundReason",
 			"PersesDatasource CRD not found in any supported version")
-		return nil
+		return false, nil
 	}
 
 	_, datasourceGVK, _ := persesGVKs(persesVersion)
 	exists, err := hasCRD(ctx, c, datasourceGVK)
 	if err != nil {
-		return fmt.Errorf("checking PersesDatasource CRD: %w", err)
+		return false, fmt.Errorf("checking PersesDatasource CRD: %w", err)
 	}
 	if !exists {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			datasourceGVK.Kind+"CRDNotFoundReason",
 			fmt.Sprintf("%s CRD not found", datasourceGVK.Kind))
-		return nil
+		return false, nil
 	}
 
 	if err := cleanupLegacyPersesDatasourceSATokenSecrets(ctx, c, monitoring); err != nil {
-		return err
+		return false, err
+	}
+
+	// Demote foreign Prometheus defaults, then wait for Perses to reconcile the
+	// demotion before promoting DS. Only datasources owned by this Monitoring CR
+	// are demoted; user-managed defaults are never mutated and surface as an
+	// explicit conflict.
+	pendingName, userConflicts, err := reconcilePersesPrometheusDefaultDemotion(ctx, c, monitoring, datasourceGVK)
+	if err != nil {
+		// Every demotion-path failure gets a Perses condition, not just the
+		// unreadable-state one: a transient API error during the demotion Update
+		// would otherwise leave this condition stale from a previous round. The
+		// reconciler's deferred handler also surfaces the error on Ready as
+		// ReconcileFailed; this condition is the specific, per-subsystem signal
+		// for anyone watching only the Perses datasource.
+		reason := persesDemotionFailedReason
+		if errors.Is(err, errPersesDemotionPendingUnreadable) {
+			reason = persesDemotionStateUnreadableReason
+		}
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, reason, err.Error())
+		return false, err
+	}
+	if len(userConflicts) > 0 {
+		message := fmt.Sprintf("user-managed Prometheus PersesDatasource default(s) block promoting %s: %s; clear spec.config.default on those CRs",
+			persesDataSciencePrometheusDatasourceName, strings.Join(userConflicts, ", "))
+		if pendingName != "" {
+			message += fmt.Sprintf("; also waiting for Perses to confirm datasource %s is no longer the default", pendingName)
+		}
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
+			persesUserManagedDefaultConflictReason, message)
+		return true, nil
+	}
+	if pendingName != "" {
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
+			persesDemotionPendingReason,
+			fmt.Sprintf("Waiting for Perses to confirm datasource %s is no longer the default before promoting data-science default", pendingName))
+		return true, nil
 	}
 
 	cm.MarkTrue(conditions.ConditionPersesPrometheusDataSourceAvailable)
@@ -726,13 +806,443 @@ func deployPersesPrometheusIntegration(
 	// (not this append order); the CR names are chosen so lexicographic order keeps
 	// cluster-prometheus-* (default:false) before data-science-prometheus-datasource
 	// (default:true). See TestPersesDatasourceApplyOrder_SortKeepsNonDefaultFirst.
+	// Demotion + Perses Available sync above coordinate the live-object transition;
+	// apply order is defense in depth.
 	*sources = append(*sources,
 		src(PersesDatasourceClusterPrometheusTemplate),
 		src(PersesDatasourceClusterPrometheusTenancyTemplate),
 		src(PersesDatasourceDataScienceClusterTemplate),
 		src(PersesDatasourcePrometheusTemplate),
 	)
+	return false, nil
+}
+
+// persesDemotionPendingEntry records one foreign Prometheus default this
+// controller is waiting on before promoting the data-science default.
+type persesDemotionPendingEntry struct {
+	Name string `json:"name"`
+	// UID of the datasource this entry was recorded from; a same-name
+	// replacement is a different object and resets the entry.
+	UID string `json:"uid,omitempty"`
+	// Generation is the metadata.generation at which the datasource was last
+	// observed with default:true. Perses has processed the demotion once its
+	// Available condition reports an observedGeneration past it.
+	Generation int64 `json:"generation"`
+	// Since is when this entry was recorded (default:true observed at a new
+	// generation). It bounds the fallback wait for Perses operators that do
+	// not report observedGeneration, and the deletion grace below.
+	Since metav1.Time `json:"since"`
+	// ClearedAt is set once when default:false is first observed, so the
+	// fallback settle window counts from the observed clear rather than from
+	// the (possibly much older) entry creation. Written once per transition,
+	// not per reconcile.
+	ClearedAt *metav1.Time `json:"clearedAt,omitempty"`
+	// MissingSince is stamped when the CR is first observed missing, so the
+	// deletion grace measures from the observed absence — not from the
+	// (possibly much older) entry creation. Cleared when the CR reappears.
+	MissingSince *metav1.Time `json:"missingSince,omitempty"`
+}
+
+func loadPersesDemotionPendingEntries(monitoring *v1alpha1.Monitoring) ([]persesDemotionPendingEntry, error) {
+	raw, has := monitoring.GetAnnotations()[persesDemotionPendingAnnotation]
+	if !has {
+		// A missing annotation is the "nothing pending" state this controller
+		// writes when the last entry clears, and the annotation is
+		// controller-owned: only external tampering removes it mid-flight. If
+		// that happens, an in-flight demotion loses its wait and promotion may
+		// proceed before Perses syncs — accepted, because the alternative
+		// (treating absence as pending) would block every clean install forever.
+		return nil, nil
+	}
+	if raw == "" {
+		// savePersesDemotionPendingEntries deletes the key once the last entry
+		// clears, so a present-but-empty annotation is not a state this
+		// controller writes: treat it as corruption and fail closed.
+		return nil, fmt.Errorf("%w: annotation %s is present but empty",
+			errPersesDemotionPendingUnreadable, persesDemotionPendingAnnotation)
+	}
+	var pending []persesDemotionPendingEntry
+	if err := json.Unmarshal([]byte(raw), &pending); err != nil {
+		// Unreadable bookkeeping fails closed: an empty pending list would let
+		// promotion proceed even though a demoted datasource may still be
+		// awaiting Perses sync.
+		return nil, fmt.Errorf("%w: decoding annotation %s: %w",
+			errPersesDemotionPendingUnreadable, persesDemotionPendingAnnotation, err)
+	}
+	if len(pending) == 0 {
+		// savePersesDemotionPendingEntries deletes the annotation once the last
+		// entry clears, so a non-empty annotation that decodes to zero entries
+		// (e.g. "null" or "[]") is not a state this controller writes: treat it
+		// as corruption and fail closed.
+		return nil, fmt.Errorf("%w: annotation %s decodes to no entries, expected at least one: %q",
+			errPersesDemotionPendingUnreadable, persesDemotionPendingAnnotation, raw)
+	}
+	return pending, nil
+}
+
+func savePersesDemotionPendingEntries(ctx context.Context, c client.Client, monitoring *v1alpha1.Monitoring, pending []persesDemotionPendingEntry) error {
+	annotations := monitoring.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	if len(pending) == 0 {
+		delete(annotations, persesDemotionPendingAnnotation)
+	} else {
+		raw, err := json.Marshal(pending)
+		if err != nil {
+			return fmt.Errorf("encoding Perses demotion pending state: %w", err)
+		}
+		annotations[persesDemotionPendingAnnotation] = string(raw)
+	}
+	// Write through a copy: the typed client decodes the Update response into
+	// the object it is handed, and that response carries the STORED status —
+	// decoding it into `monitoring` would revert condition changes made in
+	// memory this round before the final status patch diffs against them.
+	// Only the resource version is carried back (which also preserves
+	// optimistic concurrency for any later write in the same round).
+	update := monitoring.DeepCopy()
+	update.SetAnnotations(annotations)
+	if err := c.Update(ctx, update); err != nil {
+		return fmt.Errorf("persisting Perses demotion pending state: %w", err)
+	}
+	monitoring.SetAnnotations(annotations)
+	monitoring.SetResourceVersion(update.GetResourceVersion())
 	return nil
+}
+
+// recordPersesDemotionPendingEntries observes every foreign Prometheus
+// default in the list and records it as pending — user-managed ones included,
+// so their later clear is awaited like a demotion — before any write, so a
+// crash between recording and demoting fails closed. The entry is only
+// rewritten when the object (UID) or generation changes, so a conflict
+// sitting for days does not write the Monitoring CR every reconcile.
+// userConflicts names the foreign defaults this controller does not own.
+func recordPersesDemotionPendingEntries(
+	monitoring *v1alpha1.Monitoring,
+	namespace string,
+	list *unstructured.UnstructuredList,
+	pending []persesDemotionPendingEntry,
+) ([]persesDemotionPendingEntry, []string, bool, error) {
+	var userConflicts []string
+	changed := false
+	now := metav1.Now()
+	for i := range list.Items {
+		ds := &list.Items[i]
+		if ds.GetName() == persesDataSciencePrometheusDatasourceName {
+			continue
+		}
+		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", namespace, ds.GetName(), err)
+		}
+		if pluginKind != persesPrometheusDatasourcePluginKind {
+			continue
+		}
+		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("reading PersesDatasource %s/%s default: %w", namespace, ds.GetName(), err)
+		}
+		if !found || !isDefault {
+			continue
+		}
+		if !isOperatorManagedPersesPrometheusDatasource(monitoring, ds) {
+			userConflicts = append(userConflicts, ds.GetName())
+		}
+		recorded := false
+		for j := range pending {
+			if pending[j].Name != ds.GetName() {
+				continue
+			}
+			// A same-name replacement is a different object: reset the entry so
+			// stale timestamps cannot satisfy the next settle window.
+			if pending[j].UID != string(ds.GetUID()) {
+				pending[j] = persesDemotionPendingEntry{
+					Name: ds.GetName(), UID: string(ds.GetUID()),
+					Generation: ds.GetGeneration(), Since: now,
+				}
+				changed = true
+			} else if pending[j].Generation != ds.GetGeneration() {
+				pending[j].Generation = ds.GetGeneration()
+				pending[j].Since = now
+				pending[j].ClearedAt = nil
+				pending[j].MissingSince = nil
+				changed = true
+			}
+			recorded = true
+			break
+		}
+		if !recorded {
+			pending = append(pending, persesDemotionPendingEntry{
+				Name: ds.GetName(), UID: string(ds.GetUID()), Generation: ds.GetGeneration(), Since: now,
+			})
+			changed = true
+		}
+	}
+	return pending, userConflicts, changed, nil
+}
+
+// reconcilePersesPrometheusDefaultDemotion demotes operator-managed foreign
+// Prometheus defaults and waits for Perses to process each demotion before the
+// caller promotes the data-science default. Pending state is recorded on the
+// Monitoring CR — never on datasource CRs — so user-managed defaults are left
+// untouched and a crash between recording and demoting fails closed. A
+// user-managed default is reported as a conflict by name; its clear is awaited
+// like a demotion so a stale default cannot linger in Perses. pendingName is
+// the first datasource still awaiting Perses sync, empty when all synced.
+func reconcilePersesPrometheusDefaultDemotion(
+	ctx context.Context,
+	c client.Client,
+	monitoring *v1alpha1.Monitoring,
+	datasourceGVK schema.GroupVersionKind,
+) (string, []string, error) {
+	namespace := monitoringNamespace(monitoring)
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   datasourceGVK.Group,
+		Version: datasourceGVK.Version,
+		Kind:    datasourceGVK.Kind + "List",
+	})
+	if err := c.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return "", nil, fmt.Errorf("listing PersesDatasources for default demotion: %w", err)
+	}
+
+	log := logf.FromContext(ctx)
+	// Observe every foreign Prometheus default and record it as pending before
+	// any write, so a crash between recording and demoting fails closed.
+	pending, err := loadPersesDemotionPendingEntries(monitoring)
+	if err != nil {
+		return "", nil, err
+	}
+	pending, userConflicts, pendingChanged, err := recordPersesDemotionPendingEntries(monitoring, namespace, list, pending)
+	if err != nil {
+		return "", nil, err
+	}
+	if pendingChanged {
+		if err := savePersesDemotionPendingEntries(ctx, c, monitoring, pending); err != nil {
+			return "", nil, err
+		}
+	}
+
+	// Demote operator-managed defaults; user-managed CRs are never written.
+	for i := range list.Items {
+		ds := &list.Items[i]
+		if ds.GetName() == persesDataSciencePrometheusDatasourceName {
+			continue
+		}
+		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
+		if err != nil || pluginKind != persesPrometheusDatasourcePluginKind {
+			continue
+		}
+		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
+		if err != nil || !found || !isDefault {
+			continue
+		}
+		if !isOperatorManagedPersesPrometheusDatasource(monitoring, ds) {
+			continue
+		}
+		if err := unstructured.SetNestedField(ds.Object, false, "spec", "config", defaultName); err != nil {
+			return "", nil, fmt.Errorf("clearing PersesDatasource %s/%s default: %w", namespace, ds.GetName(), err)
+		}
+		if err := c.Update(ctx, ds); err != nil {
+			return "", nil, fmt.Errorf("demoting PersesDatasource %s/%s default before promoting %s: %w",
+				namespace, ds.GetName(), persesDataSciencePrometheusDatasourceName, err)
+		}
+		log.Info("demoted operator-managed PersesDatasource default; waiting for Perses reconcile before promote",
+			"name", ds.GetName(), "namespace", namespace, "generation", ds.GetGeneration())
+	}
+	// Sync gate: wait until Perses has processed every recorded demotion.
+	pendingName, remaining, syncedChanged, err := persesDemotionSynced(ctx, c, monitoring, datasourceGVK, pending)
+	if err != nil {
+		return "", nil, err
+	}
+	if syncedChanged {
+		if err := savePersesDemotionPendingEntries(ctx, c, monitoring, remaining); err != nil {
+			return "", nil, err
+		}
+	}
+	return pendingName, userConflicts, nil
+}
+
+// persesDemotionSynced drops pending entries whose demotion Perses has
+// processed and reports the first entry still waiting. Entries whose CR was
+// deleted or is no longer a Prometheus datasource cannot block promotion and
+// are dropped. changed reports whether the pending slice was mutated so the
+// caller persists it.
+func persesDemotionSynced(
+	ctx context.Context,
+	c client.Client,
+	monitoring *v1alpha1.Monitoring,
+	datasourceGVK schema.GroupVersionKind,
+	pending []persesDemotionPendingEntry,
+) (string, []persesDemotionPendingEntry, bool, error) {
+	namespace := monitoringNamespace(monitoring)
+	changed := false
+	pendingName := ""
+	kept := make([]persesDemotionPendingEntry, 0, len(pending))
+	for _, entry := range pending {
+		ds := &unstructured.Unstructured{}
+		ds.SetGroupVersionKind(datasourceGVK)
+		err := c.Get(ctx, types.NamespacedName{Name: entry.Name, Namespace: namespace}, ds)
+		if err != nil {
+			if k8serr.IsNotFound(err) {
+				// Deleted CR: give the Perses operator the settle window from the
+				// FIRST observed absence to process the deletion (it removes the
+				// datasource from Perses too), so a deletion while Perses is down
+				// cannot leave a stale default promoting unopposed — and a
+				// long-lived conflict deleted just now still gets its full grace.
+				if entry.MissingSince == nil {
+					missing := metav1.Now()
+					entry.MissingSince = &missing
+					changed = true
+				}
+				if time.Since(entry.MissingSince.Time) >= persesDemotionSettleDelay {
+					changed = true
+					continue
+				}
+				kept = append(kept, entry)
+				if pendingName == "" {
+					pendingName = entry.Name
+				}
+				continue
+			}
+			return "", nil, changed, fmt.Errorf("getting PersesDatasource %s/%s for demotion sync: %w", namespace, entry.Name, err)
+		}
+		// The CR reappeared (e.g. recreated after deletion): forget the
+		// previously observed absence.
+		if entry.MissingSince != nil {
+			entry.MissingSince = nil
+			changed = true
+		}
+		// Same-name replacement (different UID): the predecessor's timestamps and
+		// status prove nothing about the new object — Perses may not have
+		// processed it yet — so reset the entry and restart the wait. Entries
+		// recorded before the UID field existed (UID "") reset exactly once on
+		// upgrade, restarting their settle window: the one-time cost of not
+		// trusting an unidentifiable object.
+		if entry.UID != string(ds.GetUID()) {
+			entry = persesDemotionPendingEntry{
+				Name: entry.Name, UID: string(ds.GetUID()),
+				Generation: ds.GetGeneration(), Since: metav1.Now(),
+			}
+			changed = true
+		}
+		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
+		if err != nil {
+			return "", nil, changed, fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", namespace, entry.Name, err)
+		}
+		// A non-Prometheus plugin (e.g. a reserved name recreated as TempoDatasource)
+		// never blocks Prometheus template synchronization.
+		if pluginKind != persesPrometheusDatasourcePluginKind {
+			changed = true
+			continue
+		}
+		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
+		if err != nil {
+			return "", nil, changed, fmt.Errorf("reading PersesDatasource %s/%s default: %w", namespace, entry.Name, err)
+		}
+		if found && isDefault {
+			// Still default: the demotion write has not landed (or the user has not
+			// cleared a conflict). Keep waiting; the observation loop refreshes the
+			// entry only when the generation changes.
+			kept = append(kept, entry)
+			if pendingName == "" {
+				pendingName = entry.Name
+			}
+			continue
+		}
+		// First observation of the clear: stamp ClearedAt once so the fallback
+		// settle window counts from the clear, not from entry creation.
+		if entry.ClearedAt == nil {
+			cleared := metav1.Now()
+			entry.ClearedAt = &cleared
+			changed = true
+		}
+		if !persesDatasourceSyncedWithPerses(ds, entry) {
+			kept = append(kept, entry)
+			if pendingName == "" {
+				pendingName = entry.Name
+			}
+			continue
+		}
+		changed = true
+	}
+	return pendingName, kept, changed, nil
+}
+
+// isOperatorManagedPersesPrometheusDatasource reports whether the datasource
+// is one of the operator-rendered legacy Prometheus datasources owned by this
+// Monitoring resource. Name and label alone also match a user-created CR with
+// no Monitoring owner, so ownership is verified before any demotion write.
+func isOperatorManagedPersesPrometheusDatasource(monitoring client.Object, ds metav1.Object) bool {
+	switch ds.GetName() {
+	case persesClusterPrometheusDatasourceName, persesClusterPrometheusTenancyDatasourceName:
+	default:
+		return false
+	}
+	if isNotManagedByODHOperator(ds) {
+		return false
+	}
+	if ds.GetLabels()[odhLabels.PlatformPartOf] != monitoringPartOf {
+		return false
+	}
+	return isOwnedByMonitoring(monitoring, ds)
+}
+
+// persesDatasourceSyncedWithPerses reports whether Perses has processed the
+// demotion (or user clear) of the given pending entry. A successful CR Update
+// alone is not enough — Perses may still serve the old default.
+//
+// Preferred signal: the Available condition's observedGeneration past the
+// generation at which default:true was last observed. Perses Operator v0.5.0
+// and v0.6.1 do not set observedGeneration, so when it is absent we fall back
+// to a settle delay from the observed clear (see persesDemotionSettleDelay).
+func persesDatasourceSyncedWithPerses(ds *unstructured.Unstructured, entry persesDemotionPendingEntry) bool {
+	rawConditions, found, err := unstructured.NestedSlice(ds.Object, "status", "conditions")
+	if err != nil || !found {
+		return false
+	}
+	for _, raw := range rawConditions {
+		cond, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fmt.Sprint(cond["type"]) != persesDatasourceAvailableConditionType {
+			continue
+		}
+		if fmt.Sprint(cond["status"]) != string(metav1.ConditionTrue) {
+			return false
+		}
+		if observed, has := int64FromUnstructured(cond["observedGeneration"]); has && observed > 0 {
+			// Perses must have observed the generation containing the clear;
+			// comparing against entry.Generation would accept a generation that
+			// still carried default:true.
+			return observed >= ds.GetGeneration()
+		}
+		// No observedGeneration (Perses operator <= v0.6.1): settle delay from
+		// the observed clear, or from entry recording when the clear has not
+		// been observed yet (kept entries carry a stamped ClearedAt by now).
+		settledSince := entry.Since.Time
+		if entry.ClearedAt != nil {
+			settledSince = entry.ClearedAt.Time
+		}
+		return time.Since(settledSince) >= persesDemotionSettleDelay
+	}
+	return false
+}
+
+func int64FromUnstructured(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 // deployPersesGPUHealthDashboard deploys the GPU health dashboard when built-in
