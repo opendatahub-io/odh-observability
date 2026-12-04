@@ -44,25 +44,26 @@ func TestTrustedDCGMUsesOnlyAllocatedBuiltinTargets(t *testing.T) { //nolint:goc
 			}
 		}
 		metricRules, found, err := unstructured.NestedSlice(job, "metric_relabel_configs")
-		if err != nil || !found || len(metricRules) != 5 {
+		if err != nil || !found || len(metricRules) != 7 {
 			t.Fatalf("trusted DCGM provenance relabeling missing: %v", metricRules)
 		}
 		for i, expected := range []string{
-			"action:keep", "action:labeldrop", "target_label:odh_dcgm_workload_namespace", "target_label:odh_dcgm_workload_pod", "target_label:odh_dcgm_source",
+			"action:keep", "target_label:hostname", "action:labeldrop", "action:labeldrop",
+			"target_label:odh_dcgm_workload_namespace", "target_label:odh_dcgm_workload_pod", "target_label:odh_dcgm_source",
 		} {
 			if !strings.Contains(fmt.Sprint(metricRules[i]), expected) {
 				t.Errorf("unexpected trusted DCGM metric relabel %d: %v", i, metricRules[i])
 			}
 		}
-		for i, source := range map[int]string{2: "namespace", 3: "pod"} {
+		for i, source := range map[int]string{4: "namespace", 5: "pod"} {
 			rule, ok := metricRules[i].(map[string]any)
 			if !ok || !containsString(rule["source_labels"], source) || rule["regex"] != "(.+)" {
 				t.Errorf("trusted workload field must only be copied from nonempty %s: %v", source, metricRules[i])
 			}
 		}
-		marker, ok := metricRules[4].(map[string]any)
+		marker, ok := metricRules[6].(map[string]any)
 		if !ok {
-			t.Fatalf("unexpected trusted marker type: %T", metricRules[4])
+			t.Fatalf("unexpected trusted marker type: %T", metricRules[6])
 		}
 		if marker["replacement"] != "verified" {
 			t.Errorf("trusted provenance must be set by the isolated receiver: %v", marker)

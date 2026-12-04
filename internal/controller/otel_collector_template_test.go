@@ -87,6 +87,58 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 	}
 }
 
+func TestDCGMMetricRelabelingNormalizesHostname(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	config, found, err := unstructured.NestedMap(collector.Object, "spec", "config")
+	if err != nil || !found {
+		t.Fatalf("collector config must be present in rendered resource: found=%t, error=%v", found, err)
+	}
+	scrapeConfigs, found, err := unstructured.NestedSlice(config, "receivers", "prometheus/trusted_dcgm", "config", "scrape_configs")
+	if err != nil || !found {
+		t.Fatalf("expected DCGM scrape configs in rendered resource: found=%t, error=%v", found, err)
+	}
+
+	var dcgmJob map[string]any
+	for _, rawScrapeConfig := range scrapeConfigs {
+		scrapeConfig, ok := rawScrapeConfig.(map[string]any)
+		if ok && scrapeConfig["job_name"] == "trusted-dcgm-exporter" {
+			dcgmJob = scrapeConfig
+			break
+		}
+	}
+	if dcgmJob == nil {
+		t.Fatal("trusted DCGM scrape config must be present")
+	}
+
+	metricRelabelConfigs, found, err := unstructured.NestedSlice(dcgmJob, "metric_relabel_configs")
+	if err != nil || !found {
+		t.Fatalf("DCGM metric relabel configs must be present: found=%t, error=%v", found, err)
+	}
+
+	var normalized, dropped bool
+	for _, rawRule := range metricRelabelConfigs {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			t.Fatalf("DCGM metric relabel rule has unexpected type: %T", rawRule)
+		}
+		if rule["action"] == "replace" && rule["target_label"] == "hostname" {
+			sourceLabels, sourceLabelsOK := rule["source_labels"].([]any)
+			normalized = sourceLabelsOK &&
+				slices.Equal(sourceLabels, []any{"Hostname"}) &&
+				rule["regex"] == "(.+)"
+		}
+		if rule["action"] == "labeldrop" && rule["regex"] == "^Hostname$" {
+			dropped = true
+		}
+	}
+	if !normalized {
+		t.Error("trusted DCGM scrape must copy non-empty legacy Hostname into canonical hostname")
+	}
+	if !dropped {
+		t.Error("trusted DCGM scrape must drop the legacy Hostname label after normalization")
+	}
+}
+
 func TestPrometheusScrapeConfigContainsDCGMAndModelResourceJobs(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	jobs := renderedPrometheusScrapeJobs(t, collector)
@@ -1072,8 +1124,10 @@ func TestDCGMMetricRelabelingPreservesDRAAttributionLabels(t *testing.T) {
 		if !ok {
 			t.Fatal("DCGM metric relabel rule has unexpected type")
 		}
-		if rule["action"] == "labeldrop" && rule["regex"] != `odh[^a-zA-Z0-9]+dcgm[^a-zA-Z0-9]+.*` {
-			t.Errorf("only internal provenance labels may be dropped: %v", rule)
+		if rule["action"] == "labeldrop" &&
+			rule["regex"] != `odh[^a-zA-Z0-9]+dcgm[^a-zA-Z0-9]+.*` &&
+			rule["regex"] != `^Hostname$` {
+			t.Errorf("only internal provenance or legacy hostname labels may be dropped: %v", rule)
 		}
 		for _, label := range []string{"pod", "namespace", "dra_claim_name"} {
 			if rule["target_label"] == label {
