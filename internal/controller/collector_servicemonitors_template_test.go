@@ -43,8 +43,8 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 		{sourceLabels: []string{"k8s_namespace_name"}, targetLabel: "namespace"},
 		{sourceLabels: []string{"k8s_pod_name"}, targetLabel: "pod"},
 	}
-	if len(relabels) != len(want)+5 {
-		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+5, len(relabels))
+	if len(relabels) != len(want)+6 {
+		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+6, len(relabels))
 	}
 	dropRule, ok := relabels[0].(map[string]any)
 	if !ok || dropRule["action"] != "drop" || dropRule["regex"] != "model-resources" || !containsString(dropRule["sourceLabels"], "odh_federation_source") {
@@ -73,12 +73,17 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 			t.Errorf("metricRelabelings[%d].action = %v, want unset or %q", i+2, action, "replace")
 		}
 	}
+	clearPod, ok := relabels[4].(map[string]any)
+	if !ok || clearPod["targetLabel"] != "pod" || clearPod["regex"] != "verified" || clearPod["replacement"] != "" ||
+		!containsString(clearPod["sourceLabels"], "odh_dcgm_source") {
+		t.Fatalf("verified DCGM samples must clear the collector pod before workload promotion: %v", relabels[4])
+	}
 	for i, target := range []string{"namespace", "pod"} {
-		rule, ok := relabels[i+4].(map[string]any)
+		rule, ok := relabels[i+5].(map[string]any)
 		if !ok || rule["targetLabel"] != target || rule["regex"] != `verified;([^;]+);([^;]+)` || rule["replacement"] != []string{"$1", "$2"}[i] ||
 			!containsString(rule["sourceLabels"], "odh_dcgm_source") || !containsString(rule["sourceLabels"], "odh_dcgm_workload_namespace") ||
 			!containsString(rule["sourceLabels"], "odh_dcgm_workload_pod") {
-			t.Errorf("trusted DCGM identity promotion rule %d is invalid: %v", i, relabels[i+4])
+			t.Errorf("trusted DCGM identity promotion rule %d is invalid: %v", i, relabels[i+5])
 		}
 	}
 

@@ -230,8 +230,8 @@ func checkTrustedDCGMHealth(response prometheusQueryResponse, id, state, scope s
 			if metric["pod"] != "model" || metric["odh_dcgm_workload_namespace"] != scope || metric["odh_dcgm_workload_pod"] != "model" {
 				return fmt.Errorf("incorrect trusted workload identity: %v", metric)
 			}
-		} else if metric["odh_dcgm_workload_pod"] != "" {
-			return fmt.Errorf("incomplete mapping acquired a forged workload pod: %v", metric)
+		} else if metric["pod"] != "" || metric["odh_dcgm_workload_pod"] != "" {
+			return fmt.Errorf("incomplete mapping acquired a workload pod: %v", metric)
 		}
 	}
 	return nil
@@ -252,7 +252,7 @@ func trustedDCGMHealthExposition(id, namespace string) string {
 			{"unmapped", ""},
 		} {
 			fmt.Fprintf(&data, `%s{fixture_id=%q,fixture_generation="initial",fixture_state=%q,UUID=%q,gpu=%q,hostname="fixture-host",`+
-				`%sodh__dcgm__source="forged",odh__dcgm__workload__pod="wrong"} %s`+"\n",
+				`%sodh__dcgm__source="forged",odh__dcgm__workload__pod="wrong",odh_dcgm_source="forged",odh_dcgm_workload_pod="wrong"} %s`+"\n",
 				metric.name, id, mapping.state, "GPU-"+id+"-"+mapping.state, strconv.Itoa(index), mapping.labels, metric.value)
 		}
 	}

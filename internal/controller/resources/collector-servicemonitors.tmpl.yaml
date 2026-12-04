@@ -88,6 +88,13 @@ spec:
         - sourceLabels: [k8s_pod_name]
           regex: (.+)
           targetLabel: pod
+        # Prometheus adds the collector target's pod label when the exporter
+        # has no workload pod. Clear it for verified DCGM samples before
+        # restoring only a complete, receiver-stamped workload identity.
+        - sourceLabels: [odh_dcgm_source]
+          regex: verified
+          targetLabel: pod
+          replacement: ''
         # Only the isolated built-in receiver can set these labels. Require
         # both workload identity fields before promoting either one.
         - sourceLabels: [odh_dcgm_source, odh_dcgm_workload_namespace, odh_dcgm_workload_pod]
