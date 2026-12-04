@@ -4854,6 +4854,65 @@ func TestDeployDCGMExporterDependency_ScrapeDisabled(t *testing.T) {
 	}
 }
 
+func TestDeployDCGMExporterDependency_UsesLiveReaderForGPUOperatorNamespace(t *testing.T) {
+	t.Parallel()
+
+	// The Service and EndpointSlice informer caches are scoped to the
+	// monitoring namespace, so a cached read of nvidia-gpu-operator must fail;
+	// the probe must fall back to the live reader (RHAI-137864).
+	cachedClient := dcgmTestClientWith(t, interceptor.Funcs{
+		Get: func(
+			ctx context.Context,
+			c client.WithWatch,
+			key client.ObjectKey,
+			obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			if key.Namespace == dcgmExporterNamespace {
+				return errors.New("unknown namespace for the cache")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(
+			ctx context.Context,
+			c client.WithWatch,
+			list client.ObjectList,
+			opts ...client.ListOption,
+		) error {
+			for _, o := range opts {
+				if ns, ok := o.(client.InNamespace); ok && string(ns) == dcgmExporterNamespace {
+					return errors.New("unknown namespace for the cache")
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	liveClient := dcgmTestClient(t, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dcgmExporterNamespace, Name: dcgmExporterService},
+	})
+	cli := &targetedCacheClient{
+		Client:     cachedClient,
+		liveReader: liveClient,
+		targets:    map[schema.GroupVersionKind]struct{}{},
+	}
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{}
+	cm := conditions.NewConditionsManager(m, m.Generation)
+
+	var sources []rendertemplate.TemplateSource
+	if err := deployDCGMExporterDependency(context.Background(), cli, m, cm, &sources); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The live reader served the Service get; with no ready endpoints the
+	// documented result is the not-ready warning, not an Unknown check failure.
+	c := mustFindCondition(t, m, conditions.ConditionDCGMExporterAvailable)
+	if c.Status != metav1.ConditionFalse || c.Reason != conditions.DCGMExporterNotReadyReason {
+		t.Errorf("expected False/%s, got %s/%s", conditions.DCGMExporterNotReadyReason, c.Status, c.Reason)
+	}
+}
+
 func TestDeployDCGMExporterDependency_OperatorMissingDoesNotDegrade(t *testing.T) {
 	m := newMonitoring(v1alpha1.MonitoringInstanceName)
 	m.Spec.Metrics = &v1alpha1.Metrics{}
