@@ -553,13 +553,22 @@ Compare the two returned values in the dashboard or calling application; do
 not send their subtraction as one PromQL query because the two datasources are
 not federated into the same query engine.
 
-Then inspect failures and thermal state:
+Then inspect failures and thermal state with separate queries. Combining these
+signals with `or` after the same aggregation would allow the first matching
+series to hide another failure type for the same device:
 
 ```promql
+# XID failures
 max by (node, gpu, UUID) (accelerator_gpu_xid_errors)
-or
+```
+
+```promql
+# Volatile double-bit ECC failures
 max by (node, gpu, UUID) (accelerator_gpu_ecc_dbe_volatile_total)
-or
+```
+
+```promql
+# High temperature
 max by (node, gpu, UUID) (accelerator_temperature_celsius > 80)
 ```
 
@@ -577,16 +586,22 @@ sum by (exported_namespace, exported_pod) (
 )
 ```
 
-For a metadata join, translate the kube-state-metrics labels to the same
-names before joining. Do not join on the exporter target's `namespace` or
-`pod`:
+For Kueue-managed pods, and only when the built-in DCGM scrape is enabled, a
+metadata join can translate the kube-state-metrics labels to the same names
+before joining. This is not a general workload join: both Kueue queue labels
+must be present, and the built-in job must be selected. Do not join on the
+exporter target's `namespace` or `pod`. For pods without Kueue labels, retain
+the non-join query above.
 
 ```promql
-DCGM_FI_DEV_GPU_UTIL{exported_namespace!="",exported_pod!=""}
+DCGM_FI_DEV_GPU_UTIL{job="rhoai-accelerator-metrics",exported_namespace!="",exported_pod!=""}
   * on (exported_namespace, exported_pod) group_left(label_app_kubernetes_io_name)
     label_replace(
       label_replace(
-        kube_pod_labels,
+        kube_pod_labels{
+          label_kueue_x_k8s_io_cluster_queue_name!="",
+          label_kueue_x_k8s_io_local_queue_name!="",
+        },
         "exported_namespace", "$1", "namespace", "(.+)"
       ),
       "exported_pod", "$1", "pod", "(.+)"
