@@ -56,12 +56,12 @@ spec:
         # every free device.
         - record: accelerator_gpu_hours_allocated
           expr: >-
-            max by (namespace, pod, modelName, UUID, gpu, Hostname, node)
+            max by (namespace, pod, modelName, UUID, gpu, hostname, node)
             ((count_over_time(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
             and
             (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
-            == on (UUID, gpu, Hostname, node) group_left
-            max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))
+            == on (UUID, gpu, hostname, node) group_left
+            max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))
           labels:
             vendor: nvidia
 {{- if .ClusterName }}
@@ -78,12 +78,12 @@ spec:
         # module on the exporter.
         - record: accelerator_gpu_hours_utilized
           expr: >-
-            max by (namespace, pod, modelName, UUID, gpu, Hostname, node)
+            max by (namespace, pod, modelName, UUID, gpu, hostname, node)
             (avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s])
             and
             (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
-            == on (UUID, gpu, Hostname, node) group_left
-            max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))
+            == on (UUID, gpu, hostname, node) group_left
+            max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))
           labels:
             vendor: nvidia
 {{- if .ClusterName }}

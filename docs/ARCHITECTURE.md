@@ -59,6 +59,12 @@ The TargetAllocator uses mTLS by default, with cert-manager provisioning its CA,
 
 ### DCGM exporter scraping and trusted attribution
 
+The complete shipped metric and prerequisite catalog is in
+[ACCELERATOR_METRICS.md](ACCELERATOR_METRICS.md). In particular, RHOAI does
+not create a DCGM ServiceMonitor or PodMonitor; the monitor example below is
+an administrator-owned alternative used only when the built-in scrape is
+disabled.
+
 The built-in DCGM scrape uses unauthenticated HTTP on port 9400 by default. For a direct HTTPS exporter on that port, an administrator can configure certificate-verified HTTPS on the built-in path. Create a Secret in the monitoring namespace containing the exporter's PEM CA as `ca.crt`, then set the following on the standalone `Monitoring` resource:
 
 ```yaml
@@ -113,16 +119,22 @@ spec:
         - targetLabel: job
           replacement: rhoai-accelerator-metrics
       metricRelabelings:
+        - sourceLabels: [Hostname]
+          regex: '(.+)'
+          targetLabel: hostname
+          action: replace
+        - action: labeldrop
+          regex: '^Hostname$'
         - sourceLabels: [__name__]
-          regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS)'
+          regex: 'DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS'
           action: keep
 ```
 
-Set `spec.metrics.builtinDCGMScrapeEnabled: false` on a standalone `Monitoring` resource, or `spec.monitoring.metrics.builtinDCGMScrapeEnabled: false` on `DSCInitialization`, when this monitor scrapes the same DCGM targets. Omit the field (or set it to `true`) to retain built-in scraping. The namespace relabel supports namespace-proxy queries. The monitor keeps the `rhoai-accelerator-metrics` job identity, node/component labels, and DCGM metric filter expected by accelerator processing and recording rules. The collector suppresses exporter-pod attribution only for targets discovered in `nvidia-gpu-operator`; using this job label elsewhere does not disable namespace/pod attribution. Do not add a bearer token for the collector ServiceAccount: it is used for Kubernetes discovery, not DCGM authentication. If the exporter requires authentication, configure the monitor's Secret-backed `authorization` or `basicAuth`; TargetAllocator transfers those credentials only over mTLS. Never configure `insecureSkipVerify` or file-backed credential paths. The certificate must chain to the referenced CA and match `serverName`.
+Set `spec.metrics.builtinDCGMScrapeEnabled: false` on a standalone `Monitoring` resource, or `spec.monitoring.metrics.builtinDCGMScrapeEnabled: false` on `DSCInitialization`, when this monitor scrapes the same DCGM targets. Omit the field (or set it to `true`) to retain built-in scraping. The namespace relabel supports namespace-proxy queries. The monitor must keep the `rhoai-accelerator-metrics` job identity, node/component labels, and exactly the DCGM metric names in [ACCELERATOR_METRICS.md](ACCELERATOR_METRICS.md#scraped-dcgm-metrics). The collector suppresses exporter-pod attribution only for targets discovered in `nvidia-gpu-operator`; using this job label elsewhere does not disable namespace/pod attribution. Do not add a bearer token for the collector ServiceAccount: it is used for Kubernetes discovery, not DCGM authentication. If the exporter requires authentication, configure the monitor's Secret-backed `authorization` or `basicAuth`; TargetAllocator transfers those credentials only over mTLS. Never configure `insecureSkipVerify` or file-backed credential paths. The certificate must chain to the referenced CA and match `serverName`.
 
 The DCGM filter includes XID, volatile single-bit and double-bit ECC errors, and clock-event reasons. DCGM exposes legacy and current spellings for XID (`DCGM_FI_DEV_XID_ERRORS` and `DCGM_FI_DEV_XID_ERROR`) and clock-event reasons (`DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` and `DCGM_FI_DEV_CLOCKS_EVENT_REASONS`); both are admitted and normalized by the accelerator recording rules. `accelerator_gpu_clock_throttle_reasons` preserves the raw bitmask, while `accelerator_gpu_clock_throttle_reason` emits one value-1 series for each active reason. Reason names follow NVIDIA's `DCGM_CLOCKS_EVENT_REASON_*` constants: `gpu_idle`, `clocks_setting`, `sw_power_cap`, `hw_slowdown`, `sync_boost`, `sw_thermal`, `hw_thermal`, `hw_power_brake`, and `display_clocks`.
 
-Only the built-in job has trusted model attribution. An isolated receiver requests that job's targets for its own collector replica over TargetAllocator mTLS, checks the discovered GPU-operator namespace and pod name, and refuses redirects. It marks the samples and copies the DCGM exporter's workload namespace and pod; the MonitoringStack promotes them only when both are present. Selected monitors and OTLP inputs cannot set these reserved labels. The TargetAllocator-managed receiver still scrapes the built-in job to preserve allocation, but discards its samples; this costs an extra scrape per allocated target without exporting duplicate DCGM samples. The trust boundary assumes the `nvidia-gpu-operator` namespace, its exporter and the TargetAllocator are trusted; when using HTTP it also assumes a trusted network path. HTTPS monitors remain supported, but their workload attribution is not trusted: disabling the built-in job leaves model GPU attribution unavailable rather than accepting tenant-controlled relabelings. Missing workload labels likewise remain unattributed.
+Only the built-in job has trusted model attribution. An isolated receiver requests that job's targets for its own collector replica over TargetAllocator mTLS, checks the discovered GPU-operator namespace and pod name, and refuses redirects. It marks the samples and copies the DCGM exporter's workload namespace and pod; the MonitoringStack promotes them only when both are present. Selected monitors and OTLP inputs cannot set these reserved labels. The TargetAllocator-managed receiver still scrapes the built-in job to preserve allocation, but discards its samples; this costs one extra exporter request per allocated target every 30 seconds without exporting duplicate DCGM samples. The raw `exported_namespace` and `exported_pod` labels remain forgeable and are never sufficient for billing or model attribution. The trust boundary assumes the `nvidia-gpu-operator` namespace, its exporter and the TargetAllocator are trusted; when using HTTP it also assumes a trusted network path. HTTPS monitors remain supported, but their workload attribution is not trusted: disabling the built-in job leaves model GPU attribution unavailable rather than accepting tenant-controlled relabelings. Missing workload labels likewise remain unattributed.
 
 When the exporter supplies both workload labels and vLLM request counters are
 available, `accelerator_gpu_utilization_inference` joins them on the canonical
@@ -524,7 +536,7 @@ Thanos Querier (port 10902)
 
 **Query isolation**: prom-label-proxy rewrites PromQL to inject the namespace matcher (`namespace="a"` or `namespace=~"a|b"` for multi-select / Project=All). Project=All must expand to concrete namespaces, not a wildcard. The Thanos proxy omits `--regex-match` to allow repeated `namespace=` values; kube-rbac-proxy checks every URL value. The Prometheus namespace proxy retains `--regex-match` and rejects duplicates.
 
-**Follow-up**: once a verified prom-label-proxy image supports query-only extraction, RHOAIENG-101998 tracks enabling it as an additional safeguard and retaining mixed URL/form and multi-namespace tests.
+**Follow-up**: once a verified prom-label-proxy image supports query-only extraction, RHAI-101998 tracks enabling it as an additional safeguard and retaining mixed URL/form and multi-namespace tests.
 
 **TLS profile ownership**: The controller resolves the effective APIServer TLS profile and writes the resulting version, cipher-suite, and curve-preference flags into the PodTemplates of all generated kube-rbac-proxy workloads: the Prometheus namespace proxy, Prometheus cluster proxy, and Thanos Querier proxy. The proxy image does not watch OpenShift TLS resources. `RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE` only selects the image; it does not configure TLS. Under strict adherence, an unrepresentable profile fails reconciliation before any workload is applied. TLS 1.3 omits the cipher-suite restriction because Go does not make TLS 1.3 cipher suites configurable. Curve preferences are emitted as numeric Go CurveIDs, with non-FIPS-approved curves dropped when the cluster install configuration reports FIPS mode. If cluster FIPS status cannot be determined, reconciliation fails before any workload is applied.
 

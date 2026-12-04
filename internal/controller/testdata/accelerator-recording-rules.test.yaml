@@ -45,19 +45,19 @@ tests:
         values: '75 75'
       - series: 'DCGM_FI_DEV_POWER_USAGE{namespace="team",pod="model",odh_dcgm_source="verified"}'
         values: '80 80'
-      - series: 'DCGM_FI_DEV_XID_ERRORS{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+      - series: 'DCGM_FI_DEV_XID_ERRORS{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a"}'
         values: '79 79'
-      - series: 'DCGM_FI_DEV_XID_ERROR{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b"}'
+      - series: 'DCGM_FI_DEV_XID_ERROR{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b"}'
         values: '48 48'
-      - series: 'DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+      - series: 'DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a"}'
         values: '3 3'
-      - series: 'DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+      - series: 'DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a"}'
         values: '5 5'
-      - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+      - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a"}'
         values: '38 38'
-      - series: 'DCGM_FI_DEV_CLOCKS_EVENT_REASONS{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b"}'
+      - series: 'DCGM_FI_DEV_CLOCKS_EVENT_REASONS{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b"}'
         values: '511 511'
-      - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-zero",gpu="0",Hostname="node-zero",node="node-zero"}'
+      - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-zero",gpu="0",hostname="node-zero",node="node-zero"}'
         values: '0 0'
       - series: 'vllm:request_success_total{namespace="team",pod="model",llm_isvc_name="llama"}'
         values: '12 12'
@@ -162,53 +162,53 @@ tests:
       - expr: accelerator_gpu_xid_errors
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_xid_errors{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_xid_errors{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",vendor="nvidia"}'
             value: 79
-          - labels: 'accelerator_gpu_xid_errors{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_xid_errors{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",vendor="nvidia"}'
             value: 48
       - expr: accelerator_gpu_ecc_sbe_volatile_total
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_ecc_sbe_volatile_total{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_ecc_sbe_volatile_total{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",vendor="nvidia"}'
             value: 3
       - expr: accelerator_gpu_ecc_dbe_volatile_total
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_ecc_dbe_volatile_total{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_ecc_dbe_volatile_total{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",vendor="nvidia"}'
             value: 5
       - expr: accelerator_gpu_clock_throttle_reasons
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",vendor="nvidia"}'
             value: 38
-          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",vendor="nvidia"}'
             value: 511
-          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-zero",gpu="0",Hostname="node-zero",node="node-zero",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-zero",gpu="0",hostname="node-zero",node="node-zero",vendor="nvidia"}'
             value: 0
       - expr: accelerator_gpu_clock_throttle_reason
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",reason="clocks_setting",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",reason="clocks_setting",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",reason="sw_power_cap",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",reason="sw_power_cap",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",reason="sw_thermal",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",reason="sw_thermal",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="gpu_idle",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="gpu_idle",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="clocks_setting",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="clocks_setting",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="sw_power_cap",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="sw_power_cap",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="hw_slowdown",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="hw_slowdown",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="sync_boost",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="sync_boost",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="sw_thermal",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="sw_thermal",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="hw_thermal",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="hw_thermal",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="hw_power_brake",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="hw_power_brake",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="display_clocks",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",reason="display_clocks",vendor="nvidia"}'
             value: 1
