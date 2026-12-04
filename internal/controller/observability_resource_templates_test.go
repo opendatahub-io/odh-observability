@@ -115,6 +115,11 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
 			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
 			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
+			{record: "accelerator_memory_used_bytes_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_memory_used_bytes", 1)},
+			{record: "accelerator_temperature_celsius_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_temperature_celsius", 1)},
+			{record: "accelerator_power_usage_watts_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_power_usage_watts", 1)},
+			{record: "accelerator_gpu_ecc_sbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])"},
+			{record: "accelerator_gpu_ecc_dbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])"},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))

@@ -271,3 +271,44 @@ tests:
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_by_device{namespace="shared",modelName="H100",UUID="GPU-slice",vendor="nvidia"}'
             value: 2
+
+  # Namespace/pod target labels alone must never create allocation. Require
+  # both trusted workload markers, even when only one marker is missing.
+  - name: partial mapping is excluded and lowercase hostname preserves devices
+    interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-mapped",gpu="0",node="node-a",hostname="node-a",namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model"}'
+        values: '0 0'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-mapped",gpu="0",node="node-a",hostname="node-a",namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model"}'
+        values: '0.5 0.5'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-unmapped",gpu="0",node="node-b",hostname="node-b",namespace="monitoring",pod="collector",odh_dcgm_source="verified"}'
+        values: '0 0'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-unmapped",gpu="0",node="node-b",hostname="node-b",namespace="monitoring",pod="collector",odh_dcgm_source="verified"}'
+        values: '0.5 0.5'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-partial",gpu="1",node="node-b",Hostname="node-b",namespace="monitoring",pod="collector",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team"}'
+        values: '0 0'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-partial",gpu="1",node="node-b",Hostname="node-b",namespace="monitoring",pod="collector",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team"}'
+        values: '0.5 0.5'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-pod-only",gpu="2",node="node-b",namespace="monitoring",pod="collector",odh_dcgm_source="verified",odh_dcgm_workload_pod="model"}'
+        values: '0 0'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-pod-only",gpu="2",node="node-b",namespace="monitoring",pod="collector",odh_dcgm_source="verified",odh_dcgm_workload_pod="model"}'
+        values: '0.5 0.5'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-mapped-2",gpu="0",node="node-c",hostname="node-c",namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model"}'
+        values: '0 0'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-mapped-2",gpu="0",node="node-c",hostname="node-c",namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model"}'
+        values: '0.5 0.5'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_hours_utilized
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",vendor="nvidia"}'
+            value: 0.5
+          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",vendor="nvidia"}'
+            value: 0.5

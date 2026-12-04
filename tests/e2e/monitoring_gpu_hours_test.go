@@ -465,10 +465,14 @@ func (tc *MonitoringTestCtx) awaitDCGMFailureMetrics(t *testing.T, rootCAs *x509
 		{metric: "accelerator_gpu_xid_errors", value: "79"},
 		{metric: "accelerator_gpu_ecc_sbe_volatile_total", value: "3"},
 		{metric: "accelerator_gpu_ecc_dbe_volatile_total", value: "5"},
+		// Constant fixture counters must converge to zero error rate after
+		// enough scrapes, while the normalized totals above remain nonzero.
+		{metric: "accelerator_gpu_ecc_sbe_errors_per_second", value: "0"},
+		{metric: "accelerator_gpu_ecc_dbe_errors_per_second", value: "0"},
 	} {
 		query := fmt.Sprintf(`%s{UUID=%q}`, sample.metric, gpu)
 		tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
-			if len(response.Data.Result) != 1 || response.Data.Result[0].Value[1] != sample.value {
+			if len(response.Data.Result) != 1 || len(response.Data.Result[0].Value) != 2 || response.Data.Result[0].Value[1] != sample.value {
 				return fmt.Errorf("expected %s=%s: results=%v", sample.metric, sample.value, response.Data.Result)
 			}
 			return nil

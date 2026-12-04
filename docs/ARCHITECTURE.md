@@ -161,6 +161,45 @@ accelerator_gpu_utilization{
 )
 ```
 
+The same identity contract enriches `accelerator_memory_used_bytes_inference`,
+`accelerator_temperature_celsius_inference`, and
+`accelerator_power_usage_watts_inference`. All four retain the device labels and
+original units while adding `llm_isvc_name`: memory is measured in bytes,
+temperature in degrees Celsius, and power in watts. Both receiver-stamped workload
+markers must be nonempty: a collector target's own namespace and pod are not
+evidence of workload allocation. Missing mapping, missing inference identity,
+or multiple inference identities produce no enriched sample. Base device
+records remain available. Allocation follows the exporter's pod mapping; a
+mapped idle device is still allocated, and shared-device visibility depends on
+the exporter's mapping capabilities.
+
+`accelerator_gpu_ecc_sbe_errors_per_second` and
+`accelerator_gpu_ecc_dbe_errors_per_second` apply `rate(...[5m])` directly to the
+exporter's volatile ECC counters before aggregation. These are reset-safe
+five-minute average error rates, measured in errors per second. Prometheus
+`rate` accounts for decreases in the underlying counters as counter resets,
+so a reset does not create a negative error rate. The `*_volatile_total` records
+preserve raw totals and must not be interpreted as error deltas. Fewer than two counter
+samples produce no rate, rather than an invented zero. `accelerator_gpu_xid_errors`
+preserves the last Xid code, a gauge, and must not be summed or differentiated
+as an event count. The [NVIDIA exporter metric definitions](https://github.com/NVIDIA/dcgm-exporter/blob/main/etc/dcp-metrics-included.csv)
+describe the source types; named clock-event reasons follow
+[NVIDIA's DCGM constants](https://github.com/NVIDIA/DCGM/blob/master/dcgmlib/dcgm_fields.h).
+
+The collector's Prometheus exporter adds a lowercase `_total` suffix to
+monotonic ECC counters even though their DCGM names already end in uppercase
+`_TOTAL`. The collector ServiceMonitor restores only
+`DCGM_FI_DEV_ECC_{SBE,DBE}_VOL_TOTAL_total` to the canonical DCGM names before
+rule evaluation. Suffix translation remains enabled for other metrics.
+
+These records render from metrics configuration even when no exporter exists;
+an absent source produces no samples. Collection does not enable metrics that
+the administrator's DCGM exporter configuration omits. Performance qualification
+must count aliases and decoded output series separately: each device can add
+up to nine active reason records, in addition to raw failure metrics and ECC
+rate records. Synthetic tests do not establish supported GPU Operator versions
+or replace the required GPU-cluster cardinality and memory soak.
+
 **Migration:** the isolated built-in scrape does not follow redirects. For an exporter that previously redirected HTTP to HTTPS, configure direct HTTPS using `builtinDCGMTLS`, or use the HTTPS monitor above with the built-in scrape disabled. The latter keeps DCGM collection but does not provide trusted model attribution. Do not leave both enabled for the same target.
 
 ## Action Functions
