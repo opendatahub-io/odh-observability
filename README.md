@@ -103,6 +103,19 @@ spec:
 | `alerting` | Enables PrometheusRules (requires `metrics.storage`) |
 | `collectorReplicas` | OTel Collector replica count (requires metrics or traces) |
 
+### Standalone and split-namespace installs
+
+When you run the operator without the OpenShift AI Helm chart (for example
+`make run` or `make deploy`) and render monitoring resources into a namespace
+other than `opendatahub`, set `MONITORING_NAMESPACE` on the operator Deployment
+and set the same namespace in `Monitoring.spec.namespace`.
+
+Reconcile compares the two values before provisioning. If they differ it sets
+`MonitoringNamespaceMismatch` on `Ready`, `ProvisioningSucceeded`,
+`MonitoringAvailable`, and `Korrel8rAvailable`, and creates no operand
+resources. `spec.namespace` is immutable, so correct the Deployment env to
+match the CR (or delete and recreate the CR) instead of editing the field.
+
 ## Development
 
 ### Trace query skill
@@ -242,7 +255,7 @@ scraping and ClusterLogForwarder-to-Loki delivery do not require this label.
 | Variable | Description |
 |----------|-------------|
 | `POD_NAMESPACE` | Operator's own namespace (required for local run) |
-| `MONITORING_NAMESPACE` | Namespace the operator renders Monitoring resources into. Required in supported deployments (set by the Helm chart). When unset (standalone/local dev only), Secret and NetworkPolicy caches stay unfiltered cluster-wide and other caches fall back to cluster-wide label selectors — opted-out unlabeled singletons (`opendatahub.io/managed: "false"` without the `part-of` label) then become unreadable from the Deployment, Service, and Route caches |
+| `MONITORING_NAMESPACE` | Namespace the operator renders Monitoring resources into. Required in supported deployments (set by the Helm chart) and must match `Monitoring.spec.namespace`; see [Standalone and split-namespace installs](#standalone-and-split-namespace-installs). When unset (standalone/local dev only), Secret and NetworkPolicy caches stay unfiltered cluster-wide and other caches fall back to cluster-wide label selectors — opted-out unlabeled singletons (`opendatahub.io/managed: "false"` without the `part-of` label) then become unreadable from the Deployment, Service, and Route caches |
 | `GATEWAY_NAMESPACE` | Optional namespace containing the router or gateway that reaches monitoring proxy routes |
 | `OPERATOR_VERSION` | Stamped into release status |
 | `RELATED_IMAGE_*` | Container image overrides for managed components |
