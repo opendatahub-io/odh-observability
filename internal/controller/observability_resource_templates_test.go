@@ -80,6 +80,15 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 		if !ok {
 			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
 		}
+		wantInferenceExpr := strings.Join([]string{
+			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}`,
+			`* on(namespace,pod) group_left(llm_isvc_name)`,
+			`(`,
+			`accelerator_vllm_inference_identity`,
+			`unless on(namespace,pod)`,
+			`(accelerator_vllm_inference_identity_count > 1)`,
+			`)`,
+		}, " ")
 		wantRules := []struct {
 			record string
 			expr   string
@@ -88,6 +97,24 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_memory_used_bytes", expr: `DCGM_FI_DEV_FB_USED * 1024 * 1024`},
 			{record: "accelerator_temperature_celsius", expr: `DCGM_FI_DEV_GPU_TEMP`},
 			{record: "accelerator_power_usage_watts", expr: `DCGM_FI_DEV_POWER_USAGE`},
+			{record: "accelerator_gpu_xid_errors", expr: `DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR`},
+			{record: "accelerator_gpu_ecc_sbe_volatile_total", expr: `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL`},
+			{record: "accelerator_gpu_ecc_dbe_volatile_total", expr: `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL`},
+			{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS or DCGM_FI_DEV_CLOCKS_EVENT_REASONS`},
+			{record: "accelerator_gpu_clock_throttle_reason", expr: strings.Join([]string{
+				`label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 16) % 2) > 0, "reason", "sync_boost", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 32) % 2) > 0, "reason", "sw_thermal", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 64) % 2) > 0, "reason", "hw_thermal", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")`,
+				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")`,
+			}, " ")},
+			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
+			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
+			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
@@ -1378,6 +1405,7 @@ func TestLokiStackTemplatesCarryComponentLabel(t *testing.T) {
 		LokiStackTemplate:                           componentLokiLogs,
 		LokiStackNetworkPolicyTemplate:              componentLokiLogs,
 		LokiStackGatewayNetworkPolicyTemplate:       componentLokiLogs,
+		LokiApplicationLogsRBACTemplate:             componentLokiLogs,
 		ClusterLogForwarderTemplate:                 componentLokiLogs,
 		ClusterLogForwarderRBACTemplate:             componentLokiLogs,
 		ClusterLogForwarderNetworkPolicyTemplate:    componentLokiLogs,
@@ -1397,6 +1425,49 @@ func TestLokiStackTemplatesCarryComponentLabel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLokiApplicationLogsRBACTemplateContract(t *testing.T) {
+	t.Parallel()
+
+	resources := renderObservabilityTemplate(t, LokiApplicationLogsRBACTemplate, map[string]any{})
+	role := findRenderedResource(t, resources, "ClusterRole", "data-science-application-logs-view")
+
+	labels := role.GetLabels()
+	for _, key := range []string{
+		"rbac.authorization.k8s.io/aggregate-to-admin",
+		"rbac.authorization.k8s.io/aggregate-to-edit",
+		"rbac.authorization.k8s.io/aggregate-to-view",
+	} {
+		if labels[key] != "true" {
+			t.Errorf("ClusterRole must set %s=true so project roles gain Loki application-tenant access, got %q", key, labels[key])
+		}
+	}
+	if labels[componentLabel] != componentLokiLogs {
+		t.Errorf("ClusterRole component label: want %s, got %q", componentLokiLogs, labels[componentLabel])
+	}
+
+	rules, found, err := unstructured.NestedSlice(role.Object, "rules")
+	if err != nil || !found || len(rules) != 1 {
+		t.Fatalf("ClusterRole must have exactly one rule: found=%t len=%d err=%v", found, len(rules), err)
+	}
+	rule, ok := rules[0].(map[string]any)
+	if !ok {
+		t.Fatalf("ClusterRole rule has unexpected type %T", rules[0])
+	}
+	apiGroups, _, _ := unstructured.NestedStringSlice(rule, "apiGroups")
+	resourcesList, _, _ := unstructured.NestedStringSlice(rule, "resources")
+	resourceNames, _, _ := unstructured.NestedStringSlice(rule, "resourceNames")
+	verbs, _, _ := unstructured.NestedStringSlice(rule, "verbs")
+	if !reflect.DeepEqual(apiGroups, []string{"loki.grafana.com"}) ||
+		!reflect.DeepEqual(resourcesList, []string{"application"}) ||
+		!reflect.DeepEqual(resourceNames, []string{"logs"}) ||
+		!reflect.DeepEqual(verbs, []string{"get"}) {
+		t.Fatalf("ClusterRole rule must grant get on application.loki.grafana.com/logs, got %#v", rule)
+	}
+	if name := role.GetName(); name != "data-science-application-logs-view" {
+		t.Fatalf("unexpected ClusterRole name %q", name)
 	}
 }
 

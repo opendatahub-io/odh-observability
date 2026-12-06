@@ -8,6 +8,9 @@ metadata:
     platform.opendatahub.io/component: loki-usage-logs
 spec:
   # Protects the loki gateway pods (the ones RECEIVING the connection).
+  # openshift-console is intentionally NOT a peer: project Stage-1 aggregation
+  # plus OPA's namespace-only Stage-2 would let a project viewer bypass the
+  # tenancy proxy's user filters. Tenant reads go through the proxy below.
   podSelector:
     matchLabels:
       app.kubernetes.io/component: lokistack-gateway
@@ -32,26 +35,22 @@ spec:
     ports:
     - protocol: TCP
       port: 8080
-  # The usage tenancy proxy reads usage logs through the gateway.
-  - from:
-    - podSelector:
-        matchLabels:
-          app: usage-tenancy-proxy
-    ports:
-    - protocol: TCP
-      port: 8080
-  # The OpenShift console's logging view. For a UIPlugin of type Logging, COO
-  # points the ConsolePlugin proxy at this gateway, and the console backend
-  # forwards the browser's queries there with the user's token, so the console
-  # pods - not the plugin pods - are the peer across the namespace boundary.
+  # The usage tenancy proxy reads usage logs through the gateway (MaaS user
+  # filters: it injects user_id into every query). MaaS renders the proxy into the monitoring namespace beside the
+  # LokiStack (maas-controller RenderKustomize with the monitoring namespace),
+  # so the peer is explicitly scoped to this namespace. An explicit
+  # namespaceSelector documents that intent; a bare podSelector would rely on
+  # the implicit same-namespace semantics.
+  # CROSS-REPO CONTRACT: the `app: usage-tenancy-proxy` label is owned by the
+  # MaaS deployment. If MaaS relabels its proxy, this selector stops admitting
+  # it — coordinate label changes with the MaaS owners.
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: openshift-console
+          kubernetes.io/metadata.name: {{.Namespace}}
       podSelector:
         matchLabels:
-          app: console
-          component: ui
+          app: usage-tenancy-proxy
     ports:
     - protocol: TCP
       port: 8080

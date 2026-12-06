@@ -114,13 +114,52 @@ spec:
           replacement: rhoai-accelerator-metrics
       metricRelabelings:
         - sourceLabels: [__name__]
-          regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK)'
+          regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS)'
           action: keep
 ```
 
 Set `spec.metrics.builtinDCGMScrapeEnabled: false` on a standalone `Monitoring` resource, or `spec.monitoring.metrics.builtinDCGMScrapeEnabled: false` on `DSCInitialization`, when this monitor scrapes the same DCGM targets. Omit the field (or set it to `true`) to retain built-in scraping. The namespace relabel supports namespace-proxy queries. The monitor keeps the `rhoai-accelerator-metrics` job identity, node/component labels, and DCGM metric filter expected by accelerator processing and recording rules. The collector suppresses exporter-pod attribution only for targets discovered in `nvidia-gpu-operator`; using this job label elsewhere does not disable namespace/pod attribution. Do not add a bearer token for the collector ServiceAccount: it is used for Kubernetes discovery, not DCGM authentication. If the exporter requires authentication, configure the monitor's Secret-backed `authorization` or `basicAuth`; TargetAllocator transfers those credentials only over mTLS. Never configure `insecureSkipVerify` or file-backed credential paths. The certificate must chain to the referenced CA and match `serverName`.
 
+The DCGM filter includes XID, volatile single-bit and double-bit ECC errors, and clock-event reasons. DCGM exposes legacy and current spellings for XID (`DCGM_FI_DEV_XID_ERRORS` and `DCGM_FI_DEV_XID_ERROR`) and clock-event reasons (`DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` and `DCGM_FI_DEV_CLOCKS_EVENT_REASONS`); both are admitted and normalized by the accelerator recording rules. `accelerator_gpu_clock_throttle_reasons` preserves the raw bitmask, while `accelerator_gpu_clock_throttle_reason` emits one value-1 series for each active reason. Reason names follow NVIDIA's `DCGM_CLOCKS_EVENT_REASON_*` constants: `gpu_idle`, `clocks_setting`, `sw_power_cap`, `hw_slowdown`, `sync_boost`, `sw_thermal`, `hw_thermal`, `hw_power_brake`, and `display_clocks`.
+
 Only the built-in job has trusted model attribution. An isolated receiver requests that job's targets for its own collector replica over TargetAllocator mTLS, checks the discovered GPU-operator namespace and pod name, and refuses redirects. It marks the samples and copies the DCGM exporter's workload namespace and pod; the MonitoringStack promotes them only when both are present. Selected monitors and OTLP inputs cannot set these reserved labels. The TargetAllocator-managed receiver still scrapes the built-in job to preserve allocation, but discards its samples; this costs an extra scrape per allocated target without exporting duplicate DCGM samples. The trust boundary assumes the `nvidia-gpu-operator` namespace, its exporter and the TargetAllocator are trusted; when using HTTP it also assumes a trusted network path. HTTPS monitors remain supported, but their workload attribution is not trusted: disabling the built-in job leaves model GPU attribution unavailable rather than accepting tenant-controlled relabelings. Missing workload labels likewise remain unattributed.
+
+When the exporter supplies both workload labels and vLLM request counters are
+available, `accelerator_gpu_utilization_inference` joins them on the canonical
+`namespace` and `pod` labels and requires both trusted DCGM workload labels.
+The rule preserves GPU utilization and attaches the inference service identity
+(`llm_isvc_name`). If DCGM pod mapping is disabled, either workload label is
+missing, or a matching inference series is absent, the correlated rule emits no
+series. A pod reporting multiple inference identities is also excluded to keep
+the join unambiguous. Inference identities must be non-empty; missing or empty
+`llm_isvc_name` values fail closed. The device-level accelerator metrics remain
+available.
+Administrators must enable DCGM pod mapping in the NVIDIA GPU Operator. RHOAI
+does not configure the GPU Operator on their behalf.
+
+The underlying query is:
+
+```promql
+record: accelerator_vllm_inference_identity
+(count by(namespace, pod, llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)
+
+record: accelerator_vllm_inference_identity_count
+count by(namespace, pod) (accelerator_vllm_inference_identity)
+
+accelerator_gpu_utilization{
+  odh_dcgm_source="verified",
+  namespace!="",
+  pod!="",
+  odh_dcgm_workload_namespace!="",
+  odh_dcgm_workload_pod!="",
+}
+* on(namespace, pod) group_left(llm_isvc_name)
+(
+  accelerator_vllm_inference_identity
+  unless on(namespace, pod)
+  (accelerator_vllm_inference_identity_count > 1)
+)
+```
 
 **Migration:** the isolated built-in scrape does not follow redirects. For an exporter that previously redirected HTTP to HTTPS, configure direct HTTPS using `builtinDCGMTLS`, or use the HTTPS monitor above with the built-in scrape disabled. The latter keeps DCGM collection but does not provide trusted model attribution. Do not leave both enabled for the same target.
 
@@ -268,6 +307,18 @@ ResourceQuota `used` is quota-accounted requests or limits, not measured CPU con
 
 - Upgrade: the reconciler removes legacy Kubernetes SA-token Secrets with these datasource names only when they are owned by the current Monitoring resource and reference the old cluster-proxy service account. Perses operator manages separate Perses API secrets for the datasource TLS configuration.
 - Observe UI / gateway → Perses ingress is owned by Dashboard (`dashboard-perses-access`), not this operator.
+
+### Application log query RBAC
+
+`loki-application-logs-rbac.tmpl.yaml` renders `data-science-application-logs-view`: `get` on `loki.grafana.com/application` named `logs`, aggregated into OpenShift `admin`/`edit`/`view`. We do **not** create a ClusterRoleBinding for this role; Stage-1 arrives through existing bindings to those aggregated roles. Namespaced RoleBindings authorize SARs in that namespace only.
+
+**Cluster-wide vs project:** Auth already ships cluster-wide Stage-1 on `data-science-admingroupcluster-role` (bound to the platform admin group). This Monitoring-owned role is additive project RBAC only and must not rewrite that Auth ClusterRole.
+
+**Product tradeoff:** Kubernetes role aggregation cannot be limited to namespaced RoleBindings. Any pre-existing ClusterRoleBinding to `admin`/`edit`/`view` also gains Stage-1. Accepted for this design (same mechanism OpenShift uses for aggregated API extensions).
+
+Lifecycle is owned by log forwarding (`spec.logs`): the role is created/removed with that stack. The rule has no LokiStack identity, so while it exists any `openshift-logging` tenant-mode gateway — including the usage-logs stack — can accept Stage-1; Stage-2 (OPA) still limits returned data to the caller's namespaces. Removing `spec.logs` removes the role even if `spec.usageLogs` remains.
+
+**Usage-log read path:** because Stage-1 is shared and OPA only filters by namespace, the usage-logs gateway NetworkPolicy must not admit `openshift-console`. Tenant reads go through the MaaS usage-tenancy-proxy (user filters), which MaaS renders into the monitoring namespace beside the LokiStack and points at the operator-managed gateway; Perses remains for operator dashboards. See docs/usage-logs.md.
 
 ### Korrel8r (Signal Correlation)
 

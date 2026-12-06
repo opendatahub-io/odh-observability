@@ -49,6 +49,12 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 		"DCGM_FI_DEV_POWER_USAGE",
 		"DCGM_FI_DEV_SM_CLOCK",
 		"DCGM_FI_DEV_MEM_CLOCK",
+		"DCGM_FI_DEV_XID_ERRORS",
+		"DCGM_FI_DEV_XID_ERROR",
+		"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL",
+		"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
+		"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS",
+		"DCGM_FI_DEV_CLOCKS_EVENT_REASONS",
 	}
 
 	for _, metric := range dcgmMetrics {

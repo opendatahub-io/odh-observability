@@ -56,11 +56,11 @@ spec:
       # attributes with the same names and excludes the dcgm-exporter job,
       # so this first promotion uses collector-derived workload values. The
       # separate verified-DCGM promotion below uses exporter workload labels.
-      # Workload-
-      # supplied namespace/pod/job labels keep receiving the exported_ prefix
-      # from this scrape, exactly as before (Korrel8r relies on
-      # exported_namespace/exported_pod). Do NOT set honorLabels: it would
-      # trust workload-supplied labels and drop those exported_ labels.
+      # Workload-supplied namespace/pod/job labels keep receiving the
+      # exported_ prefix for compatibility. Korrel8r now uses the canonical
+      # namespace/pod labels promoted above. Do NOT set honorLabels: it would
+      # trust workload-supplied canonical labels and bypass collector-derived
+      # attribution.
       metricRelabelings:
         # Defense in depth: federation uses a separate exporter, and workload
         # pipelines strip this marker even from similarly named metrics.
@@ -80,7 +80,7 @@ spec:
         # list against the rules templates so a new record cannot silently
         # reopen the hole.
         - sourceLabels: [__name__]
-          regex: accelerator_dcgm_scrape_availability|accelerator_dcgm_scrape_up|accelerator_gpu_hours_allocated|accelerator_gpu_hours_allocated_by_cluster|accelerator_gpu_hours_allocated_by_device|accelerator_gpu_hours_allocated_by_model|accelerator_gpu_hours_allocated_by_namespace|accelerator_gpu_hours_allocated_by_namespace_queue|accelerator_gpu_hours_allocated_kueue|accelerator_gpu_hours_utilized|accelerator_gpu_hours_utilized_by_namespace|accelerator_gpu_utilization|accelerator_memory_used_bytes|accelerator_pod_owner|accelerator_power_usage_watts|accelerator_temperature_celsius
+          regex: accelerator_dcgm_scrape_availability|accelerator_dcgm_scrape_up|accelerator_gpu_clock_throttle_reason|accelerator_gpu_clock_throttle_reasons|accelerator_gpu_ecc_dbe_volatile_total|accelerator_gpu_ecc_sbe_volatile_total|accelerator_gpu_hours_allocated|accelerator_gpu_hours_allocated_by_cluster|accelerator_gpu_hours_allocated_by_device|accelerator_gpu_hours_allocated_by_model|accelerator_gpu_hours_allocated_by_namespace|accelerator_gpu_hours_allocated_by_namespace_queue|accelerator_gpu_hours_allocated_kueue|accelerator_gpu_hours_utilized|accelerator_gpu_hours_utilized_by_namespace|accelerator_gpu_utilization|accelerator_gpu_utilization_inference|accelerator_gpu_xid_errors|accelerator_memory_used_bytes|accelerator_pod_owner|accelerator_power_usage_watts|accelerator_temperature_celsius|accelerator_vllm_inference_identity|accelerator_vllm_inference_identity_count
           action: drop
         - sourceLabels: [k8s_namespace_name]
           regex: (.+)

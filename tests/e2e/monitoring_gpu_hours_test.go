@@ -157,6 +157,17 @@ func (tc *MonitoringTestCtx) ValidateAcceleratorGPUHoursRecording(t *testing.T) 
 		"DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace=%q,pod=\"monitor-control\",modelName=\"E2E-MONITOR-GPU\",UUID=%q,gpu=\"2\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 0.5\n",
 		namespace, gpu, freeGPU, tc.MonitoringNamespace, monitorGPU,
 		namespace, gpu, freeGPU, tc.MonitoringNamespace, monitorGPU)
+	failureData := fmt.Sprintf(
+		"# TYPE DCGM_FI_DEV_XID_ERRORS gauge\n"+
+			"DCGM_FI_DEV_XID_ERRORS{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 79\n"+
+			"# TYPE DCGM_FI_DEV_ECC_SBE_VOL_TOTAL counter\n"+
+			"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 3\n"+
+			"# TYPE DCGM_FI_DEV_ECC_DBE_VOL_TOTAL counter\n"+
+			"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 5\n"+
+			"# TYPE DCGM_FI_DEV_CLOCK_THROTTLE_REASONS gauge\n"+
+			"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 38\n",
+		namespace, gpu, namespace, gpu, namespace, gpu, namespace, gpu)
+	data += failureData
 	exporter := "nvidia-dcgm-exporter-e2e-" + id
 	tc.dcgmFixtureExporter(t, exporter, data, "", namespace)
 
@@ -184,6 +195,13 @@ func (tc *MonitoringTestCtx) ValidateAcceleratorGPUHoursRecording(t *testing.T) 
 
 	// Health: the collector's scrape of the fixture exporter is up.
 	tc.awaitDCGMScrapeUp(t, rootCAs, host, monitorViewer)
+
+	// Failure metrics: the trusted fixture exercises collection,
+	// normalization, and throttle decoding without requiring GPU hardware.
+	t.Run("DCGM failure metrics", func(t *testing.T) {
+		tc := tc.WithT(t)
+		tc.awaitDCGMFailureMetrics(t, rootCAs, host, viewer, namespace, gpu)
+	})
 
 	// Tier 2: the Kueue join enriches the tenant's allocation with the
 	// workload's queue labels. Failure here means the platform KSM pod-label
@@ -431,6 +449,51 @@ func (tc *MonitoringTestCtx) awaitDCGMScrapeUp(t *testing.T, rootCAs *x509.CertP
 		}
 		if response.Data.Result[0].Value[1] != "1" {
 			return fmt.Errorf("expected the fixture exporter scrape to be up: results=%v", response.Data.Result)
+		}
+		return nil
+	})
+}
+
+// awaitDCGMFailureMetrics checks XID, volatile ECC totals, and clock-event
+// reason decoding through the trusted synthetic DCGM exporter.
+func (tc *MonitoringTestCtx) awaitDCGMFailureMetrics(t *testing.T, rootCAs *x509.CertPool, host, viewer, namespace, gpu string) {
+	t.Helper()
+	for _, sample := range []struct {
+		metric string
+		value  string
+	}{
+		{metric: "accelerator_gpu_xid_errors", value: "79"},
+		{metric: "accelerator_gpu_ecc_sbe_volatile_total", value: "3"},
+		{metric: "accelerator_gpu_ecc_dbe_volatile_total", value: "5"},
+	} {
+		query := fmt.Sprintf(`%s{UUID=%q}`, sample.metric, gpu)
+		tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
+			if len(response.Data.Result) != 1 || response.Data.Result[0].Value[1] != sample.value {
+				return fmt.Errorf("expected %s=%s: results=%v", sample.metric, sample.value, response.Data.Result)
+			}
+			return nil
+		})
+	}
+
+	query := fmt.Sprintf(`accelerator_gpu_clock_throttle_reason{UUID=%q}`, gpu)
+	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
+		if len(response.Data.Result) != 3 {
+			return fmt.Errorf("expected exactly three throttle-reason samples: results=%v", response.Data.Result)
+		}
+		reasons := make(map[string]bool, 3)
+		for _, result := range response.Data.Result {
+			if len(result.Value) != 2 || result.Value[1] != "1" {
+				return fmt.Errorf("expected value-1 throttle reasons: results=%v", response.Data.Result)
+			}
+			reasons[result.Metric["reason"]] = true
+		}
+		for _, reason := range []string{"clocks_setting", "sw_power_cap", "sw_thermal"} {
+			if !reasons[reason] {
+				return fmt.Errorf("expected throttle reason %q: results=%v", reason, response.Data.Result)
+			}
+		}
+		if len(reasons) != 3 {
+			return fmt.Errorf("expected exactly three throttle reasons: results=%v", response.Data.Result)
 		}
 		return nil
 	})

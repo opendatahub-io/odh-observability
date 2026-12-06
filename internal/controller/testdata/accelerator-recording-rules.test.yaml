@@ -13,6 +13,17 @@ tests:
       # Promoted by the ServiceMonitor only after both trusted fields exist.
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model"}'
         values: '0.6 0.6'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="ambiguous",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="ambiguous"}'
+        values: '0.7 0.7'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="missing-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="missing-identity"}'
+        values: '0.3 0.3'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="empty-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="empty-identity"}'
+        values: '0.4 0.4'
+      # Canonical workload labels alone do not prove trusted DCGM attribution.
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="missing-workload-namespace",odh_dcgm_source="verified",odh_dcgm_workload_pod="missing-workload-namespace"}'
+        values: '0.25 0.25'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="missing-workload-pod",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team"}'
+        values: '0.35 0.35'
       # A trusted sample without a pod remains in the collector namespace.
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="monitoring",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team"}'
         values: '0.1 0.1'
@@ -34,6 +45,36 @@ tests:
         values: '75 75'
       - series: 'DCGM_FI_DEV_POWER_USAGE{namespace="team",pod="model",odh_dcgm_source="verified"}'
         values: '80 80'
+      - series: 'DCGM_FI_DEV_XID_ERRORS{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+        values: '79 79'
+      - series: 'DCGM_FI_DEV_XID_ERROR{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b"}'
+        values: '48 48'
+      - series: 'DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+        values: '3 3'
+      - series: 'DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+        values: '5 5'
+      - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a"}'
+        values: '38 38'
+      - series: 'DCGM_FI_DEV_CLOCKS_EVENT_REASONS{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b"}'
+        values: '511 511'
+      - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-zero",gpu="0",Hostname="node-zero",node="node-zero"}'
+        values: '0 0'
+      - series: 'vllm:request_success_total{namespace="team",pod="model",llm_isvc_name="llama"}'
+        values: '12 12'
+      - series: 'vllm:request_success_total{namespace="team",pod="ambiguous",llm_isvc_name="llama"}'
+        values: '9 9'
+      - series: 'vllm:request_success_total{namespace="team",pod="ambiguous",llm_isvc_name="mistral"}'
+        values: '7 7'
+      - series: 'vllm:request_success_total{namespace="team",pod="missing-identity"}'
+        values: '3 3'
+      - series: 'vllm:request_success_total{namespace="team",pod="empty-identity",llm_isvc_name=""}'
+        values: '4 4'
+      - series: 'vllm:request_success_total{namespace="team",pod="missing-workload-namespace",llm_isvc_name="llama"}'
+        values: '2 2'
+      - series: 'vllm:request_success_total{namespace="team",pod="missing-workload-pod",llm_isvc_name="llama"}'
+        values: '1 1'
+      - series: 'vllm:request_success_total{namespace="other",pod="other-model",llm_isvc_name="other"}'
+        values: '5 5'
     promql_expr_test:
       - expr: accelerator_gpu_utilization
         eval_time: 30s
@@ -46,6 +87,16 @@ tests:
             value: 20
           - labels: 'accelerator_gpu_utilization{namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",vendor="nvidia"}'
             value: 60
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="ambiguous",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="ambiguous",vendor="nvidia"}'
+            value: 70
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="missing-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="missing-identity",vendor="nvidia"}'
+            value: 30
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="empty-identity",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="empty-identity",vendor="nvidia"}'
+            value: 40
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="missing-workload-namespace",odh_dcgm_source="verified",odh_dcgm_workload_pod="missing-workload-namespace",vendor="nvidia"}'
+            value: 25
+          - labels: 'accelerator_gpu_utilization{namespace="team",pod="missing-workload-pod",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",vendor="nvidia"}'
+            value: 35
           - labels: 'accelerator_gpu_utilization{namespace="monitoring",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",vendor="nvidia"}'
             value: 10
       - expr: accelerator_memory_used_bytes
@@ -75,3 +126,89 @@ tests:
             value: 75
           - labels: 'accelerator_power_usage_watts{namespace="team",pod="model",odh_dcgm_source="verified",vendor="nvidia"}'
             value: 80
+      - expr: accelerator_gpu_utilization_inference
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_utilization_inference{namespace="team",pod="model",odh_dcgm_source="verified",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 60
+      - expr: accelerator_vllm_inference_identity
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="model",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="ambiguous",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="ambiguous",llm_isvc_name="mistral",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="missing-workload-namespace",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="team",pod="missing-workload-pod",llm_isvc_name="llama",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity{namespace="other",pod="other-model",llm_isvc_name="other",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_vllm_inference_identity_count
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="team",pod="model",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="team",pod="ambiguous",vendor="nvidia"}'
+            value: 2
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="team",pod="missing-workload-namespace",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="team",pod="missing-workload-pod",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_vllm_inference_identity_count{namespace="other",pod="other-model",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_xid_errors
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_xid_errors{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+            value: 79
+          - labels: 'accelerator_gpu_xid_errors{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",vendor="nvidia"}'
+            value: 48
+      - expr: accelerator_gpu_ecc_sbe_volatile_total
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_ecc_sbe_volatile_total{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+            value: 3
+      - expr: accelerator_gpu_ecc_dbe_volatile_total
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_ecc_dbe_volatile_total{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+            value: 5
+      - expr: accelerator_gpu_clock_throttle_reasons
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",vendor="nvidia"}'
+            value: 38
+          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",vendor="nvidia"}'
+            value: 511
+          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-zero",gpu="0",Hostname="node-zero",node="node-zero",vendor="nvidia"}'
+            value: 0
+      - expr: accelerator_gpu_clock_throttle_reason
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",reason="clocks_setting",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",reason="sw_power_cap",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-a",gpu="0",Hostname="node-a",node="node-a",reason="sw_thermal",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="gpu_idle",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="clocks_setting",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="sw_power_cap",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="hw_slowdown",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="sync_boost",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="sw_thermal",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="hw_thermal",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="hw_power_brake",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="gpu-b",gpu="0",Hostname="node-b",node="node-b",reason="display_clocks",vendor="nvidia"}'
+            value: 1
