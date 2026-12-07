@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -43,8 +44,8 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 		{sourceLabels: []string{"k8s_namespace_name"}, targetLabel: "namespace"},
 		{sourceLabels: []string{"k8s_pod_name"}, targetLabel: "pod"},
 	}
-	if len(relabels) != len(want)+6 {
-		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+6, len(relabels))
+	if len(relabels) != len(want)+10 {
+		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+10, len(relabels))
 	}
 	dropRule, ok := relabels[0].(map[string]any)
 	if !ok || dropRule["action"] != "drop" || dropRule["regex"] != "model-resources" || !containsString(dropRule["sourceLabels"], "odh_federation_source") {
@@ -254,7 +255,8 @@ func TestCollectorServiceMonitorRestoresCanonicalECCCounterNames(t *testing.T) {
 		t.Fatalf("missing metric relabel rules: %v", err)
 	}
 	rule, ok := rules[len(rules)-1].(map[string]any)
-	if !ok || rule["action"] != "replace" || rule["targetLabel"] != "__name__" || !containsString(rule["sourceLabels"], "__name__") {
+	if !ok || rule["action"] != "replace" || rule["targetLabel"] != "__name__" ||
+		!reflect.DeepEqual(rule["sourceLabels"], []any{"__name__", "odh_dcgm_source"}) {
 		t.Fatalf("expected final metric-name normalization: %v", rule)
 	}
 	pattern, ok := rule["regex"].(string)
@@ -274,7 +276,12 @@ func TestCollectorServiceMonitorRestoresCanonicalECCCounterNames(t *testing.T) {
 		{"vllm:request_success_total", "vllm:request_success_total"},
 		{"other_counter_total", "other_counter_total"},
 	} {
-		if got := re.ReplaceAllString(tc.input, replacement); got != tc.want {
+		input := tc.input + ";verified"
+		got := tc.input
+		if re.MatchString(input) {
+			got = re.ReplaceAllString(input, replacement)
+		}
+		if got != tc.want {
 			t.Errorf("metric normalization %q: got %q, want %q", tc.input, got, tc.want)
 		}
 	}

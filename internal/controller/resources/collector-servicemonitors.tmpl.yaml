@@ -105,12 +105,29 @@ spec:
           regex: 'verified;([^;]+);([^;]+)'
           targetLabel: pod
           replacement: '$2'
+        # Reserve raw DCGM names too: recording rules consume them directly.
+        # Overwrite any supplied temporary marker before checking provenance.
+        # Workload/OTLP pipelines strip odh_dcgm_source; only the isolated
+        # receiver can stamp verified. Incomplete trusted mappings still pass.
+        - sourceLabels: [__name__]
+          regex: 'DCGM_FI_.*'
+          targetLabel: __tmp_odh_unverified_dcgm
+          replacement: 'true'
+        - sourceLabels: [odh_dcgm_source]
+          regex: verified
+          targetLabel: __tmp_odh_unverified_dcgm
+          replacement: ''
+        - sourceLabels: [__tmp_odh_unverified_dcgm]
+          regex: 'true'
+          action: drop
+        - regex: __tmp_odh_unverified_dcgm
+          action: labeldrop
         # OTel's Prometheus exporter appends lowercase _total to monotonic
         # counters. DCGM already uses uppercase _TOTAL, which is not recognized
         # as that suffix. Restore these two canonical names for the rules;
         # do not disable suffix translation for unrelated workload counters.
-        - sourceLabels: [__name__]
-          regex: '(DCGM_FI_DEV_ECC_(SBE|DBE)_VOL_TOTAL)_total'
+        - sourceLabels: [__name__, odh_dcgm_source]
+          regex: '(DCGM_FI_DEV_ECC_(SBE|DBE)_VOL_TOTAL)_total;verified'
           targetLabel: __name__
           replacement: '$1'
           action: replace
