@@ -438,7 +438,10 @@ explicit grouping. The attribution and billing outputs do not retain raw
 `accelerator_gpu_hours_allocated` retains
 `namespace`, `pod`, `modelName`, `UUID`, `gpu`, `hostname`, and `node`.
 `accelerator_gpu_utilization_inference` additionally carries
-`llm_isvc_name` when the trusted workload join is unambiguous.
+`llm_isvc_name` when the trusted workload join is unambiguous. That
+`group_left` join also retains the source GPU series provenance labels,
+including `odh_dcgm_source`, `odh_dcgm_workload_namespace`, and
+`odh_dcgm_workload_pod`.
 
 RHAI-1948 adds the informational `DCGMExporterAvailable` Kubernetes condition;
 it does not add a DCGM scrape metric or a new collector keep-list entry. The
@@ -513,16 +516,16 @@ metrics:
       DCGM_FI_DEV_SM_CLOCK, gauge, SM clock frequency (in MHz).
       DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
       DCGM_FI_DEV_XID_ERRORS, gauge, Last XID error encountered.
-      DCGM_FI_DEV_XID_ERROR, gauge, Last XID error encountered.
       DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, counter, Volatile single-bit ECC errors.
       DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Volatile double-bit ECC errors.
       DCGM_FI_DEV_CLOCK_THROTTLE_REASONS, gauge, Clock throttle reasons.
       DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Clock event reasons.
   ```
 
-  The XID and clock-reason entries are compatibility spellings; use the
-  spelling supported by the installed exporter when it exposes only one
-  alias.
+  The clock-reason entries are compatibility spellings; use the spelling
+  supported by the installed exporter when it exposes only one alias. The
+  collector also allowlists the legacy singular XID spelling for exporter
+  versions that emit it.
 - **Minimum GPU Operator channel for RHOAI 3.7.0:** certified channel
   `v25.10`, as referenced by the ODH GitOps NVIDIA GPU Operator component.
   This is the release baseline selected for RHOAI 3.7.0; support below this
@@ -667,6 +670,7 @@ DCGM_FI_DEV_GPU_UTIL{exported_job="rhoai-accelerator-metrics",exported_namespace
     label_replace(
       label_replace(
         kube_pod_labels{
+          odh_federation_source="model-resources",
           label_kueue_x_k8s_io_cluster_queue_name!="",
           label_kueue_x_k8s_io_local_queue_name!="",
         },
