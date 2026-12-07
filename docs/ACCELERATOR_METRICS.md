@@ -41,9 +41,27 @@ The shipped path is:
 
 The collector keep list is independent of the exporter field configuration.
 An exporter may emit only a subset of these names unless its DCGM CSV enables
-the corresponding fields. During live validation, GPU Operator 26.7.3 emitted
-the original nine fields; the XID, ECC, and clock-reason fields were admitted
-by the collector but absent from that cluster's custom CSV.
+the corresponding fields. The certified GPU Operator `v25.10` baseline uses
+`dcp-metrics-included.csv`; among this catalog, its default file emits:
+
+- `DCGM_FI_DEV_GPU_TEMP`
+- `DCGM_FI_DEV_GPU_UTIL`
+- `DCGM_FI_PROF_GR_ENGINE_ACTIVE`
+- `DCGM_FI_DEV_MEM_COPY_UTIL`
+- `DCGM_FI_DEV_FB_USED`
+- `DCGM_FI_DEV_FB_FREE`
+- `DCGM_FI_DEV_POWER_USAGE`
+- `DCGM_FI_DEV_SM_CLOCK`
+- `DCGM_FI_DEV_MEM_CLOCK`
+- `DCGM_FI_DEV_XID_ERRORS`
+
+The default file comments out the volatile ECC and clock-reason fields; the
+collector still admits those names so an administrator can enable them with a
+custom CSV. The legacy `DCGM_FI_DEV_XID_ERROR` spelling and the alternate
+clock-reason spelling remain allowlisted for exporter versions that use those
+names. During live validation, GPU Operator 26.7.3 emitted the original nine
+fields; the XID, ECC, and clock-reason fields were admitted by the collector
+but absent from that cluster's custom CSV.
 
 The built-in scrape is enabled by default when `spec.metrics` is configured.
 To supply an administrator-owned `ServiceMonitor` or `PodMonitor` instead,
@@ -411,11 +429,12 @@ These are Prometheus recording rules, not additional scrape inputs:
 - `accelerator_dcgm_scrape_availability`
 
 The first group evaluates every 30 seconds. GPU-hours attribution and scrape
-health evaluate every 15 seconds. Derived series carry `vendor="nvidia"` and
-direct device-level rules inherit the source labels, while attribution and
-billing rules retain only the labels required by their explicit grouping. The
-attribution and billing outputs do not retain raw `exported_*` or
-`odh_dcgm_*` provenance labels. For example,
+health evaluate every 15 seconds. Derived series carry `vendor="nvidia"`,
+except `accelerator_pod_owner`, whose owner mapping intentionally has no
+vendor label. Direct device-level rules inherit the source labels, while
+attribution and billing rules retain only the labels required by their
+explicit grouping. The attribution and billing outputs do not retain raw
+`exported_*` or `odh_dcgm_*` provenance labels. For example,
 `accelerator_gpu_hours_allocated` retains
 `namespace`, `pod`, `modelName`, `UUID`, `gpu`, `hostname`, and `node`.
 `accelerator_gpu_utilization_inference` additionally carries
@@ -439,9 +458,10 @@ metrics:
 - Enable the exporter's Kubernetes pod mapping so it can read the kubelet
   pod-resources API and associate assigned devices with workload namespace and
   pod. After collection, those workload labels appear as
-  `exported_namespace` and `exported_pod`. The certified `v25.10` channel used
-  as the RHOAI 3.7.0 baseline exposes the exporter environment through
-  `spec.dcgmExporter.env`; configure the mapping explicitly:
+  `exported_namespace` and `exported_pod`. The generated DCGM Exporter
+  DaemonSet in the certified `v25.10` channel enables
+  `DCGM_EXPORTER_KUBERNETES=true` by default. To make that setting explicit in
+  a `ClusterPolicy`, use:
 
   ```yaml
   apiVersion: nvidia.com/v1
@@ -461,6 +481,48 @@ metrics:
   the v25.10 baseline. The exporter service account needs the permissions and
   kubelet pod-resources access required by that release. Without mapping,
   device metrics remain available, but workload correlation is unavailable.
+  To enable the ECC and clock-reason fields omitted by the stock CSV, add
+  this `config.name` to the same `ClusterPolicy`:
+
+  ```yaml
+  spec:
+    dcgmExporter:
+      config:
+        name: rhoai-dcgm-metrics
+  ```
+
+  Create the referenced ConfigMap in the GPU Operator namespace. The key must
+  be `dcgm-metrics.csv`:
+
+  ```yaml
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: rhoai-dcgm-metrics
+    namespace: nvidia-gpu-operator
+  data:
+    dcgm-metrics.csv: |-
+      # DCGM FIELD, Prometheus metric type, help message
+      DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature (in C).
+      DCGM_FI_DEV_GPU_UTIL, gauge, GPU utilization (in %).
+      DCGM_FI_PROF_GR_ENGINE_ACTIVE, gauge, Graphics engine activity ratio.
+      DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory copy utilization (in %).
+      DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB).
+      DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB).
+      DCGM_FI_DEV_POWER_USAGE, gauge, Power draw (in W).
+      DCGM_FI_DEV_SM_CLOCK, gauge, SM clock frequency (in MHz).
+      DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
+      DCGM_FI_DEV_XID_ERRORS, gauge, Last XID error encountered.
+      DCGM_FI_DEV_XID_ERROR, gauge, Last XID error encountered.
+      DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, counter, Volatile single-bit ECC errors.
+      DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Volatile double-bit ECC errors.
+      DCGM_FI_DEV_CLOCK_THROTTLE_REASONS, gauge, Clock throttle reasons.
+      DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Clock event reasons.
+  ```
+
+  The XID and clock-reason entries are compatibility spellings; use the
+  spelling supported by the installed exporter when it exposes only one
+  alias.
 - **Minimum GPU Operator channel for RHOAI 3.7.0:** certified channel
   `v25.10`, as referenced by the ODH GitOps NVIDIA GPU Operator component.
   This is the release baseline selected for RHOAI 3.7.0; support below this
@@ -473,9 +535,10 @@ The pinned ODH GitOps installation reference is the
 [NVIDIA GPU Operator component](https://github.com/opendatahub-io/odh-gitops/tree/72ffa08a5f86126793267794c90016d6a73a9c5d/components/operators/nvidia-gpu-operator)
 and its
 [GPU Operator configuration](https://github.com/opendatahub-io/odh-gitops/tree/72ffa08a5f86126793267794c90016d6a73a9c5d/configurations/nvidia-gpu-operator).
-That pinned component uses the certified `v25.10` channel and enables
-`DCGM_EXPORTER_KUBERNETES=true`, which is the minimum configuration baseline
-for the RHOAI 3.7.0 documentation.
+That pinned component selects the certified `v25.10` channel. The generated
+DCGM Exporter DaemonSet for that channel sets
+`DCGM_EXPORTER_KUBERNETES=true` by default; the pinned `ClusterPolicy` does not
+need to carry that environment field for the pod-mapping behavior.
 
 RHOAI does not install or configure the NVIDIA GPU Operator. This is required
 by [Platform policy — RHOAI does not auto-install external operator
@@ -549,6 +612,11 @@ datasource:
 count(count by (node, gpu) (accelerator_gpu_utilization))
 ```
 
+This is a rough comparison, not an equality check. OpenShift capacity can
+count time-sliced replicas or MIG resources, while the DCGM query counts
+distinct `(node, gpu)` series. Expect different values when time-slicing or
+MIG is enabled.
+
 Compare the two returned values in the dashboard or calling application; do
 not send their subtraction as one PromQL query because the two datasources are
 not federated into the same query engine.
@@ -594,7 +662,7 @@ exporter target's `namespace` or `pod`. For pods without Kueue labels, retain
 the non-join query above.
 
 ```promql
-DCGM_FI_DEV_GPU_UTIL{job="rhoai-accelerator-metrics",exported_namespace!="",exported_pod!=""}
+DCGM_FI_DEV_GPU_UTIL{exported_job="rhoai-accelerator-metrics",exported_namespace!="",exported_pod!=""}
   * on (exported_namespace, exported_pod) group_left(label_app_kubernetes_io_name)
     label_replace(
       label_replace(
