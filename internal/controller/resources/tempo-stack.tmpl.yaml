@@ -27,3 +27,7 @@ spec:
   template:
     gateway:
       enabled: true # Required for OpenShift mode
+      # Defense-in-depth: Observatorium gateway --traces.query-rbac. The
+      # user-facing isolation layer is the data-science-tempo-query-proxy.
+      rbac:
+        enabled: true

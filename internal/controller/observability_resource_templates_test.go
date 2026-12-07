@@ -2131,6 +2131,125 @@ func TestProxyTemplatesTLS13OmitCipherRestriction(t *testing.T) {
 	}
 }
 
+func TestTempoTracesRBACTemplateContract(t *testing.T) {
+	t.Parallel()
+
+	data := map[string]any{"Namespace": "redhat-ods-monitoring"}
+	resources := renderObservabilityTemplate(t, TempoTracesRBACTemplate, data)
+	role := findRenderedResource(t, resources, "ClusterRole", "data-science-traces-view")
+
+	labels := role.GetLabels()
+	for _, key := range []string{
+		"rbac.authorization.k8s.io/aggregate-to-admin",
+		"rbac.authorization.k8s.io/aggregate-to-edit",
+		"rbac.authorization.k8s.io/aggregate-to-view",
+	} {
+		if labels[key] != "true" {
+			t.Errorf("ClusterRole must set %s=true so project roles gain the Tempo Stage-1 permission, got %q", key, labels[key])
+		}
+	}
+
+	rules, found, err := unstructured.NestedSlice(role.Object, "rules")
+	if err != nil || !found || len(rules) != 1 {
+		t.Fatalf("ClusterRole must have exactly one rule: found=%t len=%d err=%v", found, len(rules), err)
+	}
+	rule, ok := rules[0].(map[string]any)
+	if !ok {
+		t.Fatalf("ClusterRole rule has unexpected type %T", rules[0])
+	}
+	apiGroups, _, _ := unstructured.NestedStringSlice(rule, "apiGroups")
+	resList, _, _ := unstructured.NestedStringSlice(rule, "resources")
+	resourceNames, _, _ := unstructured.NestedStringSlice(rule, "resourceNames")
+	verbs, _, _ := unstructured.NestedStringSlice(rule, "verbs")
+	if len(apiGroups) != 1 || apiGroups[0] != "tempo.grafana.com" {
+		t.Errorf("rule apiGroups = %v, want [tempo.grafana.com]", apiGroups)
+	}
+	if len(resList) != 1 || resList[0] != "redhat-ods-monitoring" {
+		t.Errorf("rule resources = %v, want the tenant namespace as the SAR resource", resList)
+	}
+	if len(resourceNames) != 1 || resourceNames[0] != "traces" {
+		t.Errorf("rule resourceNames = %v, want [traces]", resourceNames)
+	}
+	if len(verbs) != 1 || verbs[0] != "get" {
+		t.Errorf("rule verbs = %v, want [get]", verbs)
+	}
+
+	// The Stage-1 aggregation must not create a binding: unlike LokiStack, a
+	// ClusterRoleBinding here would open the tenant cluster-wide without the
+	// query proxy's namespaced enforcement.
+	for _, resource := range resources {
+		if resource.GetKind() == "ClusterRoleBinding" {
+			t.Errorf("tempo-traces-rbac must not render a ClusterRoleBinding, got %s", resource.GetName())
+		}
+	}
+}
+
+func TestTempoQueryProxyTemplateContract(t *testing.T) {
+	t.Parallel()
+
+	data := map[string]any{
+		"Namespace":            "redhat-ods-monitoring",
+		"TempoQueryProxyImage": "registry.example/odh-manager:test",
+		"TempoGatewayService":  "tempo-data-science-tempomonolithic-gateway",
+		"GatewayNamespace":     "redhat-ods-monitoring",
+	}
+	resources := renderObservabilityTemplate(t, TempoQueryProxyTemplate, data)
+
+	findRenderedResource(t, resources, "ServiceAccount", "data-science-tempo-query-proxy")
+	findRenderedResource(t, resources, "ClusterRole", "data-science-tempo-query-proxy")
+	findRenderedResource(t, resources, "Deployment", "data-science-tempo-query-proxy")
+	findRenderedResource(t, resources, "Service", "data-science-tempo-query-proxy")
+	findRenderedResource(t, resources, "NetworkPolicy", "data-science-tempo-query-proxy-ingress")
+	findRenderedResource(t, resources, "Route", "data-science-tempo-query-proxy-route")
+
+	// The upstream Stage-1 ClusterRoleBinding must be bound to the proxy
+	// service account only. A system:authenticated subject would reopen the
+	// tenant gate the proxy exists to enforce.
+	crb := findRenderedResource(t, resources, "ClusterRoleBinding", "data-science-tempo-query-proxy")
+	subjects, found, err := unstructured.NestedSlice(crb.Object, "subjects")
+	if err != nil || !found || len(subjects) != 1 {
+		t.Fatalf("ClusterRoleBinding must have exactly one subject: found=%t err=%v", found, err)
+	}
+	subject, ok := subjects[0].(map[string]any)
+	if !ok {
+		t.Fatalf("subject has unexpected type %T", subjects[0])
+	}
+	if subject["kind"] != "ServiceAccount" || subject["name"] != "data-science-tempo-query-proxy" {
+		t.Errorf("ClusterRoleBinding subject = %v, want the proxy service account only", subject)
+	}
+
+	// The Deployment must run the tempo-query-proxy subcommand of the
+	// operator image with the tenant and upstream wired.
+	deployment := findRenderedResource(t, resources, "Deployment", "data-science-tempo-query-proxy")
+	containers, found, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
+	if err != nil || !found || len(containers) != 1 {
+		t.Fatalf("Deployment must have exactly one container: found=%t err=%v", found, err)
+	}
+	container, ok := containers[0].(map[string]any)
+	if !ok {
+		t.Fatalf("container has unexpected type %T", containers[0])
+	}
+	if container["image"] != "registry.example/odh-manager:test" {
+		t.Errorf("container image = %v, want the operator image", container["image"])
+	}
+	command, _, _ := unstructured.NestedStringSlice(container, "command")
+	if len(command) != 2 || command[0] != "/manager" || command[1] != "tempo-query-proxy" {
+		t.Errorf("container command = %v, want /manager tempo-query-proxy", command)
+	}
+	args, _, _ := unstructured.NestedStringSlice(container, "args")
+	argsJoined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--tenant=redhat-ods-monitoring",
+		"--upstream=https://tempo-data-science-tempomonolithic-gateway.redhat-ods-monitoring.svc.cluster.local:8080",
+		"--tls-cert=",
+		"--upstream-ca=",
+	} {
+		if !strings.Contains(argsJoined, want) {
+			t.Errorf("container args missing %q: %v", want, args)
+		}
+	}
+}
+
 func renderObservabilityTemplate(t *testing.T, path string, data map[string]any) []unstructured.Unstructured {
 	t.Helper()
 	resources, err := rendertemplate.Render(context.Background(), nil, []rendertemplate.TemplateSource{{
