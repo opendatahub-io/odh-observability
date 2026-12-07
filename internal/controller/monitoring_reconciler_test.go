@@ -358,6 +358,54 @@ func TestValidateMonitoringNamespace(t *testing.T) {
 	})
 }
 
+// TestReconcile_MonitoringNamespaceMismatch runs the full Reconcile entrypoint
+// so the finalizer and status patch are exercised, then asserts the persisted
+// Monitoring status reports the CR/env namespace mismatch.
+func TestReconcile_MonitoringNamespaceMismatch(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "")
+	t.Setenv("MONITORING_NAMESPACE", "ns-a")
+
+	s := newTestScheme(t)
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Namespace = "ns-b"
+
+	key := client.ObjectKey{Name: v1alpha1.MonitoringInstanceName}
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m).WithStatusSubresource(m).Build()
+	r := newTestReconciler(t, s, cli)
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	got := &v1alpha1.Monitoring{}
+	if err := cli.Get(context.Background(), key, got); err != nil {
+		t.Fatalf("reading persisted Monitoring: %v", err)
+	}
+
+	for condType, reason := range map[string]string{
+		string(platformcommon.ConditionTypeReady):                 "MonitoringNamespaceMismatch",
+		string(platformcommon.ConditionTypeProvisioningSucceeded): "MonitoringNamespaceMismatch",
+		conditions.ConditionMonitoringAvailable:                   "MonitoringNamespaceMismatch",
+		conditions.ConditionKorrel8rAvailable:                     "MonitoringNamespaceMismatch",
+		string(platformcommon.ConditionTypeDegraded):              "NotDegraded",
+	} {
+		cond := mustFindCondition(t, got, condType)
+		if cond.Status != metav1.ConditionFalse {
+			t.Errorf("%s: want False, got %q", condType, cond.Status)
+		}
+		if cond.Reason != reason {
+			t.Errorf("%s: want reason %q, got %q", condType, reason, cond.Reason)
+		}
+	}
+
+	ready := mustFindCondition(t, got, string(platformcommon.ConditionTypeReady))
+	for _, want := range []string{"ns-a", "ns-b"} {
+		if !strings.Contains(ready.Message, want) {
+			t.Errorf("Ready message %q does not name %q", ready.Message, want)
+		}
+	}
+}
+
 func TestRequeueForCollectorReadiness(t *testing.T) {
 	tests := []struct {
 		name      string
