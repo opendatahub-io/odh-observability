@@ -402,6 +402,9 @@ func (tc *MonitoringTestCtx) awaitGPUHoursAllocation(t *testing.T, rootCAs *x509
 			len(result.Value) != 2 || result.Value[1] != "1" {
 			return fmt.Errorf("incorrect allocation attribution or value: %v %v", result.Metric, result.Value)
 		}
+		if result.Metric["hostname"] != "gpu-node-e2e" || result.Metric["Hostname"] != "" {
+			return fmt.Errorf("legacy Hostname label was not normalized: %v", result.Metric)
+		}
 		if cluster := result.Metric["cluster"]; cluster != "" && result.Metric["exported_cluster"] != "" {
 			return fmt.Errorf("cluster label collision: cluster=%q exported_cluster=%q", cluster, result.Metric["exported_cluster"])
 		}

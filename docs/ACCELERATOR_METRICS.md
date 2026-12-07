@@ -55,13 +55,13 @@ the corresponding fields. The certified GPU Operator `v25.10` baseline uses
 - `DCGM_FI_DEV_MEM_CLOCK`
 - `DCGM_FI_DEV_XID_ERRORS`
 
-The default file comments out the volatile ECC and clock-reason fields; the
-collector still admits those names so an administrator can enable them with a
-custom CSV. The legacy `DCGM_FI_DEV_XID_ERROR` spelling and the alternate
-clock-reason spelling remain allowlisted for exporter versions that use those
-names. During live validation, GPU Operator 26.7.3 emitted the original nine
-fields; the XID, ECC, and clock-reason fields were admitted by the collector
-but absent from that cluster's custom CSV.
+The default file comments out the volatile ECC fields and omits the
+clock-reason fields; the collector still admits those names so an administrator
+can enable them with a custom CSV. The legacy `DCGM_FI_DEV_XID_ERROR` spelling
+and the alternate clock-reason spelling remain allowlisted for exporter
+versions that use those names. During live validation, GPU Operator 26.7.3
+emitted the original nine fields; the XID, ECC, and clock-reason fields were
+admitted by the collector but absent from that cluster's custom CSV.
 
 The built-in scrape is enabled by default when `spec.metrics` is configured.
 To supply an administrator-owned `ServiceMonitor` or `PodMonitor` instead,
@@ -484,17 +484,8 @@ metrics:
   the v25.10 baseline. The exporter service account needs the permissions and
   kubelet pod-resources access required by that release. Without mapping,
   device metrics remain available, but workload correlation is unavailable.
-  To enable the ECC and clock-reason fields omitted by the stock CSV, add
-  this `config.name` to the same `ClusterPolicy`:
-
-  ```yaml
-  spec:
-    dcgmExporter:
-      config:
-        name: rhoai-dcgm-metrics
-  ```
-
-  Create the referenced ConfigMap in the GPU Operator namespace. The key must
+  To enable the ECC and clock-reason fields omitted by the stock CSV, first
+  create the referenced ConfigMap in the GPU Operator namespace. The key must
   be `dcgm-metrics.csv`:
 
   ```yaml
@@ -518,14 +509,29 @@ metrics:
       DCGM_FI_DEV_XID_ERRORS, gauge, Last XID error encountered.
       DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, counter, Volatile single-bit ECC errors.
       DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Volatile double-bit ECC errors.
-      DCGM_FI_DEV_CLOCK_THROTTLE_REASONS, gauge, Clock throttle reasons.
       DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Clock event reasons.
   ```
 
-  The clock-reason entries are compatibility spellings; use the spelling
-  supported by the installed exporter when it exposes only one alias. The
-  collector also allowlists the legacy singular XID spelling for exporter
-  versions that emit it.
+  Every row must be supported by the installed DCGM Exporter. An unsupported
+  DCGM field causes the exporter to exit, so validate the CSV against the
+  installed exporter before applying it; one unsupported row blocks the
+  exporter rollout. Do not add both clock-reason spellings to one CSV: they map
+  to the same DCGM field ID, and the exporter maps that field back to the first
+  matching counter. The collector also allowlists the legacy
+  `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` spelling and singular XID spelling for
+  exporter versions that emit those names.
+
+  Create the ConfigMap before adding its reference to the `ClusterPolicy`.
+  Otherwise, the exporter pods can enter `CreateContainerConfigError` while
+  the referenced ConfigMap is absent. Then add this `config.name` to the same
+  `ClusterPolicy`:
+
+  ```yaml
+  spec:
+    dcgmExporter:
+      config:
+        name: rhoai-dcgm-metrics
+  ```
 - **Minimum GPU Operator channel for RHOAI 3.7.0:** certified channel
   `v25.10`, as referenced by the ODH GitOps NVIDIA GPU Operator component.
   This is the release baseline selected for RHOAI 3.7.0; support below this
