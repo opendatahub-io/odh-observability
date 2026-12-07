@@ -20,7 +20,10 @@ flowchart TD
     B -- No --> E[Ensure finalizer]
     E --> F{ManagementState?}
     F -- Removed --> G[Delete all owned + set conditions False]
-    F -- Managed --> H[Check preconditions]
+    F -- Managed --> G2{Namespace matches
+    MONITORING_NAMESPACE?}
+    G2 -- No --> G3[Set MonitoringNamespaceMismatch + stop]
+    G2 -- Yes --> H[Check preconditions]
     H --> I{Prerequisite
     operators present?}
     I -- No --> J[Mark MonitoringDependenciesReady=False + aggregate Ready]
@@ -50,6 +53,8 @@ Before any feature deployment, the reconciler verifies prerequisite operators th
 | `cluster-logging` | Cluster log forwarding configured |
 
 If any required operator is missing, `MonitoringDependenciesReady` is set to False with the missing operator names and OperatorHub installation guidance. Reconciliation then stops without error (no retry -- the CRD watch will trigger re-reconciliation when operators are installed). The legacy `MonitoringAvailable` condition is updated in parallel for compatibility.
+
+A namespace gate runs before the dependency check. When `MONITORING_NAMESPACE` is set on the operator Deployment and differs from the effective `Monitoring.spec.namespace`, reconciliation sets `MonitoringNamespaceMismatch` on `Ready`, `ProvisioningSucceeded`, `MonitoringAvailable`, and `Korrel8rAvailable` and returns without deploying operands. The check exists because the informer caches and RBAC are scoped from the env var at deploy time, so the CR field can only agree with it or be refused; see [Standalone and split-namespace installs](../README.md#standalone-and-split-namespace-installs).
 
 The metrics TargetAllocator selects labeled ServiceMonitors and PodMonitors cluster-wide because KServe creates its scheduler monitors and per-workload TLS monitors in inference workload namespaces. The collector ServiceAccount has no Secret permissions. A separate TargetAllocator ServiceAccount receives the OpenTelemetry Operator discovery permissions through a dedicated ClusterRole plus namespace-scoped Roles for the current namespace set; an upgrade-safe legacy binding is retained because ClusterRoleBinding role references are immutable. It is configured with the same `secretNamespaces` allowlist, and namespace events trigger reconciliation so new namespaces receive the binding. `denyFSAccessThroughSMs` prevents selected monitors from making the collector expose file-backed credentials.
 
