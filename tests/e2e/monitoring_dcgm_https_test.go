@@ -45,12 +45,13 @@ const (
 // ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor proves the opt-out
 // leaves TargetAllocator monitor discovery active, a selected HTTPS PodMonitor
 // in a workload namespace can scrape a DCGM-shaped metric under its
-// namespace-scoped query label, forged attribution is not trusted, and a
-// hostname mismatch makes the scrape fail.
+// namespace-scoped query label using a nonreserved name, raw DCGM inputs
+// and derived accelerator records are rejected, forged attribution is not
+// trusted, and a hostname mismatch makes the scrape fail.
 // The Prometheus fixture's build-info metric is renamed to a canonical DCGM
-// name by the test-only monitor relabeling, so no GPU hardware or NVIDIA
-// exporter is required.
-func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor(t *testing.T) { //nolint:maintidx // Keep the TLS and spoofing checks in one fixture.
+// name by the test-only monitor relabeling; go_info supplies the nonreserved
+// positive control. No GPU hardware or NVIDIA exporter is required.
+func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
 	tc.setupMetrics(t)
@@ -136,7 +137,8 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 	routeHost := tc.fetchPrometheusRouteHost(t)
 	// MonitoringStack reserves `job` for its collector target; the source
 	// PodMonitor job label is preserved as `exported_job`.
-	metricQuery := fmt.Sprintf(`DCGM_FI_DEV_GPU_UTIL{namespace=%q,exported_job="rhoai-accelerator-metrics",component="nvidia-dcgm-exporter"}`, namespace)
+	metricQuery := fmt.Sprintf(`external_DCGM_FI_DEV_GPU_UTIL{namespace=%q,fixture_dcgm_https=%q,`+
+		`exported_job="rhoai-accelerator-metrics",component="nvidia-dcgm-exporter"}`, namespace, namespace)
 	tc.g.Eventually(func() error {
 		status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, routeHost, viewerToken, namespace, metricQuery)
 		if err != nil {
@@ -158,30 +160,22 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 				return nil
 			}
 		}
-		return errors.New("no HTTPS-scraped DCGM metric with expected namespace/node/component/job labels yet")
-	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "selected HTTPS PodMonitor must deliver DCGM-shaped metrics with expected labels")
+		return errors.New("no HTTPS-scraped nonreserved metric with expected namespace/node/component/job labels yet")
+	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "selected HTTPS PodMonitor must deliver nonreserved custom metrics with expected labels")
 
-	// The monitor impersonates the DCGM job/component and supplies a verified
-	// marker plus another workload's labels. Recording rules must retain the
-	// actual source namespace rather than promote those forged labels.
-	recordQuery := fmt.Sprintf(`accelerator_gpu_utilization{namespace=%q,exported_job="rhoai-accelerator-metrics",`+
-		`component="nvidia-dcgm-exporter",exported_namespace=%q,exported_pod=%q}`,
-		namespace, dcgmSpoofedNamespace, dcgmSpoofedPod)
-	tc.g.Eventually(func() error {
-		status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, routeHost, viewerToken, namespace, recordQuery)
-		if err != nil {
-			return err
+	// The positive control proves this HTTPS scrape reached Prometheus. Raw
+	// DCGM inputs and their derived records must not bypass the provenance
+	// boundary, even when the monitor impersonates the job and source labels.
+	monitorViewer := tc.metricsViewerToken(t, "dcgm-https-monitor-viewer", tc.MonitoringNamespace)
+	recordQuery := fmt.Sprintf(`{__name__=~"DCGM_FI_.*|accelerator_.*",fixture_dcgm_https=%q}`, namespace)
+	for _, scope := range []struct{ token, namespace string }{
+		{viewerToken, namespace}, {monitorViewer, tc.MonitoringNamespace},
+	} {
+		status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, routeHost, scope.token, scope.namespace, recordQuery)
+		if err != nil || status != 200 || len(response.Data.Result) != 0 {
+			t.Fatalf("untrusted DCGM input or derived record in %s: HTTP %d results=%v error=%v", scope.namespace, status, response.Data.Result, err)
 		}
-		if status != 200 || len(response.Data.Result) == 0 {
-			return fmt.Errorf("untrusted GPU recording rule not available under source namespace: HTTP %d results=%d", status, len(response.Data.Result))
-		}
-		for _, result := range response.Data.Result {
-			if result.Metric["namespace"] != namespace || result.Metric["pod"] == dcgmSpoofedPod || result.Metric["odh_dcgm_source"] != "" {
-				return fmt.Errorf("untrusted labels were promoted by the GPU recording rule: %v", result.Metric)
-			}
-		}
-		return nil
-	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "tenant monitor must not forge recorded GPU workload attribution")
+	}
 
 	// Keep the CA trusted but break the certificate identity. Prometheus should
 	// expose up == 0 for this target, proving hostname verification is enforced.
@@ -400,10 +394,18 @@ func dcgmHTTPSExporterPodMonitor(namespace, serverName string) *unstructured.Uns
 						"replacement":  "DCGM_FI_DEV_GPU_UTIL",
 					},
 					map[string]any{
+						"action":       "replace",
+						"sourceLabels": []any{"__name__"},
+						"regex":        "go_info",
+						"targetLabel":  "__name__",
+						"replacement":  "external_DCGM_FI_DEV_GPU_UTIL",
+					},
+					map[string]any{
 						"action":       "keep",
 						"sourceLabels": []any{"__name__"},
-						"regex":        dcgmHTTPSMetricFilter,
+						"regex":        dcgmHTTPSMetricFilter + "|external_DCGM_FI_DEV_GPU_UTIL",
 					},
+					map[string]any{"action": "replace", "targetLabel": "fixture_dcgm_https", "replacement": namespace},
 					map[string]any{"action": "replace", "targetLabel": "odh__dcgm__source", "replacement": "verified"},
 					map[string]any{"action": "replace", "targetLabel": "odh__dcgm__workload__namespace", "replacement": dcgmSpoofedNamespace},
 					map[string]any{"action": "replace", "targetLabel": "odh__dcgm__workload__pod", "replacement": dcgmSpoofedPod},
