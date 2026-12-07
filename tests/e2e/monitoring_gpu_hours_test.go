@@ -392,6 +392,18 @@ func (tc *MonitoringTestCtx) sweepGPUHoursFixtureLeftovers(t *testing.T) {
 // cluster label collision between the static rule label and externalLabels.
 func (tc *MonitoringTestCtx) awaitGPUHoursAllocation(t *testing.T, rootCAs *x509.CertPool, host, viewer, namespace, gpu string) {
 	t.Helper()
+	rawQuery := fmt.Sprintf(`DCGM_FI_DEV_GPU_UTIL{UUID=%q, odh_dcgm_source="verified"}`, gpu)
+	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, rawQuery, func(response prometheusQueryResponse) error {
+		if len(response.Data.Result) != 1 {
+			return fmt.Errorf("expected one verified raw GPU sample: count=%d", len(response.Data.Result))
+		}
+		result := response.Data.Result[0]
+		if result.Metric["hostname"] != "gpu-node-e2e" || result.Metric["Hostname"] != "" {
+			return fmt.Errorf("verified raw DCGM hostname was not normalized: %v", result.Metric)
+		}
+		return nil
+	})
+
 	query := fmt.Sprintf(`accelerator_gpu_hours_allocated{UUID=%q}`, gpu)
 	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
 		if len(response.Data.Result) != 1 {
