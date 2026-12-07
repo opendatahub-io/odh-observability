@@ -2460,6 +2460,7 @@ func TestPersesWithholdingShieldsOnlyDatasourcesFromGarbageCollection(t *testing
 		persesDataSciencePrometheusDatasourceName,
 		persesClusterPrometheusDatasourceName,
 		persesClusterPrometheusTenancyDatasourceName,
+		persesDataScienceClusterPrometheusDatasourceName,
 	} {
 		// Unlabelled PersesDatasource from before componentLabel existed: the
 		// name-based fallback is its only shield.

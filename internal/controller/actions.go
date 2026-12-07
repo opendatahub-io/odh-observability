@@ -156,8 +156,9 @@ const (
 	defaultName = "default"
 
 	// Operator-rendered Perses Prometheus datasources that must stay non-default.
-	persesClusterPrometheusDatasourceName        = "cluster-prometheus-datasource"
-	persesClusterPrometheusTenancyDatasourceName = "cluster-prometheus-tenancy-datasource"
+	persesClusterPrometheusDatasourceName            = "cluster-prometheus-datasource"
+	persesClusterPrometheusTenancyDatasourceName     = "cluster-prometheus-tenancy-datasource"
+	persesDataScienceClusterPrometheusDatasourceName = "data-science-cluster-prometheus-datasource"
 
 	PersesTempoDatasourceName = "tempo-datasource"
 	PersesTempoDashboardName  = "data-science-tempo-traces"
@@ -786,7 +787,7 @@ func deployPersesPrometheusIntegration(
 		message := fmt.Sprintf("user-managed Prometheus PersesDatasource default(s) block promoting %s: %s; clear spec.config.default on those CRs",
 			persesDataSciencePrometheusDatasourceName, strings.Join(userConflicts, ", "))
 		if pendingName != "" {
-			message += fmt.Sprintf("; also waiting for Perses to confirm datasource %s is no longer the default", pendingName)
+			message += fmt.Sprintf("; also waiting for Perses to process the change to datasource %s (default clear or plugin change)", pendingName)
 		}
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			persesUserManagedDefaultConflictReason, message)
@@ -795,7 +796,7 @@ func deployPersesPrometheusIntegration(
 	if pendingName != "" {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			persesDemotionPendingReason,
-			fmt.Sprintf("Waiting for Perses to confirm datasource %s is no longer the default before promoting data-science default", pendingName))
+			fmt.Sprintf("Waiting for Perses to process the change to datasource %s (default clear or plugin change) before promoting the data-science default", pendingName))
 		return true, nil
 	}
 
@@ -838,6 +839,11 @@ type persesDemotionPendingEntry struct {
 	// the (possibly much older) entry creation. Written once per transition,
 	// not per reconcile.
 	ClearedAt *metav1.Time `json:"clearedAt,omitempty"`
+	// PluginChangedAt is stamped when the datasource is first observed with a
+	// non-Prometheus plugin kind. Like ClearedAt it bounds the fallback settle
+	// window — from the observed plugin change, not from an earlier clear that
+	// may long predate it.
+	PluginChangedAt *metav1.Time `json:"pluginChangedAt,omitempty"`
 	// MissingSince is stamped when the CR is first observed missing, so the
 	// deletion grace measures from the observed absence — not from the
 	// (possibly much older) entry creation. Cleared when the CR reappears.
@@ -967,6 +973,7 @@ func recordPersesDemotionPendingEntries(
 				pending[j].Since = now
 				pending[j].ClearedAt = nil
 				pending[j].MissingSince = nil
+				pending[j].PluginChangedAt = nil
 				changed = true
 			}
 			recorded = true
@@ -1066,9 +1073,10 @@ func reconcilePersesPrometheusDefaultDemotion(
 
 // persesDemotionSynced drops pending entries whose demotion Perses has
 // processed and reports the first entry still waiting. Entries whose CR was
-// deleted or is no longer a Prometheus datasource cannot block promotion and
-// are dropped. changed reports whether the pending slice was mutated so the
-// caller persists it.
+// deleted, or whose plugin kind changed away from Prometheus, are released
+// only after the same sync proof as a demotion clear — Perses may still serve
+// the old Prometheus default until it processes that change. changed reports
+// whether the pending slice was mutated so the caller persists it.
 func persesDemotionSynced(
 	ctx context.Context,
 	c client.Client,
@@ -1131,9 +1139,28 @@ func persesDemotionSynced(
 		if err != nil {
 			return "", nil, changed, fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", namespace, entry.Name, err)
 		}
-		// A non-Prometheus plugin (e.g. a reserved name recreated as TempoDatasource)
-		// never blocks Prometheus template synchronization.
+		// A tracked datasource whose plugin kind changed (e.g. a reserved name
+		// recreated as TempoDatasource) may still be served by Perses as the old
+		// Prometheus default until Perses processes the generation containing the
+		// change: wait for that transition like a clear instead of dropping it.
 		if pluginKind != persesPrometheusDatasourcePluginKind {
+			if entry.PluginChangedAt == nil {
+				changedAt := metav1.Now()
+				entry.PluginChangedAt = &changedAt
+				changed = true
+			}
+			if !persesDatasourceSyncedWithPerses(ds, entry) {
+				kept = append(kept, entry)
+				if pendingName == "" {
+					pendingName = entry.Name
+				}
+				continue
+			}
+			// A non-Prometheus datasource must exit the loop here: falling
+			// through would run the Prometheus default checks below on a CR
+			// whose default flag is meaningless for this plugin (e.g. a Tempo
+			// datasource still carrying default:true), re-keeping the entry the
+			// sync proof just released.
 			changed = true
 			continue
 		}
@@ -1196,7 +1223,8 @@ func isOperatorManagedPersesPrometheusDatasource(monitoring client.Object, ds me
 // Preferred signal: the Available condition's observedGeneration past the
 // generation at which default:true was last observed. Perses Operator v0.5.0
 // and v0.6.1 do not set observedGeneration, so when it is absent we fall back
-// to a settle delay from the observed clear (see persesDemotionSettleDelay).
+// to a settle delay from the most recent observed change — the clear or the
+// plugin-kind change (see persesDemotionSettleDelay).
 func persesDatasourceSyncedWithPerses(ds *unstructured.Unstructured, entry persesDemotionPendingEntry) bool {
 	rawConditions, found, err := unstructured.NestedSlice(ds.Object, "status", "conditions")
 	if err != nil || !found {
@@ -1220,11 +1248,15 @@ func persesDatasourceSyncedWithPerses(ds *unstructured.Unstructured, entry perse
 			return observed >= ds.GetGeneration()
 		}
 		// No observedGeneration (Perses operator <= v0.6.1): settle delay from
-		// the observed clear, or from entry recording when the clear has not
-		// been observed yet (kept entries carry a stamped ClearedAt by now).
+		// the most recent observed change — the clear, the plugin-kind change,
+		// or entry recording when neither has been observed yet (kept entries
+		// carry a stamped timestamp by now).
 		settledSince := entry.Since.Time
-		if entry.ClearedAt != nil {
+		if entry.ClearedAt != nil && entry.ClearedAt.After(settledSince) {
 			settledSince = entry.ClearedAt.Time
+		}
+		if entry.PluginChangedAt != nil && entry.PluginChangedAt.After(settledSince) {
+			settledSince = entry.PluginChangedAt.Time
 		}
 		return time.Since(settledSince) >= persesDemotionSettleDelay
 	}

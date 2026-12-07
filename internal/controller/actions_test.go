@@ -1319,6 +1319,148 @@ func TestDeployPersesPrometheusIntegration_PromotesAfterSettleWhenAvailableLacks
 	}
 }
 
+func TestDeployPersesPrometheusIntegration_WaitsForPluginKindTransitionSync(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// Tracked Prometheus default recreated as a Tempo datasource (same name,
+	// spec change): Perses has not observed the generation containing the
+	// plugin change and may still serve the old Prometheus default. The CR
+	// keeps default:true — the adversarial shape: the wait must come from the
+	// sync gate, not from a fallthrough into the Prometheus default checks.
+	tempo := persesDatasourceUnstructuredWithPlugin(t, persesClusterPrometheusDatasourceName, "opendatahub", true, "TempoDatasource")
+	tempo.SetGeneration(2)
+	setPersesDatasourceAvailable(t, tempo, 1) // stale: pre-transition generation
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name:       persesClusterPrometheusDatasourceName,
+		Generation: 1,
+		Since:      metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, tempo).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !withheld {
+		t.Fatal("plugin-kind transition must withhold templates until Perses syncs it")
+	}
+	if len(sources) != 0 {
+		t.Fatalf("must wait for Perses to process the plugin-kind change, got %d sources", len(sources))
+	}
+	c := findCondition(m, conditions.ConditionPersesPrometheusDataSourceAvailable)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != persesDemotionPendingReason {
+		t.Fatalf("expected WaitingForPersesDemotion, got %#v", c)
+	}
+	pending := mustLoadPersesDemotionPendingEntries(t, m)
+	if len(pending) != 1 || pending[0].PluginChangedAt == nil {
+		t.Fatalf("plugin-kind transition must keep the entry and stamp PluginChangedAt, got %#v", pending)
+	}
+}
+
+func TestDeployPersesPrometheusIntegration_PromotesAfterPluginKindTransitionSynced(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// Same transition, but Perses has observed the generation containing the
+	// plugin change: the old Prometheus default is provably gone. The CR keeps
+	// default:true — meaningless for a Tempo plugin, but the sync gate must not
+	// fall through to the Prometheus default checks and re-keep the entry it
+	// just released (live regression: a default:true Tempo CR blocked promote
+	// forever even after the settle window elapsed).
+	tempo := persesDatasourceUnstructuredWithPlugin(t, persesClusterPrometheusDatasourceName, "opendatahub", true, "TempoDatasource")
+	tempo.SetGeneration(2)
+	setPersesDatasourceAvailable(t, tempo, 2)
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name:       persesClusterPrometheusDatasourceName,
+		Generation: 1,
+		Since:      metav1.Now(),
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, tempo).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if withheld || len(sources) != 4 {
+		t.Fatalf("synced plugin-kind transition must promote, withheld=%v sources=%d", withheld, len(sources))
+	}
+	if pending := mustLoadPersesDemotionPendingEntries(t, m); len(pending) != 0 {
+		t.Fatalf("pending entry must be cleared after the transition syncs, got %#v", pending)
+	}
+}
+
+func TestDeployPersesPrometheusIntegration_PromotesAfterPluginKindTransitionSettles(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// Perses operator without observedGeneration (<= v0.6.1): the settle
+	// window counts from the observed plugin change, so a recent change still
+	// waits and one older than the delay promotes. The CR keeps default:true to
+	// pin the no-fallthrough contract on the settle path too.
+	recent := persesDatasourceUnstructuredWithPlugin(t, persesClusterPrometheusDatasourceName, "opendatahub", true, "TempoDatasource")
+	recent.SetGeneration(2)
+	setPersesDatasourceAvailable(t, recent, 0)
+	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
+		Name:       persesClusterPrometheusDatasourceName,
+		Generation: 1,
+		Since:      metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - time.Hour)},
+		// An older clear must not satisfy the window for a newer plugin change.
+		ClearedAt:       &metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - 30*time.Minute)},
+		PluginChangedAt: &metav1.Time{Time: time.Now().Add(-time.Minute)},
+	})
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, recent).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("plugin change newer than the settle delay must keep waiting, withheld=%v sources=%d", withheld, len(sources))
+	}
+
+	// Same object, plugin change now older than the settle delay: promotes.
+	entries := mustLoadPersesDemotionPendingEntries(t, m)
+	entries[0].PluginChangedAt = &metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - time.Minute)}
+	withPersesDemotionPending(t, m, entries...)
+	cm = conditions.NewConditionsManager(m, m.Generation)
+	sources = nil
+	withheld, err = deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if withheld || len(sources) != 4 {
+		t.Fatalf("settled plugin-kind transition must promote, withheld=%v sources=%d", withheld, len(sources))
+	}
+	if pending := mustLoadPersesDemotionPendingEntries(t, m); len(pending) != 0 {
+		t.Fatalf("pending entry must be cleared after the transition settles, got %#v", pending)
+	}
+}
+
 func TestDeployPersesPrometheusIntegration_PromotesWhenNonDefaultHasUnrelatedUnavailable(t *testing.T) {
 	t.Parallel()
 
@@ -2097,8 +2239,12 @@ func TestDeployPersesPrometheusIntegration_ReDemotesOnGenerationChange(t *testin
 }
 
 // A pending entry whose CR is no longer a Prometheus datasource (e.g. the
-// reserved name was recreated as TempoDatasource) must not block the sync gate.
-func TestDeployPersesPrometheusIntegration_NonPrometheusPendingEntryDoesNotBlock(t *testing.T) {
+// reserved name was recreated as TempoDatasource) must keep blocking the sync
+// gate until Perses has processed the generation containing the plugin change:
+// with no Available condition there is no proof Perses served anything but the
+// old Prometheus default. (The synced counterpart — observedGeneration covering
+// the transition — promotes: see the PluginKindTransitionSynced tests above.)
+func TestDeployPersesPrometheusIntegration_NonPrometheusPendingEntryWaitsForSync(t *testing.T) {
 	t.Parallel()
 
 	s := newActionsTestScheme(t)
@@ -2120,11 +2266,12 @@ func TestDeployPersesPrometheusIntegration_NonPrometheusPendingEntryDoesNotBlock
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if withheld || len(sources) != 4 {
-		t.Fatalf("non-Prometheus pending entry must not block promote, withheld=%v sources=%d", withheld, len(sources))
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("non-Prometheus pending entry must block promote until Perses syncs the transition, withheld=%v sources=%d", withheld, len(sources))
 	}
-	if pending := mustLoadPersesDemotionPendingEntries(t, m); len(pending) != 0 {
-		t.Fatalf("non-Prometheus pending entry must be dropped, got %#v", pending)
+	pending := mustLoadPersesDemotionPendingEntries(t, m)
+	if len(pending) != 1 || pending[0].PluginChangedAt == nil {
+		t.Fatalf("non-Prometheus pending entry must be kept with PluginChangedAt stamped, got %#v", pending)
 	}
 }
 

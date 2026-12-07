@@ -1079,7 +1079,8 @@ func shouldCollectOwnedResource(
 
 	// Perses Prometheus datasources created before componentLabel existed still
 	// need a shield while demotion/promotion is withheld, or GC deletes them
-	// (including the live DS datasource during a user-managed default conflict).
+	// (including the live DS datasources during a user-managed default conflict
+	// — the cluster-wide DS datasource feeds the GPU dashboard fleet panels).
 	// The Kind check keeps the fallback to PersesDatasources: shielding any
 	// owned resource with one of these names would also protect an unrelated
 	// stale resource that happens to share a name. Unlike the LokiStack fallback
@@ -1092,7 +1093,8 @@ func shouldCollectOwnedResource(
 			switch obj.GetName() {
 			case persesDataSciencePrometheusDatasourceName,
 				persesClusterPrometheusDatasourceName,
-				persesClusterPrometheusTenancyDatasourceName:
+				persesClusterPrometheusTenancyDatasourceName,
+				persesDataScienceClusterPrometheusDatasourceName:
 				return false
 			}
 		}
