@@ -41,7 +41,7 @@ go test ./tests/e2e/ -v -timeout 90m -count=1 -run '^TestCOOVersionCompatibility
   `prerequisites/inference/*.yaml`, which carry `gp3-csi` only as a placeholder.
 - Cluster Observability Operator, Tempo Operator, OpenTelemetry Operator, and Loki Operator. With `-install-operators=true`, the suite installs missing dependencies through OLM from the `redhat-operators` catalog; Loki uses the catalog's default channel. With `-install-operators=false`, the suite checks that the required CRDs are present.
 - Access to the pinned SeaweedFS, fake GCS, and curl images used by the cloud storage fixtures.
-- For `-api-mode=dsc`, a real DSCI and platform operator installation. The suite updates the existing DSCI's `spec.monitoring`; it does not create a DSCI.
+- For `-api-mode=dsc`, a real DSCI and platform operator installation. The suite updates the existing DSCI's `spec.monitoring`; it does not create a DSCI. Note: on clusters where the platform re-projects or does not propagate DSCI removals (for example Helm-managed DSCI releases), the suite's clean-slate prerequisite can time out waiting for operands to be removed; run those clusters with `-api-mode=module`, which manages the Monitoring CR directly.
 
 ## Run only monitoring tests
 

@@ -515,20 +515,7 @@ func (tc *MonitoringTestCtx) ensureProbeNamespace(t *testing.T, name string) {
 // marker is only a real isolation pass when the data is actually there.
 func (tc *MonitoringTestCtx) ensureForeignReaderProbe(t *testing.T, saName, namespace string) {
 	t.Helper()
-	tc.ensureProbeServiceAccount(t, saName)
-	rb := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: namespace},
-		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "view"},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: saName, Namespace: tc.MonitoringNamespace}},
-	}
-	if err := tc.Client().Create(tc.Context(), rb); err != nil && !k8serr.IsAlreadyExists(err) {
-		t.Fatalf("create foreign reader RoleBinding %s/%s: %v", namespace, saName, err)
-	}
-	t.Cleanup(func() {
-		if err := tc.Client().Delete(tc.Context(), rb); !ignoreNotFoundOrForbidden(err) {
-			t.Logf("cleanup foreign reader RoleBinding %s/%s: %v", namespace, saName, err)
-		}
-	})
+	tc.ensureClusterRoleProbeBinding(t, saName, namespace, "view")
 }
 
 // ensureGatewayProbeNetworkPolicy opens a run-scoped ingress gate to the
