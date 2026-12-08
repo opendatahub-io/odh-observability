@@ -12,17 +12,17 @@ tests:
       # still means the device is allocated. Attributed series carry both the
       # promoted namespace/pod and the receiver-stamped odh_dcgm_workload_*
       # pair the Tier 1 selectors require.
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="model",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="model",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="verified"}'
         values: '0 0x20'
-      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="model",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="model",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="verified"}'
         values: '0.5 0.5x20'
       # Attacker forging workload attribution: no verified marker, so the
       # rules must not count it, for the attacker or for the victim.
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="attacker",pod="exporter",exported_namespace="victim",exported_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-evil",gpu="0",Hostname="gpu-node-1",node="gpu-node-1"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="attacker",pod="exporter",exported_namespace="victim",exported_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-evil",gpu="0",hostname="gpu-node-1",node="gpu-node-1"}'
         values: '0.9 0.9x20'
       # A forged odh_dcgm_source marker: only the isolated trusted receiver
       # can stamp "verified" in production.
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="attacker",pod="exporter",modelName="A100-SXM4-40GB",UUID="GPU-forged",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="forged"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="attacker",pod="exporter",modelName="A100-SXM4-40GB",UUID="GPU-forged",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="forged"}'
         values: '0.9 0.9x20'
       # Trusted but unattributed (no workload attached): DCGM exports the
       # free device without workload labels, so the receiver never stamps
@@ -30,14 +30,14 @@ tests:
       # the collector's namespace and pod — onto the series. Both are
       # non-empty, so only the workload-label matchers can exclude the
       # device from billing shapes.
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="redhat-ods-monitoring",pod="data-science-collector-0",modelName="A30",UUID="GPU-free",gpu="2",Hostname="gpu-node-2",node="gpu-node-2",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="redhat-ods-monitoring",pod="data-science-collector-0",modelName="A30",UUID="GPU-free",gpu="2",hostname="gpu-node-2",node="gpu-node-2",odh_dcgm_source="verified"}'
         values: '0 0x20'
       # Trusted series that stops mid-fixture: recorded output must go stale
       # (absent by eval_time 480s, more than one lookback after tick 90s).
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="stopped",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="stopped",modelName="A100-SXM4-40GB",UUID="GPU-stopped",gpu="1",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="stopped",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="stopped",modelName="A100-SXM4-40GB",UUID="GPU-stopped",gpu="1",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_source="verified"}'
         values: '0 0x2'
       # Queueless tenant workload: must stay counted, without queue labels.
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="other",pod="plain",odh_dcgm_workload_namespace="other",odh_dcgm_workload_pod="plain",modelName="H100",UUID="GPU-bbb",gpu="0",Hostname="gpu-node-3",node="gpu-node-3",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="other",pod="plain",odh_dcgm_workload_namespace="other",odh_dcgm_workload_pod="plain",modelName="H100",UUID="GPU-bbb",gpu="0",hostname="gpu-node-3",node="gpu-node-3",odh_dcgm_source="verified"}'
         values: '0 0x20'
       # kube-state-metrics, federated from platform Prometheus: only the
       # trusted federation receiver stamps odh_federation_source, so the
@@ -72,11 +72,11 @@ tests:
       - expr: accelerator_gpu_hours_allocated
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="stopped",modelName="A100-SXM4-40GB",UUID="GPU-stopped",gpu="1",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="stopped",modelName="A100-SXM4-40GB",UUID="GPU-stopped",gpu="1",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_hours_allocated{namespace="other",pod="plain",modelName="H100",UUID="GPU-bbb",gpu="0",Hostname="gpu-node-3",node="gpu-node-3",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="other",pod="plain",modelName="H100",UUID="GPU-bbb",gpu="0",hostname="gpu-node-3",node="gpu-node-3",vendor="nvidia"}'
             value: 1
       # Unattributed (free) devices are excluded from every billing shape:
       # their namespace/pod are Prometheus target labels — the collector's
@@ -99,19 +99,19 @@ tests:
       - expr: accelerator_gpu_hours_utilized
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 0.5
       # Tier 2: Kueue-labeled pods gain queue labels...
       - expr: accelerator_gpu_hours_allocated_kueue{pod="model"}
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a",vendor="nvidia"}'
             value: 1
       # ...while queueless pods pass through unlabeled, not zeroed or dropped.
       - expr: accelerator_gpu_hours_allocated_kueue{pod="plain"}
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="other",pod="plain",modelName="H100",UUID="GPU-bbb",gpu="0",Hostname="gpu-node-3",node="gpu-node-3",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="other",pod="plain",modelName="H100",UUID="GPU-bbb",gpu="0",hostname="gpu-node-3",node="gpu-node-3",vendor="nvidia"}'
             value: 1
       # Forged queue metadata without the federation marker is ignored.
       - expr: accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name="forged-cq"}
@@ -209,33 +209,33 @@ tests:
   # be recorded at rule eval 60s (its window (15s,60s] still holds tick 30s).
   - interval: 30s
     input_series:
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
         values: '0 0'
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
         values: '_ _ 0 0x3'
-      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
         values: '0.25 0.25'
-      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
         values: '_ _ 0.75 0.75x3'
       # Simultaneous time-sliced sharers: equal sample timestamps, so the
       # freshness guard must keep both counted.
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="shared",pod="slice-a",modelName="H100",UUID="GPU-slice",gpu="1",Hostname="gpu-node-2",node="gpu-node-2",odh_dcgm_workload_namespace="shared",odh_dcgm_workload_pod="slice-a",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="shared",pod="slice-a",modelName="H100",UUID="GPU-slice",gpu="1",hostname="gpu-node-2",node="gpu-node-2",odh_dcgm_workload_namespace="shared",odh_dcgm_workload_pod="slice-a",odh_dcgm_source="verified"}'
         values: '0 0x6'
-      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="shared",pod="slice-b",modelName="H100",UUID="GPU-slice",gpu="1",Hostname="gpu-node-2",node="gpu-node-2",odh_dcgm_workload_namespace="shared",odh_dcgm_workload_pod="slice-b",odh_dcgm_source="verified"}'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="shared",pod="slice-b",modelName="H100",UUID="GPU-slice",gpu="1",hostname="gpu-node-2",node="gpu-node-2",odh_dcgm_workload_namespace="shared",odh_dcgm_workload_pod="slice-b",odh_dcgm_source="verified"}'
         values: '0 0x6'
     promql_expr_test:
       # Mid-handoff, before new reports: old is allocated.
       - expr: accelerator_gpu_hours_allocated{pod="old"}
         eval_time: 45s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 1
       # After the handoff, old's recorded allocation is exactly the four
       # pre-handoff rule evals (0s..45s); the overlap eval at 60s is dropped.
       - expr: sum_over_time(accelerator_gpu_hours_allocated{pod="old"}[11m])
         eval_time: 600s
         exp_samples:
-          - labels: '{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: '{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 4
       # new's allocation runs from the first post-handoff eval (60s) through
       # the last eval whose window holds its final tick 180s (eval 210s):
@@ -243,28 +243,28 @@ tests:
       - expr: sum_over_time(accelerator_gpu_hours_allocated{pod="new"}[11m])
         eval_time: 600s
         exp_samples:
-          - labels: '{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: '{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 11
       # Utilization follows the same handoff discipline: old recorded 0.25 at
       # each of its four evals, new 0.75 at each of its eleven.
       - expr: sum_over_time(accelerator_gpu_hours_utilized{pod="old"}[11m])
         eval_time: 600s
         exp_samples:
-          - labels: '{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: '{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 1
       - expr: sum_over_time(accelerator_gpu_hours_utilized{pod="new"}[11m])
         eval_time: 600s
         exp_samples:
-          - labels: '{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",Hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+          - labels: '{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 8.25
       # Time-sliced sharers stay counted, and the per-device shape reflects
       # both assignments of the one device.
       - expr: accelerator_gpu_hours_allocated{UUID="GPU-slice"}
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated{namespace="shared",pod="slice-a",modelName="H100",UUID="GPU-slice",gpu="1",Hostname="gpu-node-2",node="gpu-node-2",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="shared",pod="slice-a",modelName="H100",UUID="GPU-slice",gpu="1",hostname="gpu-node-2",node="gpu-node-2",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_hours_allocated{namespace="shared",pod="slice-b",modelName="H100",UUID="GPU-slice",gpu="1",Hostname="gpu-node-2",node="gpu-node-2",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="shared",pod="slice-b",modelName="H100",UUID="GPU-slice",gpu="1",hostname="gpu-node-2",node="gpu-node-2",vendor="nvidia"}'
             value: 1
       - expr: accelerator_gpu_hours_allocated_by_device{UUID="GPU-slice"}
         eval_time: 120s
