@@ -301,14 +301,14 @@ tests:
       - expr: accelerator_gpu_hours_allocated
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",hostname="node-a",vendor="nvidia"}'
             value: 1
-          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",hostname="node-c",vendor="nvidia"}'
             value: 1
       - expr: accelerator_gpu_hours_utilized
         eval_time: 30s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",hostname="node-a",vendor="nvidia"}'
             value: 0.5
-          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",hostname="node-c",vendor="nvidia"}'
             value: 0.5

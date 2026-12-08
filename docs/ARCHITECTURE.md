@@ -212,7 +212,7 @@ The collector's Prometheus exporter adds a lowercase `_total` suffix to
 monotonic ECC counters even though their DCGM names already end in uppercase
 `_TOTAL`. The collector ServiceMonitor restores only
 `DCGM_FI_DEV_ECC_{SBE,DBE}_VOL_TOTAL_total` to the canonical DCGM names before
-rule evaluation, and only when `odh_dcgm_source="verified"`. All other `DCGM_FI_*` inputs (including canonical names) are dropped at this shared scrape boundary. Workload and OTLP pipelines strip supplied provenance markers before export, so a tenant cannot opt into this path. Suffix translation remains enabled for other metrics.
+rule evaluation, and only when `odh_dcgm_source="verified"`. All unverified `DCGM_FI_*` inputs (including canonical names) are dropped at this shared scrape boundary. Workload and OTLP pipelines strip supplied provenance markers before export, so a tenant cannot opt into this path. Suffix translation remains enabled for other metrics.
 
 These records render from metrics configuration even when no exporter exists;
 an absent source produces no samples. Collection does not enable metrics that
