@@ -459,8 +459,10 @@ spec:
 {{- if .ClusterName }}
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
-        # Shape 12: active GPU time is the profiler-derived utilization rate;
-        # idle time is the allocated rate less active time.
+        # Shape 12: active GPU time is the profiler-derived utilization rate.
+        # Idle time is computed per device only where both allocation and
+        # profiler data exist; a missing profiler series remains unknown rather
+        # than being reported as fully idle.
         - record: accelerator_gpu_hours_active_by_namespace
           expr: sum by (namespace) (accelerator_gpu_hours_utilized)
           labels:
@@ -469,7 +471,8 @@ spec:
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
         - record: accelerator_gpu_hours_idle_by_namespace
-          expr: clamp_min(sum by (namespace) (accelerator_gpu_hours_allocated) - sum by (namespace) (accelerator_gpu_hours_utilized), 0)
+          expr: >-
+            sum by (namespace) (clamp_min((accelerator_gpu_hours_allocated - on (namespace, pod, modelName, UUID, gpu, hostname, node) accelerator_gpu_hours_utilized), 0))
           labels:
             vendor: nvidia
 {{- if .ClusterName }}
@@ -522,6 +525,18 @@ spec:
                 or label_replace(accelerator_pod_owner{owner_kind="PyTorchJob"}, "workload_type", "kubeflow.org/v1/PyTorchJob", "owner_kind", "(.+)")
                 or label_replace(accelerator_pod_owner{owner_kind="TrainJob"}, "workload_type", "trainer.kubeflow.org/v1alpha1/TrainJob", "owner_kind", "(.+)")
                 or label_replace(accelerator_pod_owner{owner_kind="RayJob"}, "workload_type", "ray.io/v1/RayJob", "owner_kind", "(.+)")
+                or
+                (
+                  label_replace(accelerator_pod_owner{owner_kind="RayCluster"}, "workload_type", "ray.io/v1/RayJob", "owner_kind", "(.+)")
+                  * on (namespace, owner_name) group_left
+                  label_replace(
+                    max by (namespace, name)
+                    (
+                      kuberay_cluster_info{odh_federation_source="model-resources", owner_kind="RayJob"}
+                    ),
+                    "owner_name", "$1", "name", "(.+)"
+                  )
+                )
               )
             )
           labels:

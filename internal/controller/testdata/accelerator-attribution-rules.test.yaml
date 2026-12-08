@@ -266,7 +266,9 @@ tests:
         exp_samples:
           - labels: 'accelerator_gpu_hours_beyond_quota_by_namespace{label_kueue_x_k8s_io_cluster_queue_name="cq-a",namespace="team",vendor="nvidia"}'
             value: 0.25
-      # Shape 12: active plus idle equals allocated at the tenant level.
+      # Shape 12: active plus idle covers only GPUs with profiler coverage.
+      # The stopped GPU is allocated but has no profiler series, so it remains
+      # unknown rather than being reported as idle.
       - expr: accelerator_gpu_hours_active_by_namespace
         eval_time: 120s
         exp_samples:
@@ -276,7 +278,7 @@ tests:
         eval_time: 120s
         exp_samples:
           - labels: 'accelerator_gpu_hours_idle_by_namespace{namespace="team",vendor="nvidia"}'
-            value: 1.5
+            value: 0.5
       # A missing profiler series does not manufacture active or idle time.
       - expr: accelerator_gpu_hours_active_by_namespace{namespace="other"}
         eval_time: 120s
@@ -384,7 +386,9 @@ tests:
             value: 1
   # GVK workload attribution normalizes every supported controller kind. The
   # kube_pod_owner metric has no apiVersion, so the rule's canonical mapping
-  # is intentionally pinned by owner kind.
+  # is intentionally pinned by owner kind. KubeRay worker Pods are owned by a
+  # RayCluster; kuberay_cluster_info identifies RayClusters created by a
+  # RayJob so those workers can be attributed to the RayJob dimension.
   - interval: 30s
     input_series:
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="typed",pod="job",modelName="H100",UUID="GPU-typed-job",gpu="0",hostname="gpu-node-typed",node="gpu-node-typed",odh_dcgm_workload_namespace="typed",odh_dcgm_workload_pod="job",odh_dcgm_source="verified"}'
@@ -395,6 +399,8 @@ tests:
         values: '0 0x8'
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="typed",pod="ray",modelName="H100",UUID="GPU-typed-ray",gpu="3",hostname="gpu-node-typed",node="gpu-node-typed",odh_dcgm_workload_namespace="typed",odh_dcgm_workload_pod="ray",odh_dcgm_source="verified"}'
         values: '0 0x8'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="typed",pod="ray-worker",modelName="H100",UUID="GPU-typed-ray-worker",gpu="4",hostname="gpu-node-typed",node="gpu-node-typed",odh_dcgm_workload_namespace="typed",odh_dcgm_workload_pod="ray-worker",odh_dcgm_source="verified"}'
+        values: '0 0x8'
       - series: 'kube_pod_owner{namespace="typed",pod="job",owner_kind="Job",owner_name="job",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x8'
       - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",odh_federation_source="model-resources"}'
@@ -402,6 +408,10 @@ tests:
       - series: 'kube_pod_owner{namespace="typed",pod="train",owner_kind="TrainJob",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x8'
       - series: 'kube_pod_owner{namespace="typed",pod="ray",owner_kind="RayJob",owner_name="ray",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_owner{namespace="typed",pod="ray-worker",owner_kind="RayCluster",owner_name="ray-cluster",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kuberay_cluster_info{name="ray-cluster",namespace="typed",owner_kind="RayJob",odh_federation_source="model-resources"}'
         values: '1 1x8'
     promql_expr_test:
       - expr: accelerator_gpu_hours_allocated_by_namespace_workload_type
@@ -414,7 +424,7 @@ tests:
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_workload_type{namespace="typed",vendor="nvidia",workload_type="trainer.kubeflow.org/v1alpha1/TrainJob"}'
             value: 1
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_workload_type{namespace="typed",vendor="nvidia",workload_type="ray.io/v1/RayJob"}'
-            value: 1
+            value: 2
   # Release-and-reassignment at the timing boundary: while the previous pod's
   # samples are still inside the 45s presence window, the timestamp freshness
   # guard must keep only the assignment carrying the device's newest sample,

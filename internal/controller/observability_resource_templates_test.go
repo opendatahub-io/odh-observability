@@ -366,6 +366,10 @@ func wantAttributionGroups() []attributionGroupSpec {
 				},
 				{
 					record: "accelerator_gpu_hours_idle_by_namespace",
+					expr: `sum by (namespace) ` +
+						`(clamp_min((accelerator_gpu_hours_allocated ` +
+						`- on (namespace, pod, modelName, UUID, gpu, hostname, node) ` +
+						`accelerator_gpu_hours_utilized), 0))`,
 					contains: []string{
 						"accelerator_gpu_hours_allocated",
 						"accelerator_gpu_hours_utilized",
@@ -401,6 +405,8 @@ func wantAttributionGroups() []attributionGroupSpec {
 						"PyTorchJob",
 						"trainer.kubeflow.org/v1alpha1/TrainJob",
 						"RayJob",
+						"RayCluster",
+						"kuberay_cluster_info",
 					},
 					labels: map[string]string{"vendor": "nvidia"},
 				},

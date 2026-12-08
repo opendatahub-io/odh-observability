@@ -77,6 +77,12 @@ tests:
         values: '1 1'
       - series: 'kube_node_status_capacity{node="worker-1",resource="cpu",unit="core"}'
         values: '8 8'
+      # KubeRay metadata: only RayClusters created by a RayJob are needed for
+      # following RayCluster-owned worker Pods to the workload dimension.
+      - series: 'kuberay_cluster_info{name="ray-cluster",namespace="team",owner_kind="RayJob"}'
+        values: '1 1'
+      - series: 'kuberay_cluster_info{name="standalone-cluster",namespace="team",owner_kind="None"}'
+        values: '1 1'
       - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-a",namespace="team",cluster_queue="cq-a"}'
         values: '1 1'
       - series: 'kueue_local_queue_resource_usage{name="lq-a",namespace="team",flavor="nvidia-a100-priority",resource="nvidia.com/gpu"}'
@@ -177,6 +183,11 @@ tests:
         eval_time: 30s
         exp_samples:
           - labels: 'kube_replicaset_owner{namespace="team",replicaset="model-abc",owner_kind="Deployment",owner_name="model"}'
+            value: 1
+      - expr: '@@KUBERAY_CLUSTER_INFO_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kuberay_cluster_info{name="ray-cluster",namespace="team",owner_kind="RayJob"}'
             value: 1
       - expr: '@@KUEUE_METRICS_MATCHER@@'
         eval_time: 30s

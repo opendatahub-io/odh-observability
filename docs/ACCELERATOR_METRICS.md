@@ -493,6 +493,7 @@ kube_pod_labels{label_kueue_x_k8s_io_cluster_queue_name=~".+"}
 kube_pod_labels{label_kueue_x_k8s_io_local_queue_name=~".+"}
 kube_pod_labels{label_kueue_x_k8s_io_queue_name=~".+"}
 kube_pod_owner
+kuberay_cluster_info{owner_kind="RayJob"}
 kueue_cluster_queue_resource_usage
 kueue_cluster_queue_nominal_quota
 kueue_local_queue_admission_fair_sharing_usage
@@ -548,9 +549,18 @@ supplementary, not primary, dimension. It maps the supported
 - `TrainJob` → `trainer.kubeflow.org/v1alpha1/TrainJob`
 - `RayJob` → `ray.io/v1/RayJob`
 
+KubeRay worker Pods are owned by a `RayCluster`, not directly by the
+`RayJob`. When the KubeRay operator exposes
+`kuberay_cluster_info{owner_kind="RayJob"}`, the rule follows the Pod's
+RayCluster owner name to that metric and assigns the worker GPU usage to
+`ray.io/v1/RayJob`. Standalone RayClusters and RayClusters selected by a
+RayJob are not included unless KubeRay reports that RayJob ownership.
+
 The owner map uses only `owner_is_controller="true"` and is scoped to
 GPU-attributed Pods. Pods without one of these owner kinds are not included
-in this supplementary breakdown.
+in this supplementary breakdown. The KubeRay operator metric is optional;
+without it, direct RayJob-owned Pods remain attributed and RayCluster-owned
+worker Pods remain outside the workload-type breakdown.
 
 ### ResourceFlavor tiers
 
@@ -616,14 +626,18 @@ Shape 12 is represented by:
 
 - `accelerator_gpu_hours_active_by_namespace`: the
   `DCGM_FI_PROF_GR_ENGINE_ACTIVE` occupancy rate aggregated by tenant;
-- `accelerator_gpu_hours_idle_by_namespace`: allocated GPU rate minus active
-  GPU rate, clamped at zero; and
+- `accelerator_gpu_hours_idle_by_namespace`: the per-device allocated rate
+  minus the matching profiler-derived active rate, clamped at zero and
+  aggregated by tenant; and
 - `accelerator_gpu_hours_utilized_by_namespace`: the existing utilization
   name retained for compatibility.
 
 The DCGM profiling module must be enabled for active and idle values. If
 `DCGM_FI_PROF_GR_ENGINE_ACTIVE` is unavailable, the active/idle
-profiling-derived series are absent; allocation remains available.
+profiling-derived series are absent; allocation remains available. If
+profiling covers only some allocated GPUs, idle is reported only for the
+covered devices. Activity for uncovered devices remains unknown rather than
+being counted as idle.
 
 Shape 13 uses trusted, workload-attributed DCGM framebuffer metrics:
 

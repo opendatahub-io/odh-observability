@@ -265,6 +265,11 @@ spec:
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}'
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}'
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}'
+                  # KubeRay worker Pods are owned by a RayCluster. This
+                  # optional operator metric identifies RayClusters created
+                  # by a RayJob so the workload-type rule can follow that
+                  # ownership chain.
+                  - '{__name__="kuberay_cluster_info", owner_kind="RayJob"}'
                   - '{__name__=~"kueue_cluster_queue_resource_usage|kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|kueue_local_queue_resource_usage|kueue_local_queue_unadmitted_workloads"}'
                   {{- end }}
               bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
