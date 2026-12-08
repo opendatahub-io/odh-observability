@@ -331,6 +331,8 @@ func wantAttributionGroups() []attributionGroupSpec {
 						`label_serving_kserve_io_inferenceservice=~".+"`,
 						`label_serving_kserve_io_llminferenceservice=~".+"`,
 						`max by (namespace, pod, served_model)`,
+						`count by (namespace, pod)`,
+						`== 1`,
 						`accelerator_gpu_hours_allocated`,
 					},
 					notContains: []string{

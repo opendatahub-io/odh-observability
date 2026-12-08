@@ -479,6 +479,23 @@ tests:
             value: 1
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_workload_type{namespace="typed",vendor="nvidia",workload_type="ray.io/v1/RayJob"}'
             value: 2
+  # Ambiguous metadata is fail-closed. A standard KServe label takes
+  # precedence over an LLM label, but multiple standard values are not
+  # resolved arbitrarily.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous",pod="model",odh_dcgm_workload_namespace="ambiguous",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-ambiguous",gpu="0",hostname="gpu-node-4",node="gpu-node-4",odh_dcgm_source="verified"}'
+        values: '0 0 0'
+      - series: 'kube_pod_labels{namespace="ambiguous",pod="model",label_serving_kserve_io_inferenceservice="first",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous",pod="model",label_serving_kserve_io_inferenceservice="second",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous",pod="model",label_serving_kserve_io_llminferenceservice="llm-fallback",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_served_model
+        eval_time: 60s
+        exp_samples: []
   # Release-and-reassignment at the timing boundary: while the previous pod's
   # samples are still inside the 45s presence window, the timestamp freshness
   # guard must keep only the assignment carrying the device's newest sample,

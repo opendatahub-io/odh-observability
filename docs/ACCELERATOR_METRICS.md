@@ -496,11 +496,16 @@ sum_over_time(
 ) * 15 / 3600
 ```
 
-The platform Prometheus federation receiver selects only
-`kube_pod_labels` series carrying one of the two supported application label
-keys. The kube-state-metrics label allowlist and workload submitter
-conventions must propagate the selected label to serving Pods; this rule
-cannot infer an application from a Deployment, owner, or namespace. The
+The platform Prometheus federation receiver selects
+`kube_pod_labels` series carrying any of these four keys:
+`app.kubernetes.io/name`,
+`rhoai.opendatahub.io/application`,
+`serving.kserve.io/inferenceservice`, and
+`serving.kserve.io/llminferenceservice`. Shape 4 consumes the first two
+application keys; Shape 5 consumes the latter two serving-model keys. The
+kube-state-metrics label allowlist and workload submitter conventions must
+propagate the selected labels to serving Pods; these rules cannot infer an
+application or served model from a Deployment, owner, or namespace. The
 `odh_federation_source="model-resources"` marker authenticates the federation
 path and prevents workload metrics from injecting arbitrary metadata series,
 but it does not attest the values of Pod labels. These labels are
@@ -541,10 +546,14 @@ sum_over_time(
 The output intentionally drops Pod, UUID, GPU index, host, `modelName`, and raw
 provenance labels. Multiple served models using the same GPU product remain
 separate because `served_model`, not DCGM `modelName`, is the billing
-dimension. If a serving Pod is missing DCGM pod mapping, either KServe label,
-or the DCGM `modelName`, the Pod is absent from this shape while the
-device-level and namespace allocation shapes remain available. GPU product
-accounting remains available through
+dimension. If a serving Pod is missing DCGM pod mapping, it never enters
+`accelerator_gpu_hours_allocated` and is therefore absent from the namespace,
+device, GPU-family (`by_model`), and served-model shapes. If it has DCGM
+mapping but is missing both KServe labels or `modelName`, it is absent only
+from the served-model shape while remaining in the namespace, device, and
+GPU-family shapes. A Pod with multiple distinct values for its preferred
+serving label is also omitted from the served-model shape rather than assigned
+arbitrarily. GPU product accounting remains available through
 `accelerator_gpu_hours_allocated_by_model`.
 
 ## Kueue attribution enrichment

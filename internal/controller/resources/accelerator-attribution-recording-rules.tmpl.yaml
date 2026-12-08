@@ -372,7 +372,9 @@ spec:
         # InferenceService label, with the LLMInferenceService label as a
         # fallback, into the served_model billing dimension. The DCGM
         # modelName label is deliberately not used as the served-model
-        # identity: it is the GPU product/model name. Without a KServe label
+        # identity: it is the GPU product/model name. If the selected KServe
+        # label has multiple distinct values for one Pod, omit that Pod rather
+        # than choose an arbitrary billing identity. Without a KServe label
         # the device remains in the generic tenant and GPU-family shapes only.
         - record: accelerator_gpu_hours_allocated_by_served_model
           expr: >-
@@ -381,20 +383,50 @@ spec:
               accelerator_gpu_hours_allocated{modelName=~".+"}
               * on (namespace, pod) group_left (served_model)
               (
-                max by (namespace, pod, served_model)
-                (
-                  label_replace(
-                    kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"},
-                    "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
-                  )
-                )
-                or
                 (
                   max by (namespace, pod, served_model)
                   (
                     label_replace(
-                      kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"},
-                      "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
+                      kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"},
+                      "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
+                    )
+                  )
+                  and on (namespace, pod)
+                  (
+                    count by (namespace, pod)
+                    (
+                      max by (namespace, pod, served_model)
+                      (
+                        label_replace(
+                          kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"},
+                          "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
+                        )
+                      )
+                    ) == 1
+                  )
+                )
+                or
+                (
+                  (
+                    max by (namespace, pod, served_model)
+                    (
+                      label_replace(
+                        kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"},
+                        "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
+                      )
+                    )
+                    and on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, served_model)
+                        (
+                          label_replace(
+                            kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"},
+                            "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
+                          )
+                        )
+                      ) == 1
                     )
                   )
                   unless on (namespace, pod)
