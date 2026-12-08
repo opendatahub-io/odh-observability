@@ -537,6 +537,7 @@ tests:
           - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped",gpu="0",node="node-a",hostname="node-a",vendor="nvidia"}'
             value: 0.5
           - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",hostname="node-c",vendor="nvidia"}'
+            value: 0.5
   # Shape 11 acceptance case: one tenant owns seven GPUs in a ClusterQueue.
   # The A100 flavor is over quota (6 - 4 = 2), while the H100 flavor is under
   # quota (1 - 3 < 0); only the positive per-flavor excess must contribute.
