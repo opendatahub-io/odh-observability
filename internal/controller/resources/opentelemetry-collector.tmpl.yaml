@@ -246,11 +246,26 @@ spec:
                   - '{__name__="kube_pod_start_time"}'
                   - '{__name__="kube_pod_owner"}'
                   - '{__name__="kube_replicaset_owner"}'
-                  # Kueue labels feed the gated GPU-hours rules; with
-                  # attribution disabled they would be pure ingestion cost.
-                  # Filtering to Kueue-managed pods bounds cardinality.
+                  # Kueue labels and queue metrics feed the gated GPU-hours
+                  # rules; with attribution disabled they would be pure
+                  # ingestion cost. Filtering kube_pod_labels to Kueue-managed
+                  # pods bounds its cardinality. kube_pod_owner is unconditional
+                  # because the lifecycle rules also consume it.
+                  # Kueue attribution for the accelerator GPU-hours recording
+                  # rules, gated on the same condition as the rules that
+                  # consume them: with attribution disabled no rule joins
+                  # these series and federating them is pure ingestion cost.
+                  # Filtering kube_pod_labels to Kueue-managed pods bounds
+                  # its cardinality; kube_pod_owner is one series per pod
+                  # and is scoped to GPU pods by the recording rules. The
+                  # Kueue queue/resource metrics provide the LocalQueue
+                  # mapping, Cohort, ResourceFlavor, usage, and nominal
+                  # quota dimensions used by the Tier 2/3 rules.
                   {{- if and .AcceleratorMetrics .BuiltinDCGMScrapeEnabled }}
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}'
+                  - '{__name__=~"kueue_cluster_queue_resource_usage|kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|kueue_local_queue_resource_usage|kueue_local_queue_unadmitted_workloads"}'
                   {{- end }}
               bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
               tls_config:
