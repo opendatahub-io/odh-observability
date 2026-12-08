@@ -500,12 +500,18 @@ kueue_local_queue_resource_usage
 kueue_local_queue_unadmitted_workloads
 ```
 
-The Kueue ServiceMonitor must expose the admission labels and the
-`AssignQueueLabelsForPods` feature must be enabled for Pod labels to be
-available. The Distributed Workloads team should validate these labels in
-the target RHOAI release. If the admission metric is absent, the direct
-Kueue Pod labels remain supported; if both paths are absent, the rules
-degrade to the core metric.
+The kube-state-metrics Pod metric must be configured with a label allowlist
+that includes the Kueue Pod labels, for example
+`kueue.x-k8s.io/cluster-queue-name`,
+`kueue.x-k8s.io/local-queue-name`, and
+`kueue.x-k8s.io/queue-name`; otherwise those labels are not present in
+`kube_pod_labels`. Separately, the Kueue ServiceMonitor must scrape the
+admission and resource metrics, and Kueue's `AssignQueueLabelsForPods`
+feature must be enabled for Kueue to write the admission labels onto Pods.
+The Distributed Workloads team should validate these settings in the target
+RHOAI release. If the admission metric is absent, direct Kueue Pod labels
+remain supported; if both paths are absent, the rules degrade to the core
+metric.
 
 ### Cohort and workload dimensions
 
@@ -523,10 +529,15 @@ sum_over_time(
 ) * 15 / 3600
 ```
 
-For a tenant whose GPU workloads are all Kueue-attributed, summing this
-query over `cohort` equals the corresponding
+For a tenant whose GPU workloads are all Kueue-attributed and whose every
+allocation has a nonempty Cohort plus a matching positive
+`kueue_cluster_queue_resource_usage` series, summing this query over
+`cohort` equals the corresponding
 `accelerator_gpu_hours_allocated_by_namespace` total, subject to the
-recording-rule evaluation boundary.
+recording-rule evaluation boundary. Kueue attribution alone is not
+sufficient: allocations missing either Cohort metadata or the matching
+resource-usage series remain in the namespace total but are excluded from
+the cohort total.
 
 `accelerator_gpu_hours_allocated_by_namespace_workload_type` is a
 supplementary, not primary, dimension. It maps the supported
@@ -546,9 +557,12 @@ in this supplementary breakdown.
 `accelerator_gpu_hours_allocated_by_namespace_gpu_tier` is Shape 10. The
 `gpu_tier` label is the Kueue ResourceFlavor name (`flavor` in
 `kueue_cluster_queue_resource_usage`), for example
-`nvidia-a100-priority`. The ClusterQueue's Cohort remains available in the
-intermediate Kueue-enriched series and can be used to combine tiers across
-customer-defined Cohort groupings.
+`nvidia-a100-priority`. The final GPU-tier series does not retain Cohort or
+ClusterQueue labels; use
+`accelerator_gpu_hours_allocated_by_namespace_cohort` for Cohort totals, or
+join the ResourceFlavor and Cohort metadata by ClusterQueue before applying
+the final namespace/tier aggregation when a customer-defined Cohort
+breakdown of tiers is required.
 
 When LocalQueue resource metrics are available, the rule weights each
 LocalQueue's tenant allocation by that LocalQueue's share of resource usage
@@ -564,12 +578,16 @@ rather than emitting an invalid many-to-many join.
 the instantaneous excess in GPU units, not an already-integrated duration:
 
 ```promql
-max(
-  0,
+clamp_min(
   kueue_cluster_queue_resource_usage
-  - kueue_cluster_queue_nominal_quota
+    - kueue_cluster_queue_nominal_quota,
+  0
 )
 ```
+
+The subtraction and clamp are applied per ResourceFlavor before excess is
+summed by ClusterQueue, so an over-quota flavor is not canceled by an
+under-quota flavor in the same ClusterQueue.
 
 The rule applies that excess to each tenant according to the tenant's
 current allocated-GPU share of the ClusterQueue. This is necessary because

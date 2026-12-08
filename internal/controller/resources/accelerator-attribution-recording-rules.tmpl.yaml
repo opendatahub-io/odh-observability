@@ -375,9 +375,10 @@ spec:
               )
               or
               (
+                sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name)
+                (
                   (
-                    sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name)
-                    (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"})
+                    accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"}
                     and on (label_kueue_x_k8s_io_cluster_queue_name)
                     (
                       count by (label_kueue_x_k8s_io_cluster_queue_name)
@@ -386,9 +387,9 @@ spec:
                         (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"})
                       )
                       == 1
+                    )
                   )
-                  unless on (namespace, label_kueue_x_k8s_io_cluster_queue_name)
-                  sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name)
+                  unless on (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
                   (
                     accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"}
                     * on (namespace, label_kueue_x_k8s_io_local_queue_name) group_left
@@ -440,13 +441,17 @@ spec:
             *
             on (label_kueue_x_k8s_io_cluster_queue_name) group_left
             label_replace(
+              sum by (cluster_queue)
               (
-                sum by (cluster_queue)
-                (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
-                -
-                sum by (cluster_queue)
-                (kueue_cluster_queue_nominal_quota{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
-              ) > 0,
+                clamp_min(
+                  sum by (cluster_queue, cohort, flavor)
+                  (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                  -
+                  sum by (cluster_queue, cohort, flavor)
+                  (kueue_cluster_queue_nominal_quota{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"}),
+                  0
+                )
+              ),
               "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
             )
           labels:

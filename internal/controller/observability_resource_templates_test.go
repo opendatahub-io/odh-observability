@@ -354,7 +354,8 @@ func wantAttributionGroups() []attributionGroupSpec {
 					contains: []string{
 						"kueue_cluster_queue_resource_usage",
 						"kueue_cluster_queue_nominal_quota",
-						"> 0",
+						"clamp_min",
+						"sum by (cluster_queue, cohort, flavor)",
 					},
 					labels: map[string]string{"vendor": "nvidia"},
 				},
