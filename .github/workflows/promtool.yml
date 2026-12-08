@@ -1,0 +1,47 @@
+name: Prometheus Rule Tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Makefile'
+      - '.github/workflows/promtool.yml'
+      - '.github/actions/install-promtool/action.yml'
+      - 'internal/controller/promtool_harness_test.go'
+      - 'internal/controller/**/*.tmpl.yaml'
+      - 'internal/controller/model_resource_federation_promtool_test.go'
+      - 'internal/controller/perses_gpu_dashboard_test.go'
+      - 'internal/controller/testdata/**/*.test.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'Makefile'
+      - '.github/workflows/promtool.yml'
+      - '.github/actions/install-promtool/action.yml'
+      - 'internal/controller/promtool_harness_test.go'
+      - 'internal/controller/**/*.tmpl.yaml'
+      - 'internal/controller/model_resource_federation_promtool_test.go'
+      - 'internal/controller/perses_gpu_dashboard_test.go'
+      - 'internal/controller/testdata/**/*.test.yaml'
+
+permissions: {}
+
+jobs:
+  promtool:
+    name: Prometheus recording rules
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - uses: ./.github/actions/install-promtool
+
+      - name: Run recording-rule tests
+        run: make test-promtool
