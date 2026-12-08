@@ -69,6 +69,14 @@ tests:
         values: '1 1x20'
       - series: 'kube_pod_labels{namespace="other",pod="plain",label_app="x",odh_federation_source="model-resources"}'
         values: '1 1x20'
+      # Application and served-model labels are federated independently from
+      # Kueue labels; the recording rules join them only to GPU-attributed Pods.
+      - series: 'kube_pod_labels{namespace="team",pod="model",label_app_kubernetes_io_name="generic-model",label_rhoai_opendatahub_io_application="serving-application",label_serving_kserve_io_inferenceservice="llama",label_serving_kserve_io_llminferenceservice="fallback-that-must-not-win",odh_federation_source="model-resources"}'
+        values: '1 1x20'
+      - series: 'kube_pod_labels{namespace="other",pod="plain",label_rhoai_opendatahub_io_application="batch-application",label_serving_kserve_io_llminferenceservice="llama-llm",odh_federation_source="model-resources"}'
+        values: '1 1x20'
+      - series: 'kube_pod_labels{namespace="team",pod="stopped",label_app_kubernetes_io_name="batch-application",label_serving_kserve_io_inferenceservice="chat",odh_federation_source="model-resources"}'
+        values: '1 1x20'
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x20'
       - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-a",namespace="team",cluster_queue="cq-a",odh_federation_source="model-resources"}'
@@ -227,6 +235,28 @@ tests:
           - labels: 'accelerator_gpu_hours_allocated_by_namespace{namespace="team",vendor="nvidia"}'
             value: 2
           - labels: 'accelerator_gpu_hours_allocated_by_namespace{namespace="other",vendor="nvidia"}'
+            value: 1
+      # Shape 4: RHOAI application labels take precedence over the standard
+      # Kubernetes application label; the fallback handles stopped as well.
+      - expr: accelerator_gpu_hours_allocated_by_application
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="serving-application",namespace="team",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="batch-application",namespace="team",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="batch-application",namespace="other",vendor="nvidia"}'
+            value: 1
+      # Shape 5: standard KServe and LLMInferenceService labels normalize to
+      # separate served-model dimensions.
+      - expr: accelerator_gpu_hours_allocated_by_served_model
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_served_model{namespace="other",served_model="llama-llm",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_served_model{namespace="team",served_model="chat",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_served_model{namespace="team",served_model="llama",vendor="nvidia"}'
             value: 1
       # Tier 3: Shape 3 — cluster total: allocated devices only, so the free
       # device does not inflate it to the cluster's GPU capacity.

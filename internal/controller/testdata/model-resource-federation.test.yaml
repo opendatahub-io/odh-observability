@@ -41,6 +41,13 @@ tests:
         values: '1 1'
       - series: 'kube_pod_labels{namespace="team",pod="queue-model",label_kueue_x_k8s_io_queue_name="lq-a"}'
         values: '1 1'
+      # Application and KServe labels are selected by dedicated federation
+      # matchers. The app.kubernetes.io/name fallback is intentionally broad;
+      # the recording rule narrows billing output by joining to GPU Pods.
+      - series: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+        values: '1 1'
+      - series: 'kube_pod_labels{namespace="team",pod="llm-model",label_serving_kserve_io_llminferenceservice="llama-llm"}'
+        values: '1 1'
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true"}'
         values: '1 1'
       - series: 'kube_pod_owner{namespace="other",pod="irrelevant",owner_kind="ReplicaSet",owner_name="rs-1"}'
@@ -138,6 +145,26 @@ tests:
         eval_time: 30s
         exp_samples:
           - labels: 'kube_pod_labels{namespace="team",pod="queue-model",label_kueue_x_k8s_io_queue_name="lq-a"}'
+            value: 1
+      - expr: '@@POD_APP_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+            value: 1
+      - expr: '@@POD_RHOAI_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+            value: 1
+      - expr: '@@POD_KSERVE_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+            value: 1
+      - expr: '@@POD_LLM_KSERVE_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="llm-model",label_serving_kserve_io_llminferenceservice="llama-llm"}'
             value: 1
       # Pod ownership is federated cluster-wide; recording rules scope it.
       - expr: '@@POD_OWNER_MATCHER@@'
