@@ -163,19 +163,7 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 		return errors.New("no HTTPS-scraped nonreserved metric with expected namespace/node/component/job labels yet")
 	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "selected HTTPS PodMonitor must deliver nonreserved custom metrics with expected labels")
 
-	// The positive control proves this HTTPS scrape reached Prometheus. Raw
-	// DCGM inputs and their derived records must not bypass the provenance
-	// boundary, even when the monitor impersonates the job and source labels.
-	monitorViewer := tc.metricsViewerToken(t, "dcgm-https-monitor-viewer", tc.MonitoringNamespace)
-	recordQuery := fmt.Sprintf(`{__name__=~"DCGM_FI_.*|accelerator_.*",fixture_dcgm_https=%q}`, namespace)
-	for _, scope := range []struct{ token, namespace string }{
-		{viewerToken, namespace}, {monitorViewer, tc.MonitoringNamespace},
-	} {
-		status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, routeHost, scope.token, scope.namespace, recordQuery)
-		if err != nil || status != 200 || len(response.Data.Result) != 0 {
-			t.Fatalf("untrusted DCGM input or derived record in %s: HTTP %d results=%v error=%v", scope.namespace, status, response.Data.Result, err)
-		}
-	}
+	tc.awaitDCGMHTTPSRejection(t, rootCAs, namespace)
 
 	// Keep the CA trusted but break the certificate identity. Prometheus should
 	// expose up == 0 for this target, proving hostname verification is enforced.
@@ -229,6 +217,50 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 		WithCondition(jq.Match(`.spec.config.receivers.prometheus.config.scrape_configs | any(.[]; .job_name == "dcgm-exporter-accelerator-metrics" and .scheme == "http")`)),
 		WithCustomErrorMsg("omitting built-in DCGM setting must restore the default HTTP scrape"),
 	)
+}
+
+func (tc *MonitoringTestCtx) awaitDCGMHTTPSRejection(t *testing.T, rootCAs *x509.CertPool, namespace string) {
+	t.Helper()
+	// Observe both possible namespaces in one evaluation. Separate requests
+	// through the namespace proxy may reach differently warmed replicas.
+	// Grant this fixture viewer access to both namespaces and use the existing
+	// multi-namespace query lane, requiring its own control in every response.
+	viewerToken := tc.metricsViewerToken(t, "dcgm-https-viewer", tc.MonitoringNamespace)
+	thanosRoute, err := tc.fetchResource(t, gvk.Route, types.NamespacedName{Name: ThanosQuerierRouteName, Namespace: tc.MonitoringNamespace})
+	if err != nil {
+		t.Fatalf("read Thanos route: %v", err)
+	}
+	thanosHost, found, err := unstructured.NestedString(thanosRoute.Object, "spec", "host")
+	if err != nil || !found || thanosHost == "" {
+		t.Fatalf("read Thanos route host: found=%t error=%v", found, err)
+	}
+	recordQuery := fmt.Sprintf(`{__name__=~"external_DCGM_FI_DEV_GPU_UTIL|DCGM_FI_.*|accelerator_.*",fixture_dcgm_https=%q}`, namespace)
+	tc.g.Eventually(func() error {
+		probe, err := probeThanosRouteWithNamespaces(rootCAs, thanosHost, viewerToken, []string{namespace, tc.MonitoringNamespace}, recordQuery)
+		if err != nil {
+			return err
+		}
+		if probe.HTTPStatus != 200 || probe.PrometheusStatus != "success" {
+			return fmt.Errorf("DCGM rejection query failed: HTTP %d status=%s", probe.HTTPStatus, probe.PrometheusStatus)
+		}
+		return dcgmHTTPSRejectionError(probe.Labels, namespace)
+	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "DCGM rejection requires the fixture control in the same response")
+}
+
+// An empty response is not rejection evidence: the answering replica may not
+// have scraped this fixture. Accept only its control and no forbidden samples.
+func dcgmHTTPSRejectionError(series []map[string]string, namespace string) error {
+	control := false
+	for _, metric := range series {
+		if metric["__name__"] != "external_DCGM_FI_DEV_GPU_UTIL" || metric["fixture_dcgm_https"] != namespace || metric["namespace"] != namespace {
+			return fmt.Errorf("untrusted DCGM input, derived record, or unexpected control: %v", metric)
+		}
+		control = true
+	}
+	if !control {
+		return errors.New("DCGM rejection response has no fixture control")
+	}
+	return nil
 }
 
 type dcgmHTTPSFixtureCertificate struct {
