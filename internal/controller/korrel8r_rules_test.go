@@ -92,12 +92,25 @@ func TestKorrel8rRHOAIInferenceRulesRenderRepresentativeObjects(t *testing.T) {
 			fixture:  "testdata/korrel8r/httproute-without-backendrefs.json",
 		},
 		{
-			name:     "HTTPRoute reaches its InferencePool backends",
+			name:     "HTTPRoute with a v1alpha2 InferencePool backendRef reaches the v1 InferencePool",
 			ruleName: "HTTPRouteToInferencePool",
 			fixture:  "testdata/korrel8r/httproute.json",
 			want: []string{
 				`k8s:InferencePool.v1.inference.networking.k8s.io:{"namespace":"inference","name":"llama-pool"}`,
 			},
+		},
+		{
+			name:     "HTTPRoute with a v1 InferencePool backendRef reaches the v1 InferencePool",
+			ruleName: "HTTPRouteToInferencePool",
+			fixture:  "testdata/korrel8r/httproute-v1-inferencepool.json",
+			want: []string{
+				`k8s:InferencePool.v1.inference.networking.k8s.io:{"namespace":"inference","name":"llama-pool"}`,
+			},
+		},
+		{
+			name:     "HTTPRoute with an InferencePool backendRef in another group emits no pool query",
+			ruleName: "HTTPRouteToInferencePool",
+			fixture:  "testdata/korrel8r/httproute-unmatched-inferencepool-group.json",
 		},
 		{
 			name:     "InferencePool reaches selected serving pods",
