@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -57,6 +56,18 @@ func TestPromtoolExpressionCoverageRequiresDirectSelector(t *testing.T) {
 		{name: "leading and trailing whitespace", expr: `  accelerator_gpu_hours_allocated{namespace="team"}  `, metric: "accelerator_gpu_hours_allocated", expected: true},
 		{name: "nested metric", expr: "sum(accelerator_gpu_hours_allocated)", metric: "accelerator_gpu_hours_allocated", expected: false},
 		{name: "derived metric", expr: "accelerator_gpu_hours_allocated + 1", metric: "accelerator_gpu_hours_allocated", expected: false},
+		{
+			name:     "selector followed by another metric",
+			expr:     `accelerator_gpu_hours_allocated{namespace="team"} + other_metric`,
+			metric:   "accelerator_gpu_hours_allocated",
+			expected: false,
+		},
+		{
+			name:     "selector followed by another selected metric",
+			expr:     `accelerator_gpu_hours_allocated{namespace="team"} + other_metric{cluster="prod"}`,
+			metric:   "accelerator_gpu_hours_allocated",
+			expected: false,
+		},
 		{name: "range selector", expr: "accelerator_gpu_hours_allocated[5m]", metric: "accelerator_gpu_hours_allocated", expected: false},
 		{name: "metric name prefix", expr: "accelerator_gpu_hours_allocated_total", metric: "accelerator_gpu_hours_allocated", expected: false},
 	}
@@ -79,6 +90,25 @@ func TestPromtoolTemplateDiscovery(t *testing.T) {
 		{
 			name: "recording PrometheusRule",
 			template: `kind: PrometheusRule
+spec:
+  groups:
+    - rules:
+        - record: accelerator_gpu_hours_allocated`,
+			expected: true,
+		},
+		{
+			name: "double-quoted recording PrometheusRule with expr first",
+			template: `kind: "PrometheusRule"
+spec:
+  groups:
+    - rules:
+        - expr: accelerator_gpu_hours_allocated
+          record: accelerator_gpu_hours_allocated`,
+			expected: true,
+		},
+		{
+			name: "single-quoted recording PrometheusRule",
+			template: `kind: 'PrometheusRule'
 spec:
   groups:
     - rules:
@@ -286,10 +316,13 @@ func renderPromtoolRuleFixture(t *testing.T, spec promtoolRuleTestSpec) ([]byte,
 	return rules, recordingRules
 }
 
-var recordingRuleTemplatePattern = regexp.MustCompile(`(?m)^\s*-\s*record\s*:`)
+var (
+	prometheusRuleKindPattern    = regexp.MustCompile(`(?m)^\s*kind:\s*(?:"PrometheusRule"|'PrometheusRule'|PrometheusRule)\s*(?:#.*)?$`)
+	recordingRuleTemplatePattern = regexp.MustCompile(`(?m)^\s*(?:-\s*)?record\s*:`)
+)
 
 func isRecordingRuleTemplate(template []byte) bool {
-	return bytes.Contains(template, []byte("kind: PrometheusRule")) &&
+	return prometheusRuleKindPattern.Match(template) &&
 		recordingRuleTemplatePattern.Match(template)
 }
 
@@ -400,8 +433,36 @@ func promQLExpressionSelectsMetric(expression, metric string) bool {
 		return false
 	}
 	remainder := strings.TrimSpace(expression[len(metric):])
-	return remainder == "" ||
-		strings.HasPrefix(remainder, "{") && strings.HasSuffix(remainder, "}")
+	return remainder == "" || isSinglePromQLSelector(remainder)
+}
+
+func isSinglePromQLSelector(expression string) bool {
+	if !strings.HasPrefix(expression, "{") {
+		return false
+	}
+
+	inString := false
+	escaped := false
+	for index := 1; index < len(expression); index++ {
+		switch expression[index] {
+		case '\\':
+			if inString {
+				escaped = !escaped
+			}
+		case '"':
+			if !escaped {
+				inString = !inString
+			}
+			escaped = false
+		case '}':
+			if !inString {
+				return index == len(expression)-1
+			}
+		default:
+			escaped = false
+		}
+	}
+	return false
 }
 
 func isPromQLMetricCharacter(char byte) bool {

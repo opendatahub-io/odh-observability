@@ -21,9 +21,9 @@ external PromQL execution tests; the fixture coverage checks still run.
 
 The regular CI test job installs the same pinned `promtool` release. The
 dedicated Prometheus Rule Tests workflow also runs when a recording-rule
-template, its synthetic fixture, the harness, the shared installer, or the
-harness target changes. Both workflows use the shared installer at
-`.github/actions/install-promtool/action.yml`.
+template, its synthetic fixture, the harness, either workflow, or the harness
+target changes. Both workflows download and verify the pinned release before
+running their tests.
 
 ## Fixture ownership
 
