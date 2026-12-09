@@ -334,7 +334,9 @@ spec:
         # Shape 4: GPU-hours per application. Prefer the RHOAI application
         # label when both conventions are present; fall back to the standard
         # Kubernetes application name. Pods without either label are omitted
-        # from this shape rather than assigned to an arbitrary bucket.
+        # from this shape rather than assigned to an arbitrary bucket. If a
+        # selected convention has multiple distinct values for one Pod, omit
+        # that Pod until the stale value expires.
         - record: accelerator_gpu_hours_allocated_by_application
           expr: >-
             sum by (namespace, application)
@@ -342,23 +344,57 @@ spec:
               accelerator_gpu_hours_allocated
               * on (namespace, pod) group_left (application)
               (
-                max by (namespace, pod, application)
                 (
-                  label_replace(
-                    kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"},
-                    "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
+                  max by (namespace, pod, application)
+                  (
+                    label_replace(
+                      kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"},
+                      "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
+                    )
+                  )
+                  and on (namespace, pod)
+                  (
+                    count by (namespace, pod)
+                    (
+                      max by (namespace, pod, application)
+                      (
+                        label_replace(
+                          kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"},
+                          "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
+                        )
+                      )
+                    ) == 1
                   )
                 )
                 or
-                max by (namespace, pod, application)
                 (
-                  label_replace(
+                  max by (namespace, pod, application)
+                  (
+                    label_replace(
+                      (
+                        kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                        unless on (namespace, pod)
+                        kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                      ),
+                      "application", "$1", "label_app_kubernetes_io_name", "(.+)"
+                    )
+                  )
+                  and on (namespace, pod)
+                  (
+                    count by (namespace, pod)
                     (
-                      kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
-                      unless on (namespace, pod)
-                      kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
-                    ),
-                    "application", "$1", "label_app_kubernetes_io_name", "(.+)"
+                      max by (namespace, pod, application)
+                      (
+                        label_replace(
+                          (
+                            kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                            unless on (namespace, pod)
+                            kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                          ),
+                          "application", "$1", "label_app_kubernetes_io_name", "(.+)"
+                        )
+                      )
+                    ) == 1
                   )
                 )
               )

@@ -479,6 +479,26 @@ tests:
             value: 1
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_workload_type{namespace="typed",vendor="nvidia",workload_type="ray.io/v1/RayJob"}'
             value: 2
+  # Ambiguous application metadata is fail-closed for both application-label
+  # conventions. Do not choose arbitrarily while an old label series remains.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous-rhoai",pod="model",odh_dcgm_workload_namespace="ambiguous-rhoai",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-app-rhoai",gpu="0",hostname="gpu-node-5",node="gpu-node-5",odh_dcgm_source="verified"}'
+        values: '0 0 0'
+      - series: 'kube_pod_labels{namespace="ambiguous-rhoai",pod="model",label_rhoai_opendatahub_io_application="first",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous-rhoai",pod="model",label_rhoai_opendatahub_io_application="second",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous-fallback",pod="model",odh_dcgm_workload_namespace="ambiguous-fallback",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-app-fallback",gpu="0",hostname="gpu-node-6",node="gpu-node-6",odh_dcgm_source="verified"}'
+        values: '0 0 0'
+      - series: 'kube_pod_labels{namespace="ambiguous-fallback",pod="model",label_app_kubernetes_io_name="first",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous-fallback",pod="model",label_app_kubernetes_io_name="second",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_application
+        eval_time: 60s
+        exp_samples: []
   # Ambiguous metadata is fail-closed. A standard KServe label takes
   # precedence over an LLM label, but multiple standard values are not
   # resolved arbitrarily.
