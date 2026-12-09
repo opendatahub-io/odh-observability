@@ -89,6 +89,58 @@ spec:
 {{- if .ClusterName }}
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
+        # Memory and power inputs use the same trusted workload identity and
+        # device freshness guard as the allocation/utilization inputs. The
+        # explicit workload-label matchers keep free physical devices out of
+        # tenant resource accounting.
+        - record: accelerator_gpu_memory_allocated_bytes
+          expr: >-
+            max by (namespace, pod, modelName, UUID, gpu, hostname, node)
+            (((DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}
+            + DCGM_FI_DEV_FB_FREE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
+            and
+            (count_over_time(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
+            and
+            (count_over_time(DCGM_FI_DEV_FB_FREE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
+            and
+            (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
+            == on (UUID, gpu, hostname, node) group_left
+            max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})))) * 1024 * 1024)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: accelerator_gpu_memory_used_bytes
+          expr: >-
+            max by (namespace, pod, modelName, UUID, gpu, hostname, node)
+            ((DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}
+            and
+            (count_over_time(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
+            and
+            (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
+            == on (UUID, gpu, hostname, node) group_left
+            max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})))) * 1024 * 1024)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: accelerator_gpu_power_usage_watts
+          expr: >-
+            max by (namespace, pod, modelName, UUID, gpu, hostname, node)
+            (DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}
+            and
+            (count_over_time(DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
+            and
+            (timestamp(DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
+            == on (UUID, gpu, hostname, node) group_left
+            max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
     # Tier 2: attribution enrichment from kube-state-metrics, federated from
     # platform Prometheus into the metrics/federation pipeline. Both metadata
     # selectors require the odh_federation_source provenance marker: only the
@@ -103,10 +155,143 @@ spec:
     - name: rhoai.accelerator.attribution_enrichment
       interval: 15s
       rules:
-        # Kueue queue attribution. The federation matcher filters
-        # kube_pod_labels to Kueue-managed pods, bounding cardinality.
+        # Kueue metrics expose a stable LocalQueue-to-ClusterQueue map. The
+        # fair-sharing metric is preferred because it is emitted for active
+        # LocalQueues; the unadmitted metric is a compatibility fallback for
+        # installations where only that LocalQueue metric is enabled.
+        # A LocalQueue can briefly expose both its old and new ClusterQueue
+        # during recreation. Such an ambiguous mapping is discarded rather
+        # than passed to a group_left join, which would fail rule evaluation.
+        - record: accelerator_kueue_local_queue_cluster_queue
+          expr: >-
+            (
+              (
+                max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                (
+                  label_replace(
+                    label_replace(
+                      kueue_local_queue_admission_fair_sharing_usage{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                      "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                    ),
+                    "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                  )
+                )
+                and on (namespace, label_kueue_x_k8s_io_local_queue_name)
+                (
+                  count by (namespace, label_kueue_x_k8s_io_local_queue_name)
+                  (
+                    max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                    (
+                      label_replace(
+                        label_replace(
+                          kueue_local_queue_admission_fair_sharing_usage{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                          "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                        ),
+                        "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                      )
+                    )
+                  ) == 1
+                )
+              ) * 0
+            ) + 1
+            or
+            (
+              (
+                (
+                  max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                  (
+                    label_replace(
+                      label_replace(
+                        kueue_local_queue_unadmitted_workloads{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                        "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                      ),
+                      "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                    )
+                  )
+                  and on (namespace, label_kueue_x_k8s_io_local_queue_name)
+                  (
+                    count by (namespace, label_kueue_x_k8s_io_local_queue_name)
+                    (
+                      max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                      (
+                        label_replace(
+                          label_replace(
+                            kueue_local_queue_unadmitted_workloads{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                            "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                          ),
+                          "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                        )
+                      )
+                    ) == 1
+                  )
+                ) * 0
+              ) + 1
+              unless on (namespace, label_kueue_x_k8s_io_local_queue_name)
+              max by (namespace, label_kueue_x_k8s_io_local_queue_name)
+              (
+                label_replace(
+                  kueue_local_queue_admission_fair_sharing_usage{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                  "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                )
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+          # This is a metadata map, not a billable value.
+        - record: accelerator_kueue_pod_queue
+          expr: >-
+            max by (namespace, pod, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+            (
+              kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_cluster_queue_name=~".+"}
+              or
+              (
+                (
+                  (
+                    kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_local_queue_name=~".+"}
+                    * on (namespace, label_kueue_x_k8s_io_local_queue_name) group_left (label_kueue_x_k8s_io_cluster_queue_name)
+                    accelerator_kueue_local_queue_cluster_queue
+                  )
+                  or
+                  (
+                    (
+                      label_replace(
+                        kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_queue_name=~".+"},
+                        "label_kueue_x_k8s_io_local_queue_name", "$1", "label_kueue_x_k8s_io_queue_name", "(.+)"
+                      )
+                      * on (namespace, label_kueue_x_k8s_io_local_queue_name) group_left (label_kueue_x_k8s_io_cluster_queue_name)
+                      accelerator_kueue_local_queue_cluster_queue
+                    )
+                    unless on (namespace, pod)
+                    max by (namespace, pod)
+                    (
+                      kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_local_queue_name=~".+"}
+                    )
+                  )
+                )
+                unless on (namespace, pod)
+                max by (namespace, pod)
+                (
+                  kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_cluster_queue_name=~".+"}
+                )
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+          # Kueue queue attribution. The pod map first uses the admission
+          # labels written directly by Kueue and falls back to the
+          # queue-name -> LocalQueue -> ClusterQueue path. The final unless
+          # keeps non-Kueue pods in the core tenant shape.
         - record: accelerator_gpu_hours_allocated_kueue
-          expr: (accelerator_gpu_hours_allocated * on (namespace, pod) group_left (label_kueue_x_k8s_io_cluster_queue_name, label_kueue_x_k8s_io_local_queue_name) kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_cluster_queue_name=~".+"}) or (accelerator_gpu_hours_allocated unless on (namespace, pod) kube_pod_labels{odh_federation_source="model-resources", label_kueue_x_k8s_io_cluster_queue_name=~".+"})
+          expr: >-
+            (accelerator_gpu_hours_allocated
+            * on (namespace, pod) group_left (label_kueue_x_k8s_io_cluster_queue_name, label_kueue_x_k8s_io_local_queue_name)
+            accelerator_kueue_pod_queue)
+            or
+            (accelerator_gpu_hours_allocated unless on (namespace, pod) accelerator_kueue_pod_queue)
           labels:
             vendor: nvidia
 {{- if .ClusterName }}
@@ -114,9 +299,11 @@ spec:
 {{- end }}
         # Owner map scoped to GPU-attributed pods only, so kube_pod_owner
         # cardinality stays proportional to GPU workloads, not cluster size.
-        # Same provenance restriction as the Kueue join above.
+        # Same provenance restriction as the Kueue join above. max collapses
+        # duplicate reports of the same owner after report-only labels are
+        # removed by the aggregation.
         - record: accelerator_pod_owner
-          expr: sum by (namespace, pod, owner_kind, owner_name) (kube_pod_owner{odh_federation_source="model-resources"} and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
+          expr: max by (namespace, pod, owner_kind, owner_name) (kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
 {{- if .ClusterName }}
           labels:
             cluster: {{ printf "%q" .ClusterName }}
@@ -172,6 +359,246 @@ spec:
 {{- end }}
         - record: accelerator_gpu_hours_utilized_by_namespace
           expr: sum by (namespace) (accelerator_gpu_hours_utilized)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 9: GPU-hours by the ClusterQueue's Cohort. Resource usage is
+        # reduced to one cohort series per ClusterQueue before joining, so
+        # multiple ResourceFlavors do not duplicate a tenant's total. An
+        # ambiguous old/new Cohort transition is discarded rather than
+        # arbitrarily attributing usage or failing the group_left join.
+        - record: accelerator_gpu_hours_allocated_by_namespace_cohort
+          expr: >-
+            sum by (namespace, cohort)
+            (
+              sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"})
+              * on (label_kueue_x_k8s_io_cluster_queue_name) group_left (cohort)
+              label_replace(
+                (
+                  max by (cluster_queue, cohort)
+                  (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", cohort=~".+", replica_role!="follower"} > bool 0)
+                  and on (cluster_queue)
+                  (
+                    count by (cluster_queue)
+                    (
+                      max by (cluster_queue, cohort)
+                      (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", cohort=~".+", replica_role!="follower"} > bool 0)
+                    ) == 1
+                  )
+                ),
+                "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+              )
+            )
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 10: GPU-hours by ResourceFlavor. Prefer LocalQueue resource
+        # usage because it supplies a namespace-safe flavor distribution.
+        # ClusterQueue resource usage is a guarded fallback for queues with a
+        # single allocated namespace; an unguarded ClusterQueue-to-namespace
+        # cross join would be many-to-many when a queue serves multiple
+        # tenants.
+        - record: accelerator_gpu_hours_allocated_by_namespace_gpu_tier
+          expr: >-
+            sum by (namespace, gpu_tier)
+            (
+              (
+                sum by (namespace, label_kueue_x_k8s_io_local_queue_name)
+                (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_local_queue_name=~".+"})
+                * on (namespace, label_kueue_x_k8s_io_local_queue_name) group_right
+                label_replace(
+                  label_replace(
+                    (
+                      sum by (namespace, name, flavor)
+                      (kueue_local_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", flavor=~".+", replica_role!="follower"})
+                      /
+                      on (namespace, name) group_left
+                      sum by (namespace, name)
+                      (kueue_local_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                    ) > 0,
+                    "gpu_tier", "$1", "flavor", "(.+)"
+                  ),
+                  "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                )
+              )
+              or
+              (
+                sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name)
+                (
+                  (
+                    accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"}
+                    and on (label_kueue_x_k8s_io_cluster_queue_name)
+                    (
+                      count by (label_kueue_x_k8s_io_cluster_queue_name)
+                      (
+                        sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name)
+                        (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"})
+                      )
+                      == 1
+                    )
+                  )
+                  unless on (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                  (
+                    accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"}
+                    * on (namespace, label_kueue_x_k8s_io_local_queue_name) group_left
+                    label_replace(
+                      count by (namespace, name)
+                      (kueue_local_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"}),
+                      "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                    )
+                  )
+                )
+                * on (label_kueue_x_k8s_io_cluster_queue_name) group_right (namespace)
+                label_replace(
+                  label_replace(
+                    (
+                      sum by (cluster_queue, cohort, flavor)
+                      (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", flavor=~".+", replica_role!="follower"})
+                      /
+                      on (cluster_queue) group_left
+                      sum by (cluster_queue)
+                      (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                    ) > 0,
+                    "gpu_tier", "$1", "flavor", "(.+)"
+                  ),
+                  "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                )
+              )
+            )
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 11: instantaneous excess over nominal GPU quota. The tenant
+        # share of a ClusterQueue's current usage allocates the excess
+        # additively across tenants; sum_over_time(metric[range]) * 15 / 3600
+        # returns beyond-quota GPU-hours.
+        - record: accelerator_gpu_hours_beyond_quota_by_namespace
+          expr: >-
+            (
+              sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"})
+              /
+              on (label_kueue_x_k8s_io_cluster_queue_name) group_left
+              label_replace(
+                (
+                  sum by (cluster_queue)
+                  (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                  +
+                  (
+                    sum by (cluster_queue)
+                    (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                    == bool 0
+                  )
+                ),
+                "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+              )
+            )
+            *
+            on (label_kueue_x_k8s_io_cluster_queue_name) group_left
+            label_replace(
+              sum by (cluster_queue)
+              (
+                clamp_min(
+                  sum by (cluster_queue, cohort, flavor)
+                  (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                  -
+                  sum by (cluster_queue, cohort, flavor)
+                  (kueue_cluster_queue_nominal_quota{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"}),
+                  0
+                )
+              ),
+              "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+            )
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 12: active GPU time is the profiler-derived utilization rate.
+        # Idle time is computed per device only where both allocation and
+        # profiler data exist; a missing profiler series remains unknown rather
+        # than being reported as fully idle.
+        - record: accelerator_gpu_hours_active_by_namespace
+          expr: sum by (namespace) (accelerator_gpu_hours_utilized)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: accelerator_gpu_hours_idle_by_namespace
+          expr: >-
+            sum by (namespace) (clamp_min((accelerator_gpu_hours_allocated - on (namespace, pod, modelName, UUID, gpu, hostname, node) accelerator_gpu_hours_utilized), 0))
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 13: memory capacity (used + free) versus framebuffer used.
+        - record: accelerator_gpu_memory_allocated_bytes_by_namespace
+          expr: sum by (namespace) (accelerator_gpu_memory_allocated_bytes)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: accelerator_gpu_memory_used_bytes_by_namespace
+          expr: sum by (namespace) (accelerator_gpu_memory_used_bytes)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 14: power is an instantaneous rate. The watt-second series
+        # represents one 15s accounting tick and is summed over a range for
+        # energy, avoiding a hidden scrape-interval assumption in dashboards.
+        - record: accelerator_gpu_power_usage_watts_by_namespace
+          expr: sum by (namespace) (accelerator_gpu_power_usage_watts)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: accelerator_gpu_energy_watt_seconds_by_namespace
+          expr: accelerator_gpu_power_usage_watts_by_namespace * 15
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Supplementary GVK-style workload type dimension. kube_pod_owner
+        # exposes owner_kind rather than api_version, so the supported kinds
+        # are normalized to their canonical GVK strings here.
+        - record: accelerator_gpu_hours_allocated_by_namespace_workload_type
+          expr: >-
+            sum by (namespace, workload_type)
+            (
+              accelerator_gpu_hours_allocated
+              * on (namespace, pod) group_left (workload_type)
+              max by (namespace, pod, workload_type)
+              (
+                label_replace(accelerator_pod_owner{owner_kind="Job"}, "workload_type", "batch/v1/Job", "owner_kind", "(.+)")
+                or label_replace(accelerator_pod_owner{owner_kind="PyTorchJob"}, "workload_type", "kubeflow.org/v1/PyTorchJob", "owner_kind", "(.+)")
+                or label_replace(accelerator_pod_owner{owner_kind="TrainJob"}, "workload_type", "trainer.kubeflow.org/v1alpha1/TrainJob", "owner_kind", "(.+)")
+                or label_replace(accelerator_pod_owner{owner_kind="RayJob"}, "workload_type", "ray.io/v1/RayJob", "owner_kind", "(.+)")
+                or
+                (
+                  label_replace(accelerator_pod_owner{owner_kind="RayCluster"}, "workload_type", "ray.io/v1/RayJob", "owner_kind", "(.+)")
+                  * on (namespace, owner_name) group_left
+                  label_replace(
+                    max by (namespace, name)
+                    (
+                      kuberay_cluster_info{odh_federation_source="model-resources", owner_kind="RayJob"}
+                    ),
+                    "owner_name", "$1", "name", "(.+)"
+                  )
+                )
+              )
+            )
           labels:
             vendor: nvidia
 {{- if .ClusterName }}

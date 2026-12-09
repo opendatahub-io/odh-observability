@@ -17,8 +17,8 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(matchers) != 11 {
-		t.Fatalf("expected eleven federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
+	if err != nil || !found || len(matchers) != 15 {
+		t.Fatalf("expected fifteen federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
 	}
 	matcherWithPrefix := func(prefix string) string {
 		for _, matcher := range matchers {
@@ -38,6 +38,8 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 		"@@QUOTA_MATCHER@@", matcherWithPrefix(`{__name__="kube_resourcequota`),
 		"@@CONTAINER_LIMIT_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_limits`),
 		"@@POD_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels`),
+		"@@POD_LOCAL_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name`),
+		"@@POD_QUEUE_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name`),
 		"@@POD_OWNER_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_owner"`),
 		"@@REPLICASET_OWNER_MATCHER@@", matcherWithPrefix(`{__name__="kube_replicaset_owner"`),
 		"@@DEPLOYMENT_MATCHER@@", matcherWithPrefix(`{__name__=~"kube_deployment_`),
@@ -45,6 +47,8 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 		"@@POD_STATUS_MATCHER@@", matcherWithPrefix(`{__name__=~"kube_pod_status_`),
 		"@@POD_CONTAINER_STATUS_MATCHER@@", matcherWithPrefix(`{__name__=~"kube_pod_container_status_`),
 		"@@POD_START_TIME_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_start_time"`),
+		"@@KUBERAY_CLUSTER_INFO_MATCHER@@", matcherWithPrefix(`{__name__="kuberay_cluster_info`),
+		"@@KUEUE_METRICS_MATCHER@@", matcherWithPrefix(`{__name__=~"kueue_`),
 	)
 	path := filepath.Join(t.TempDir(), "test.yaml")
 	if err := os.WriteFile(path, []byte(replacer.Replace(string(testData))), 0o600); err != nil { // #nosec G703 -- path is under t.TempDir.

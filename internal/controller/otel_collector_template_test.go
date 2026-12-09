@@ -182,8 +182,8 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found {
-		t.Fatalf("federation job must publish its matchers: found=%t error=%v", found, err)
+	if err != nil || !found || len(params) != 15 {
+		t.Fatalf("federation job must have exactly fifteen metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
 	}
 	for _, want := range []string{
 		`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}`,
@@ -197,13 +197,20 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		`{__name__="kube_pod_owner"}`,
 		`{__name__="kube_replicaset_owner"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
+		`{__name__="kuberay_cluster_info", owner_kind="RayJob"}`,
+		`{__name__=~"kueue_cluster_queue_resource_usage|` +
+			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
+			`kueue_local_queue_resource_usage|` +
+			`kueue_local_queue_unadmitted_workloads"}`,
 	} {
 		if !slices.Contains(params, want) {
 			t.Errorf("federation job is missing matcher %q: %v", want, params)
 		}
 	}
-	if len(params) != 11 {
-		t.Errorf("federation job must federate exactly the curated model-resource and lifecycle families with attribution enabled: params=%v", params)
+	if len(params) != 15 {
+		t.Errorf("federation job must federate exactly the curated model-resource, lifecycle, and attribution families with attribution enabled: params=%v", params)
 	}
 
 	// The Kueue matcher is gated; lifecycle and ownership matchers are
@@ -223,6 +230,18 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	for _, want := range []string{`{__name__="kube_pod_owner"}`, `{__name__="kube_replicaset_owner"}`, `{__name__="kube_pod_start_time"}`} {
 		if !slices.Contains(disabledParams, want) {
 			t.Errorf("federation job must keep the lifecycle/ownership matcher %q with attribution disabled: %v", want, disabledParams)
+		}
+	}
+	for _, absent := range []string{
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
+		`{__name__=~"kueue_cluster_queue_resource_usage|` +
+			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
+			`kueue_local_queue_resource_usage|` +
+			`kueue_local_queue_unadmitted_workloads"}`,
+	} {
+		if slices.Contains(disabledParams, absent) {
+			t.Errorf("federation job must not pull attribution series with attribution disabled: %v", disabledParams)
 		}
 	}
 }
