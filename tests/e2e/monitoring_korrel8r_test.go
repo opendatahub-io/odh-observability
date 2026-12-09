@@ -45,6 +45,7 @@ func (tc *MonitoringTestCtx) runKorrel8rTests(t *testing.T) {
 
 		t.Run("reconciles a ready TLS query service", tc.ValidateKorrel8rResources)
 		t.Run("serves bounded authenticated API requests", tc.ValidateKorrel8rAPIContract)
+		t.Run("correlates a v1 InferencePool backendRef over a live graph", tc.ValidateKorrel8rInferencePoolGraph)
 	})
 }
 
