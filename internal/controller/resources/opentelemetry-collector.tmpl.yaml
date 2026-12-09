@@ -244,6 +244,7 @@ spec:
                   - '{__name__=~"kube_pod_status_(phase|ready|unschedulable|scheduled_time|unscheduled_time)"}'
                   - '{__name__=~"kube_pod_container_status_(restarts_total|waiting_reason|terminated_reason|last_terminated_reason)"}'
                   - '{__name__="kube_pod_start_time"}'
+                  - '{__name__="kube_pod_created"}'
                   - '{__name__="kube_pod_owner"}'
                   - '{__name__="kube_replicaset_owner"}'
                   # Kueue labels and queue metrics feed the gated GPU-hours

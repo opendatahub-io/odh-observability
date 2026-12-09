@@ -484,6 +484,10 @@ with federated `kube_pod_labels`:
    label is absent.
 3. Pods without either label are omitted from this shape; they remain present
    in the namespace, cluster, and other applicable shapes.
+4. When federation briefly exposes more than one UID for a reused Pod name,
+   only labels for the newest `kube_pod_created` UID are joined. Creation time
+   is used instead of `kube_pod_start_time` so a replacement cannot inherit
+   the old application during the interval before its start-time series arrives.
 
 Example:
 
