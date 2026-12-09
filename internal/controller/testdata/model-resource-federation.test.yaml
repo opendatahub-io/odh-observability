@@ -43,6 +43,38 @@ tests:
         values: '1 1'
       - series: 'kube_pod_owner{namespace="other",pod="irrelevant",owner_kind="ReplicaSet",owner_name="rs-1"}'
         values: '1 1'
+      # Curated lifecycle families; exact names only.
+      - series: 'kube_deployment_spec_replicas{namespace="team",deployment="model"}'
+        values: '2 2'
+      - series: 'kube_deployment_status_replicas_ready{namespace="team",deployment="model"}'
+        values: '1 1'
+      - series: 'kube_deployment_status_condition{namespace="team",deployment="model",condition="Available",status="true"}'
+        values: '1 1'
+      - series: 'kube_statefulset_replicas{namespace="team",statefulset="worker"}'
+        values: '3 3'
+      # Must not match the anchored StatefulSet matcher.
+      - series: 'kube_statefulset_status_replicas{namespace="team",statefulset="worker"}'
+        values: '3 3'
+      - series: 'kube_statefulset_status_current_revision{namespace="team",statefulset="worker",revision="worker-abc"}'
+        values: '1 1'
+      - series: 'kube_pod_status_phase{namespace="team",pod="model",phase="Pending"}'
+        values: '1 1'
+      - series: 'kube_pod_status_reason{namespace="team",pod="model",reason="Evicted"}'
+        values: '1 1'
+      - series: 'kube_pod_container_status_restarts_total{namespace="team",pod="model",container="inference"}'
+        values: '2 2'
+      - series: 'kube_pod_container_status_running{namespace="team",pod="model",container="inference"}'
+        values: '1 1'
+      - series: 'kube_pod_start_time{namespace="team",pod="model"}'
+        values: '100 100'
+      - series: 'kube_pod_status_unschedulable{namespace="team",pod="model"}'
+        values: '1 1'
+      - series: 'kube_pod_container_status_last_terminated_reason{namespace="team",pod="model",container="inference",reason="Error"}'
+        values: '1 1'
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-abc",owner_kind="Deployment",owner_name="model"}'
+        values: '1 1'
+      - series: 'kube_node_status_capacity{node="worker-1",resource="cpu",unit="core"}'
+        values: '8 8'
     promql_expr_test:
       - expr: '@@CPU_USAGE_MATCHER@@'
         eval_time: 30s
@@ -86,4 +118,41 @@ tests:
           - labels: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true"}'
             value: 1
           - labels: 'kube_pod_owner{namespace="other",pod="irrelevant",owner_kind="ReplicaSet",owner_name="rs-1"}'
+            value: 1
+      # Each lifecycle selector admits only its curated families.
+      - expr: '@@DEPLOYMENT_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_deployment_spec_replicas{namespace="team",deployment="model"}'
+            value: 2
+          - labels: 'kube_deployment_status_replicas_ready{namespace="team",deployment="model"}'
+            value: 1
+      - expr: '@@STATEFULSET_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_statefulset_replicas{namespace="team",statefulset="worker"}'
+            value: 3
+      - expr: '@@POD_STATUS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_status_phase{namespace="team",pod="model",phase="Pending"}'
+            value: 1
+          - labels: 'kube_pod_status_unschedulable{namespace="team",pod="model"}'
+            value: 1
+      - expr: '@@POD_CONTAINER_STATUS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_status_restarts_total{namespace="team",pod="model",container="inference"}'
+            value: 2
+          - labels: 'kube_pod_container_status_last_terminated_reason{namespace="team",pod="model",container="inference",reason="Error"}'
+            value: 1
+      - expr: '@@POD_START_TIME_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_start_time{namespace="team",pod="model"}'
+            value: 100
+      - expr: '@@REPLICASET_OWNER_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_replicaset_owner{namespace="team",replicaset="model-abc",owner_kind="Deployment",owner_name="model"}'
             value: 1

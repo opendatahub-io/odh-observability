@@ -182,39 +182,47 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(params) != 5 {
-		t.Fatalf("federation job must have exactly five metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
+	if err != nil || !found {
+		t.Fatalf("federation job must publish its matchers: found=%t error=%v", found, err)
 	}
 	for _, want := range []string{
 		`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}`,
 		`{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu", type=~"hard|used"}`,
 		`{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}`,
-		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
+		`{__name__=~"kube_deployment_(spec_replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
+		`{__name__=~"kube_statefulset_(replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
+		`{__name__=~"kube_pod_status_(phase|ready|unschedulable|scheduled_time|unscheduled_time)"}`,
+		`{__name__=~"kube_pod_container_status_(restarts_total|waiting_reason|terminated_reason|last_terminated_reason)"}`,
+		`{__name__="kube_pod_start_time"}`,
 		`{__name__="kube_pod_owner"}`,
+		`{__name__="kube_replicaset_owner"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
 	} {
 		if !slices.Contains(params, want) {
 			t.Errorf("federation job is missing matcher %q: %v", want, params)
 		}
 	}
+	if len(params) != 11 {
+		t.Errorf("federation job must federate exactly the curated model-resource and lifecycle families with attribution enabled: params=%v", params)
+	}
 
-	// The Kueue/pod-owner matchers feed recording rules gated on the
-	// attribution condition; with the built-in DCGM scrape disabled those
-	// rules do not exist, so federating the series is pure ingestion cost.
+	// The Kueue matcher is gated; lifecycle and ownership matchers are
+	// unconditional because those rules deploy whenever metrics storage exists.
 	disabled := renderCollectorTemplateWithDCGMScrapeEnabled(t, false)
 	disabledJob := renderedPrometheusScrapeJobsForReceiver(t, disabled, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	disabledParams, found, err := unstructured.NestedStringSlice(disabledJob, "params", "match[]")
 	if err != nil || !found {
 		t.Fatalf("federation job must keep its matchers with attribution disabled: found=%t error=%v", found, err)
 	}
-	if len(disabledParams) != 3 {
-		t.Fatalf("federation job must only keep the CPU/quota matchers with attribution disabled: params=%v", disabledParams)
+	if len(disabledParams) != 10 {
+		t.Fatalf("federation job must only drop the Kueue label matcher with attribution disabled: params=%v", disabledParams)
 	}
-	for _, absent := range []string{
-		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
-		`{__name__="kube_pod_owner"}`,
-	} {
-		if slices.Contains(disabledParams, absent) {
-			t.Errorf("federation job must not pull attribution series with attribution disabled: %v", disabledParams)
+	if slices.Contains(disabledParams, `{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`) {
+		t.Errorf("federation job must not pull Kueue attribution labels with attribution disabled: %v", disabledParams)
+	}
+	for _, want := range []string{`{__name__="kube_pod_owner"}`, `{__name__="kube_replicaset_owner"}`, `{__name__="kube_pod_start_time"}`} {
+		if !slices.Contains(disabledParams, want) {
+			t.Errorf("federation job must keep the lifecycle/ownership matcher %q with attribution disabled: %v", want, disabledParams)
 		}
 	}
 }

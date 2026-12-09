@@ -99,6 +99,7 @@ const (
 	OperatorPrometheusRulesTemplate                  = "monitoring/operator-prometheusrules.tmpl.yaml"
 	AcceleratorRecordingRulesTemplate                = "resources/accelerator-recording-rules.tmpl.yaml"
 	AcceleratorAttributionRulesTemplate              = "resources/accelerator-attribution-recording-rules.tmpl.yaml"
+	WorkloadLifecycleRulesTemplate                   = "resources/workload-lifecycle-recording-rules.tmpl.yaml"
 	UsageLogsOpenTelemetryCollectorTemplate          = "resources/usage-logs-opentelemetry-collector.tmpl.yaml"
 	UsageLogsOpenTelemetryCollectorRBACTemplate      = "resources/usage-logs-opentelemetry-collector-rbac.tmpl.yaml"
 	UsageLogsOpenTelemetryCollectorNPTemplate        = "resources/usage-logs-opentelemetry-collector-network-policy.tmpl.yaml"
@@ -214,6 +215,7 @@ func deployMonitoringStackWithQuerierAndRestrictions(
 		src(AlertmanagerRouteTemplate),
 		src(AcceleratorRecordingRulesTemplate),
 		src(AcceleratorAttributionRulesTemplate),
+		src(WorkloadLifecycleRulesTemplate),
 		src(PrometheusRouteTemplate),
 		src(PrometheusServiceOverrideTemplate),
 		src(PrometheusNetworkPolicyTemplate),

@@ -42,6 +42,15 @@ var recordingRulePromtoolTests = []promtoolRuleTestSpec{
 		},
 		fixture: "testdata/accelerator-attribution-rules.test.yaml",
 	},
+	{
+		name:     "workload lifecycle rules",
+		template: WorkloadLifecycleRulesTemplate,
+		renderData: map[string]any{
+			"ClusterName": "",
+			"Namespace":   testMonitoringNamespace,
+		},
+		fixture: "testdata/workload-lifecycle-rules.test.yaml",
+	},
 }
 
 func TestPromtoolExpressionCoverageRequiresDirectSelector(t *testing.T) {
