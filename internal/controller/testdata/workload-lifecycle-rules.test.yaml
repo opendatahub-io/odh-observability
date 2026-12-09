@@ -232,3 +232,33 @@ tests:
             value: 1
           - labels: 'workload_pod_workload{namespace="team",pod="worker-0",uid="new-uid",workload_kind="StatefulSet",workload="worker"}'
             value: 1
+  # Same-name ReplicaSet replacement: the federation exporter serves the last
+  # label set for up to 90s, so one replicaset reports both the stale and the
+  # current controller owner. The ambiguous replicaset is dropped from the
+  # owner map instead of failing the group_left join in workload_pod_workload.
+  - interval: 30s
+    input_series:
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-c-5ab",owner_kind="Deployment",owner_name="legacy-model-c",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-c-5ab",owner_kind="Deployment",owner_name="model-c",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_owner{namespace="team",pod="model-c-abc",owner_kind="ReplicaSet",owner_name="model-c-5ab",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      # An unambiguous replicaset in the same namespace still resolves.
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-d-7ef",owner_kind="Deployment",owner_name="model-d",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_owner{namespace="team",pod="model-d-abc",owner_kind="ReplicaSet",owner_name="model-d-7ef",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+    promql_expr_test:
+      # The ambiguous replicaset is absent; the unambiguous one is mapped.
+      - expr: workload_replicaset_owner
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_replicaset_owner{namespace="team",replicaset="model-d-7ef",owner_kind="Deployment",owner_name="model-d"}'
+            value: 1
+      # The ambiguous pod is omitted; the unambiguous pod still maps.
+      - expr: workload_pod_workload
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_workload{namespace="team",pod="model-d-abc",workload_kind="Deployment",workload="model-d"}'
+            value: 1
