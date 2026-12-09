@@ -45,12 +45,13 @@ const (
 // ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor proves the opt-out
 // leaves TargetAllocator monitor discovery active, a selected HTTPS PodMonitor
 // in a workload namespace can scrape a DCGM-shaped metric under its
-// namespace-scoped query label, forged attribution is not trusted, and a
-// hostname mismatch makes the scrape fail.
+// namespace-scoped query label using a nonreserved name, raw DCGM inputs
+// and derived accelerator records are rejected, forged attribution is not
+// trusted, and a hostname mismatch makes the scrape fail.
 // The Prometheus fixture's build-info metric is renamed to a canonical DCGM
-// name by the test-only monitor relabeling, so no GPU hardware or NVIDIA
-// exporter is required.
-func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor(t *testing.T) { //nolint:maintidx // Keep the TLS and spoofing checks in one fixture.
+// name by the test-only monitor relabeling; go_info supplies the nonreserved
+// positive control. No GPU hardware or NVIDIA exporter is required.
+func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
 	tc.setupMetrics(t)
@@ -136,7 +137,8 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 	routeHost := tc.fetchPrometheusRouteHost(t)
 	// MonitoringStack reserves `job` for its collector target; the source
 	// PodMonitor job label is preserved as `exported_job`.
-	metricQuery := fmt.Sprintf(`DCGM_FI_DEV_GPU_UTIL{namespace=%q,exported_job="rhoai-accelerator-metrics",component="nvidia-dcgm-exporter"}`, namespace)
+	metricQuery := fmt.Sprintf(`external_DCGM_FI_DEV_GPU_UTIL{namespace=%q,fixture_dcgm_https=%q,`+
+		`exported_job="rhoai-accelerator-metrics",component="nvidia-dcgm-exporter"}`, namespace, namespace)
 	tc.g.Eventually(func() error {
 		status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, routeHost, viewerToken, namespace, metricQuery)
 		if err != nil {
@@ -158,30 +160,10 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 				return nil
 			}
 		}
-		return errors.New("no HTTPS-scraped DCGM metric with expected namespace/node/component/job labels yet")
-	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "selected HTTPS PodMonitor must deliver DCGM-shaped metrics with expected labels")
+		return errors.New("no HTTPS-scraped nonreserved metric with expected namespace/node/component/job labels yet")
+	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "selected HTTPS PodMonitor must deliver nonreserved custom metrics with expected labels")
 
-	// The monitor impersonates the DCGM job/component and supplies a verified
-	// marker plus another workload's labels. Recording rules must retain the
-	// actual source namespace rather than promote those forged labels.
-	recordQuery := fmt.Sprintf(`accelerator_gpu_utilization{namespace=%q,exported_job="rhoai-accelerator-metrics",`+
-		`component="nvidia-dcgm-exporter",exported_namespace=%q,exported_pod=%q}`,
-		namespace, dcgmSpoofedNamespace, dcgmSpoofedPod)
-	tc.g.Eventually(func() error {
-		status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, routeHost, viewerToken, namespace, recordQuery)
-		if err != nil {
-			return err
-		}
-		if status != 200 || len(response.Data.Result) == 0 {
-			return fmt.Errorf("untrusted GPU recording rule not available under source namespace: HTTP %d results=%d", status, len(response.Data.Result))
-		}
-		for _, result := range response.Data.Result {
-			if result.Metric["namespace"] != namespace || result.Metric["pod"] == dcgmSpoofedPod || result.Metric["odh_dcgm_source"] != "" {
-				return fmt.Errorf("untrusted labels were promoted by the GPU recording rule: %v", result.Metric)
-			}
-		}
-		return nil
-	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "tenant monitor must not forge recorded GPU workload attribution")
+	tc.awaitDCGMHTTPSRejection(t, rootCAs, namespace)
 
 	// Keep the CA trusted but break the certificate identity. Prometheus should
 	// expose up == 0 for this target, proving hostname verification is enforced.
@@ -235,6 +217,50 @@ func (tc *MonitoringTestCtx) ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMon
 		WithCondition(jq.Match(`.spec.config.receivers.prometheus.config.scrape_configs | any(.[]; .job_name == "dcgm-exporter-accelerator-metrics" and .scheme == "http")`)),
 		WithCustomErrorMsg("omitting built-in DCGM setting must restore the default HTTP scrape"),
 	)
+}
+
+func (tc *MonitoringTestCtx) awaitDCGMHTTPSRejection(t *testing.T, rootCAs *x509.CertPool, namespace string) {
+	t.Helper()
+	// Observe both possible namespaces in one evaluation. Separate requests
+	// through the namespace proxy may reach differently warmed replicas.
+	// Grant this fixture viewer access to both namespaces and use the existing
+	// multi-namespace query lane, requiring its own control in every response.
+	viewerToken := tc.metricsViewerToken(t, "dcgm-https-viewer", tc.MonitoringNamespace)
+	thanosRoute, err := tc.fetchResource(t, gvk.Route, types.NamespacedName{Name: ThanosQuerierRouteName, Namespace: tc.MonitoringNamespace})
+	if err != nil {
+		t.Fatalf("read Thanos route: %v", err)
+	}
+	thanosHost, found, err := unstructured.NestedString(thanosRoute.Object, "spec", "host")
+	if err != nil || !found || thanosHost == "" {
+		t.Fatalf("read Thanos route host: found=%t error=%v", found, err)
+	}
+	recordQuery := fmt.Sprintf(`{__name__=~"external_DCGM_FI_DEV_GPU_UTIL|DCGM_FI_.*|accelerator_.*",fixture_dcgm_https=%q}`, namespace)
+	tc.g.Eventually(func() error {
+		probe, err := probeThanosRouteWithNamespaces(rootCAs, thanosHost, viewerToken, []string{namespace, tc.MonitoringNamespace}, recordQuery)
+		if err != nil {
+			return err
+		}
+		if probe.HTTPStatus != 200 || probe.PrometheusStatus != "success" {
+			return fmt.Errorf("DCGM rejection query failed: HTTP %d status=%s", probe.HTTPStatus, probe.PrometheusStatus)
+		}
+		return dcgmHTTPSRejectionError(probe.Labels, namespace)
+	}, 10*time.Minute, 15*time.Second).Should(Succeed(), "DCGM rejection requires the fixture control in the same response")
+}
+
+// An empty response is not rejection evidence: the answering replica may not
+// have scraped this fixture. Accept only its control and no forbidden samples.
+func dcgmHTTPSRejectionError(series []map[string]string, namespace string) error {
+	control := false
+	for _, metric := range series {
+		if metric["__name__"] != "external_DCGM_FI_DEV_GPU_UTIL" || metric["fixture_dcgm_https"] != namespace || metric["namespace"] != namespace {
+			return fmt.Errorf("untrusted DCGM input, derived record, or unexpected control: %v", metric)
+		}
+		control = true
+	}
+	if !control {
+		return errors.New("DCGM rejection response has no fixture control")
+	}
+	return nil
 }
 
 type dcgmHTTPSFixtureCertificate struct {
@@ -400,10 +426,18 @@ func dcgmHTTPSExporterPodMonitor(namespace, serverName string) *unstructured.Uns
 						"replacement":  "DCGM_FI_DEV_GPU_UTIL",
 					},
 					map[string]any{
+						"action":       "replace",
+						"sourceLabels": []any{"__name__"},
+						"regex":        "go_info",
+						"targetLabel":  "__name__",
+						"replacement":  "external_DCGM_FI_DEV_GPU_UTIL",
+					},
+					map[string]any{
 						"action":       "keep",
 						"sourceLabels": []any{"__name__"},
-						"regex":        dcgmHTTPSMetricFilter,
+						"regex":        dcgmHTTPSMetricFilter + "|external_DCGM_FI_DEV_GPU_UTIL",
 					},
+					map[string]any{"action": "replace", "targetLabel": "fixture_dcgm_https", "replacement": namespace},
 					map[string]any{"action": "replace", "targetLabel": "odh__dcgm__source", "replacement": "verified"},
 					map[string]any{"action": "replace", "targetLabel": "odh__dcgm__workload__namespace", "replacement": dcgmSpoofedNamespace},
 					map[string]any{"action": "replace", "targetLabel": "odh__dcgm__workload__pod", "replacement": dcgmSpoofedPod},

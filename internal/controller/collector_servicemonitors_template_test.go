@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -43,8 +44,8 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 		{sourceLabels: []string{"k8s_namespace_name"}, targetLabel: "namespace"},
 		{sourceLabels: []string{"k8s_pod_name"}, targetLabel: "pod"},
 	}
-	if len(relabels) != len(want)+4 {
-		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+4, len(relabels))
+	if len(relabels) != len(want)+10 {
+		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+10, len(relabels))
 	}
 	dropRule, ok := relabels[0].(map[string]any)
 	if !ok || dropRule["action"] != "drop" || dropRule["regex"] != "model-resources" || !containsString(dropRule["sourceLabels"], "odh_federation_source") {
@@ -73,12 +74,17 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 			t.Errorf("metricRelabelings[%d].action = %v, want unset or %q", i+2, action, "replace")
 		}
 	}
+	clearPod, ok := relabels[4].(map[string]any)
+	if !ok || clearPod["targetLabel"] != "pod" || clearPod["regex"] != "verified" || clearPod["replacement"] != "" ||
+		!containsString(clearPod["sourceLabels"], "odh_dcgm_source") {
+		t.Fatalf("verified DCGM samples must clear the collector pod before workload promotion: %v", relabels[4])
+	}
 	for i, target := range []string{"namespace", "pod"} {
-		rule, ok := relabels[i+4].(map[string]any)
+		rule, ok := relabels[i+5].(map[string]any)
 		if !ok || rule["targetLabel"] != target || rule["regex"] != `verified;([^;]+);([^;]+)` || rule["replacement"] != []string{"$1", "$2"}[i] ||
 			!containsString(rule["sourceLabels"], "odh_dcgm_source") || !containsString(rule["sourceLabels"], "odh_dcgm_workload_namespace") ||
 			!containsString(rule["sourceLabels"], "odh_dcgm_workload_pod") {
-			t.Errorf("trusted DCGM identity promotion rule %d is invalid: %v", i, relabels[i+4])
+			t.Errorf("trusted DCGM identity promotion rule %d is invalid: %v", i, relabels[i+5])
 		}
 	}
 
@@ -235,4 +241,48 @@ func reservedRecordingRuleNames(t *testing.T) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// Counter type suffix translation must not leave the canonical ECC rules empty.
+// Other metrics retain their names and the collector's normal suffix policy.
+func TestCollectorServiceMonitorRestoresCanonicalECCCounterNames(t *testing.T) {
+	resources := renderObservabilityTemplate(t, CollectorServiceMonitorsTemplate, map[string]any{
+		"Namespace": testMonitoringNamespace, "Metrics": true, "MetricsStorage": true,
+	})
+	endpoint := singleEndpoint(t, findRenderedResource(t, resources, "ServiceMonitor", "data-science-prometheus-monitor"))
+	rules, found, err := unstructured.NestedSlice(endpoint, "metricRelabelings")
+	if err != nil || !found {
+		t.Fatalf("missing metric relabel rules: %v", err)
+	}
+	rule, ok := rules[len(rules)-1].(map[string]any)
+	if !ok || rule["action"] != "replace" || rule["targetLabel"] != "__name__" ||
+		!reflect.DeepEqual(rule["sourceLabels"], []any{"__name__", "odh_dcgm_source"}) {
+		t.Fatalf("expected final metric-name normalization: %v", rule)
+	}
+	pattern, ok := rule["regex"].(string)
+	if !ok {
+		t.Fatalf("unexpected ECC regex: %v", rule["regex"])
+	}
+	replacement, ok := rule["replacement"].(string)
+	if !ok {
+		t.Fatalf("unexpected ECC replacement: %v", rule["replacement"])
+	}
+	re := regexp.MustCompile("^(?:" + pattern + ")$")
+	for _, tc := range []struct{ input, want string }{
+		{"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_total", "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL"},
+		{"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL_total", "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL"},
+		{"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL", "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL"},
+		{"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_UTIL"},
+		{"vllm:request_success_total", "vllm:request_success_total"},
+		{"other_counter_total", "other_counter_total"},
+	} {
+		input := tc.input + ";verified"
+		got := tc.input
+		if re.MatchString(input) {
+			got = re.ReplaceAllString(input, replacement)
+		}
+		if got != tc.want {
+			t.Errorf("metric normalization %q: got %q, want %q", tc.input, got, tc.want)
+		}
+	}
 }

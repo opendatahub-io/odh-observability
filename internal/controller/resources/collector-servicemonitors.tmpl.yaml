@@ -80,7 +80,7 @@ spec:
         # list against the rules templates so a new record cannot silently
         # reopen the hole.
         - sourceLabels: [__name__]
-          regex: accelerator_dcgm_scrape_availability|accelerator_dcgm_scrape_up|accelerator_gpu_clock_throttle_reason|accelerator_gpu_clock_throttle_reasons|accelerator_gpu_ecc_dbe_volatile_total|accelerator_gpu_ecc_sbe_volatile_total|accelerator_gpu_hours_allocated|accelerator_gpu_hours_allocated_by_cluster|accelerator_gpu_hours_allocated_by_device|accelerator_gpu_hours_allocated_by_model|accelerator_gpu_hours_allocated_by_namespace|accelerator_gpu_hours_allocated_by_namespace_queue|accelerator_gpu_hours_allocated_kueue|accelerator_gpu_hours_utilized|accelerator_gpu_hours_utilized_by_namespace|accelerator_gpu_utilization|accelerator_gpu_utilization_inference|accelerator_gpu_xid_errors|accelerator_memory_used_bytes|accelerator_pod_owner|accelerator_power_usage_watts|accelerator_temperature_celsius|accelerator_vllm_inference_identity|accelerator_vllm_inference_identity_count
+          regex: accelerator_dcgm_scrape_availability|accelerator_dcgm_scrape_up|accelerator_gpu_clock_throttle_reason|accelerator_gpu_clock_throttle_reasons|accelerator_gpu_ecc_dbe_errors_per_second|accelerator_gpu_ecc_dbe_volatile_total|accelerator_gpu_ecc_sbe_errors_per_second|accelerator_gpu_ecc_sbe_volatile_total|accelerator_gpu_hours_allocated|accelerator_gpu_hours_allocated_by_cluster|accelerator_gpu_hours_allocated_by_device|accelerator_gpu_hours_allocated_by_model|accelerator_gpu_hours_allocated_by_namespace|accelerator_gpu_hours_allocated_by_namespace_queue|accelerator_gpu_hours_allocated_kueue|accelerator_gpu_hours_utilized|accelerator_gpu_hours_utilized_by_namespace|accelerator_gpu_utilization|accelerator_gpu_utilization_inference|accelerator_gpu_xid_errors|accelerator_memory_used_bytes|accelerator_memory_used_bytes_inference|accelerator_pod_owner|accelerator_power_usage_watts|accelerator_power_usage_watts_inference|accelerator_temperature_celsius|accelerator_temperature_celsius_inference|accelerator_vllm_inference_identity|accelerator_vllm_inference_identity_count
           action: drop
         - sourceLabels: [k8s_namespace_name]
           regex: (.+)
@@ -88,6 +88,13 @@ spec:
         - sourceLabels: [k8s_pod_name]
           regex: (.+)
           targetLabel: pod
+        # Prometheus adds the collector target's pod label when the exporter
+        # has no workload pod. Clear it for verified DCGM samples before
+        # restoring only a complete, receiver-stamped workload identity.
+        - sourceLabels: [odh_dcgm_source]
+          regex: verified
+          targetLabel: pod
+          replacement: ''
         # Only the isolated built-in receiver can set these labels. Require
         # both workload identity fields before promoting either one.
         - sourceLabels: [odh_dcgm_source, odh_dcgm_workload_namespace, odh_dcgm_workload_pod]
@@ -98,6 +105,32 @@ spec:
           regex: 'verified;([^;]+);([^;]+)'
           targetLabel: pod
           replacement: '$2'
+        # Reserve raw DCGM names too: recording rules consume them directly.
+        # Overwrite any supplied temporary marker before checking provenance.
+        # Workload/OTLP pipelines strip odh_dcgm_source; only the isolated
+        # receiver can stamp verified. Incomplete trusted mappings still pass.
+        - sourceLabels: [__name__]
+          regex: 'DCGM_FI_.*'
+          targetLabel: __tmp_odh_unverified_dcgm
+          replacement: 'true'
+        - sourceLabels: [odh_dcgm_source]
+          regex: verified
+          targetLabel: __tmp_odh_unverified_dcgm
+          replacement: ''
+        - sourceLabels: [__tmp_odh_unverified_dcgm]
+          regex: 'true'
+          action: drop
+        - regex: __tmp_odh_unverified_dcgm
+          action: labeldrop
+        # OTel's Prometheus exporter appends lowercase _total to monotonic
+        # counters. DCGM already uses uppercase _TOTAL, which is not recognized
+        # as that suffix. Restore these two canonical names for the rules;
+        # do not disable suffix translation for unrelated workload counters.
+        - sourceLabels: [__name__, odh_dcgm_source]
+          regex: '(DCGM_FI_DEV_ECC_(SBE|DBE)_VOL_TOTAL)_total;verified'
+          targetLabel: __name__
+          replacement: '$1'
+          action: replace
   namespaceSelector:
     matchNames:
       - {{.Namespace}}
