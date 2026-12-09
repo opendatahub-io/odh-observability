@@ -1015,10 +1015,12 @@ workload.
 
 Use `/api/v1/query_range` for a bounded series of samples. The step must be at
 least 15 seconds for these recording rules. Use UTC timestamps and retain
-them with the export:
+them with the export. Billing windows use `(period_start, period_end]`: begin
+one query step after `period_start`, include `period_end`, and start each
+adjacent chunk one query step after the preceding chunk's end.
 
 ```bash
-export START="2026-12-08T00:00:00Z"
+export START="2026-12-08T00:00:15Z"
 export END="2026-12-09T00:00:00Z"
 export STEP="15s"
 export QUERY='accelerator_gpu_hours_allocated_by_namespace{namespace="team-a"}'
@@ -1031,15 +1033,25 @@ curl --fail-with-body --silent --show-error --get \
   --data-urlencode "start=${START}" \
   --data-urlencode "end=${END}" \
   --data-urlencode "step=${STEP}" \
+  --data-urlencode "partial_response=false" \
   --data-urlencode "max_source_resolution=0" \
   "${CURL_TLS_ARGS[@]}" \
   -H "Accept: application/json" \
   -H "Authorization: Bearer ${RHOAI_METRICS_BEARER_TOKEN}" \
   > tenant-gpu-hours-range.json
 
-jq -e '.status == "success" and .data.resultType == "matrix"' \
+jq -e '
+  .status == "success"
+  and .data.resultType == "matrix"
+  and ((.warnings // []) | length == 0)
+' \
   tenant-gpu-hours-range.json
 ```
+
+`partial_response=false` asks Thanos not to return incomplete results. The
+validation also rejects any response warnings; a successful matrix with a
+warning is not billable evidence. If the deployment cannot honor
+`partial_response=false`, stop and reconcile the warning before billing.
 
 Keep range requests bounded and chunk long billing periods, especially for
 Shape 7 device exports. A month of 15-second samples can exceed practical
@@ -1239,8 +1251,9 @@ deployed:
 2. Confirm a tenant-reader token can query Shape 2 through `/api/v1/query`
    with `namespace=` and cannot query another tenant.
 3. Run the `/api/v1/query_range` example with `step=15s`; validate
-   `status=success`, `resultType=matrix`, numeric values, and expected
-   attribution labels.
+   `status=success`, `resultType=matrix`, no response warnings, numeric values,
+   and expected attribution labels. Confirm `partial_response=false` was
+   included.
 4. Run one query for every expression in the export set above. An empty
    result is valid for a shape with no matching workload, but the API response
    must still be successful.

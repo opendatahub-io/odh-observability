@@ -98,6 +98,13 @@ def read_response(path):
     if not isinstance(document, dict) or document.get("status") != "success":
         raise ValueError(f"{path}: Prometheus response status is not success")
 
+    warnings = document.get("warnings") or []
+    if warnings:
+        warning_details = json.dumps(warnings, sort_keys=True)
+        raise ValueError(
+            f"{path}: Prometheus response contains warnings: {warning_details}"
+        )
+
     data = document.get("data")
     if not isinstance(data, dict) or data.get("resultType") != "matrix":
         raise ValueError(f"{path}: expected a query_range matrix response")

@@ -17,18 +17,15 @@ SPEC.loader.exec_module(MODULE)
 
 
 class JSONToBillingCSVTests(unittest.TestCase):
-    def write_response(self, directory, results, name="response.json"):
+    def write_response(self, directory, results, name="response.json", warnings=None):
         path = Path(directory) / name
-        path.write_text(
-            json.dumps(
-                {
-                    "status": "success",
-                    "data": {"resultType": "matrix", "result": results},
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        document = {
+            "status": "success",
+            "data": {"resultType": "matrix", "result": results},
+        }
+        if warnings is not None:
+            document["warnings"] = warnings
+        path.write_text(json.dumps(document) + "\n", encoding="utf-8")
         return path
 
     def result(self, metric, labels, values):
@@ -119,6 +116,25 @@ class JSONToBillingCSVTests(unittest.TestCase):
             )
 
             with self.assertRaisesRegex(ValueError, "unsupported metric"):
+                list(MODULE.rows([response], Decimal("15")))
+
+    def test_rejects_partial_response_warning_with_regular_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            response = self.write_response(
+                directory,
+                [
+                    self.result(
+                        "accelerator_gpu_hours_allocated_by_namespace",
+                        {"namespace": "team-a"},
+                        [(15, 1), (30, 1)],
+                    )
+                ],
+                warnings=["partial response: store gateway unavailable"],
+            )
+
+            with self.assertRaisesRegex(
+                ValueError, "warnings.*store gateway unavailable"
+            ):
                 list(MODULE.rows([response], Decimal("15")))
 
     def test_rejects_irregular_samples(self):
