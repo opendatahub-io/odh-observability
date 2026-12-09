@@ -417,6 +417,11 @@ These are Prometheus recording rules, not additional scrape inputs:
 - `accelerator_gpu_utilization_inference`
 - `accelerator_gpu_hours_allocated`
 - `accelerator_gpu_hours_utilized`
+- `accelerator_gpu_memory_allocated_bytes`
+- `accelerator_gpu_memory_used_bytes`
+- `accelerator_gpu_power_usage_watts`
+- `accelerator_kueue_local_queue_cluster_queue`
+- `accelerator_kueue_pod_queue`
 - `accelerator_gpu_hours_allocated_kueue`
 - `accelerator_pod_owner`
 - `accelerator_gpu_hours_allocated_by_namespace`
@@ -424,6 +429,16 @@ These are Prometheus recording rules, not additional scrape inputs:
 - `accelerator_gpu_hours_allocated_by_model`
 - `accelerator_gpu_hours_allocated_by_device`
 - `accelerator_gpu_hours_allocated_by_namespace_queue`
+- `accelerator_gpu_hours_allocated_by_namespace_cohort`
+- `accelerator_gpu_hours_allocated_by_namespace_gpu_tier`
+- `accelerator_gpu_hours_allocated_by_namespace_workload_type`
+- `accelerator_gpu_hours_beyond_quota_by_namespace`
+- `accelerator_gpu_hours_active_by_namespace`
+- `accelerator_gpu_hours_idle_by_namespace`
+- `accelerator_gpu_memory_allocated_bytes_by_namespace`
+- `accelerator_gpu_memory_used_bytes_by_namespace`
+- `accelerator_gpu_power_usage_watts_by_namespace`
+- `accelerator_gpu_energy_watt_seconds_by_namespace`
 - `accelerator_gpu_hours_utilized_by_namespace`
 - `accelerator_dcgm_scrape_up`
 - `accelerator_dcgm_scrape_availability`
@@ -442,6 +457,222 @@ explicit grouping. The attribution and billing outputs do not retain raw
 `group_left` join also retains the source GPU series provenance labels,
 including `odh_dcgm_source`, `odh_dcgm_workload_namespace`, and
 `odh_dcgm_workload_pod`.
+
+## Kueue attribution enrichment
+
+The attribution rule set adds a Kueue join without making Kueue a
+prerequisite for the core tenant metric. The join is evaluated every 15
+seconds and uses only federated series carrying the
+`odh_federation_source="model-resources"` provenance marker:
+
+1. `kube_pod_labels` supplies the Kueue admission labels on the Pod:
+   `label_kueue_x_k8s_io_cluster_queue_name` and
+   `label_kueue_x_k8s_io_local_queue_name`.
+2. If the Pod has only `label_kueue_x_k8s_io_queue_name`, the rules join that
+   LocalQueue name and namespace to
+   `kueue_local_queue_admission_fair_sharing_usage`, which carries the
+   LocalQueue `name`, namespace, and `cluster_queue`. The
+   `kueue_local_queue_unadmitted_workloads` metric is accepted as a fallback
+   mapping source. If a LocalQueue temporarily reports more than one
+   ClusterQueue, the mapping is treated as ambiguous and omitted until it
+   becomes unique; this prevents a many-to-many attribution join during
+   LocalQueue recreation.
+3. ClusterQueue resource metrics add `cohort` and `flavor` dimensions:
+   `kueue_cluster_queue_resource_usage` is selected for
+   `resource="nvidia.com/gpu"`. These resource-level metrics are optional in
+   Kueue and require Kueue's `enableClusterQueueResources` setting.
+
+The resulting `accelerator_gpu_hours_allocated_kueue` series retains the
+canonical Kueue label names and includes a queueless passthrough for Pods
+whose metadata cannot be mapped. Missing Kueue metrics therefore do not
+remove or zero the core `accelerator_gpu_hours_allocated` or
+`accelerator_gpu_hours_allocated_by_namespace` series.
+
+The platform Prometheus federation receiver collects the following Kueue and
+Kueue-related inputs only when accelerator attribution is enabled:
+
+```text
+kube_pod_labels{label_kueue_x_k8s_io_cluster_queue_name=~".+"}
+kube_pod_labels{label_kueue_x_k8s_io_local_queue_name=~".+"}
+kube_pod_labels{label_kueue_x_k8s_io_queue_name=~".+"}
+kube_pod_owner
+kuberay_cluster_info{owner_kind="RayJob"}
+kueue_cluster_queue_resource_usage
+kueue_cluster_queue_nominal_quota
+kueue_local_queue_admission_fair_sharing_usage
+kueue_local_queue_resource_usage
+kueue_local_queue_unadmitted_workloads
+```
+
+The kube-state-metrics Pod metric must be configured with a label allowlist
+that includes the Kueue Pod labels, for example
+`kueue.x-k8s.io/cluster-queue-name`,
+`kueue.x-k8s.io/local-queue-name`, and
+`kueue.x-k8s.io/queue-name`; otherwise those labels are not present in
+`kube_pod_labels`. Separately, the Kueue ServiceMonitor must scrape the
+admission and resource metrics, and Kueue's `AssignQueueLabelsForPods`
+feature must be enabled for Kueue to write the admission labels onto Pods.
+The Distributed Workloads team should validate these settings in the target
+RHOAI release. If the admission metric is absent, direct Kueue Pod labels
+remain supported; if both paths are absent, the rules degrade to the core
+metric.
+
+### Cohort and workload dimensions
+
+`accelerator_gpu_hours_allocated_by_namespace_cohort` is Shape 9. It carries
+`namespace` and `cohort`, and its values are instantaneous GPU-hours rates
+(allocated GPUs per hour). Query tenant totals over a range with the same
+15-second integration convention as the primary metric:
+
+```promql
+sum_over_time(
+  accelerator_gpu_hours_allocated_by_namespace_cohort{
+    namespace="team-a",
+    cohort="training-cohort",
+  }[1h]
+) * 15 / 3600
+```
+
+For a tenant whose GPU workloads are all Kueue-attributed and whose every
+allocation has a nonempty Cohort plus a matching positive
+`kueue_cluster_queue_resource_usage` series, summing this query over
+`cohort` equals the corresponding
+`accelerator_gpu_hours_allocated_by_namespace` total, subject to the
+recording-rule evaluation boundary. Kueue attribution alone is not
+sufficient: allocations missing either Cohort metadata or the matching
+resource-usage series remain in the namespace total but are excluded from
+the cohort total.
+
+`accelerator_gpu_hours_allocated_by_namespace_workload_type` is a
+supplementary, not primary, dimension. It maps the supported
+`kube_pod_owner.owner_kind` values to:
+
+- `Job` → `batch/v1/Job`
+- `PyTorchJob` → `kubeflow.org/v1/PyTorchJob`
+- `TrainJob` → `trainer.kubeflow.org/v1alpha1/TrainJob`
+- `RayJob` → `ray.io/v1/RayJob`
+
+KubeRay worker Pods are owned by a `RayCluster`, not directly by the
+`RayJob`. When the KubeRay operator exposes
+`kuberay_cluster_info{owner_kind="RayJob"}`, the rule follows the Pod's
+RayCluster owner name to that metric and assigns the worker GPU usage to
+`ray.io/v1/RayJob`. Standalone RayClusters and RayClusters selected by a
+RayJob are not included unless KubeRay reports that RayJob ownership.
+
+The owner map uses only `owner_is_controller="true"` and is scoped to
+GPU-attributed Pods. Pods without one of these owner kinds are not included
+in this supplementary breakdown. The KubeRay operator metric is optional;
+without it, direct RayJob-owned Pods remain attributed and RayCluster-owned
+worker Pods remain outside the workload-type breakdown.
+
+### ResourceFlavor tiers
+
+`accelerator_gpu_hours_allocated_by_namespace_gpu_tier` is Shape 10. The
+`gpu_tier` label is the Kueue ResourceFlavor name (`flavor` in
+`kueue_cluster_queue_resource_usage`), for example
+`nvidia-a100-priority`. The final GPU-tier series does not retain Cohort or
+ClusterQueue labels; use
+`accelerator_gpu_hours_allocated_by_namespace_cohort` for Cohort totals, or
+join the ResourceFlavor and Cohort metadata by ClusterQueue before applying
+the final namespace/tier aggregation when a customer-defined Cohort
+breakdown of tiers is required.
+
+When LocalQueue resource metrics are available, the rule weights each
+LocalQueue's tenant allocation by that LocalQueue's share of resource usage
+for each flavor. This keeps the sum of tiers additive even when multiple
+namespaces share a ClusterQueue. If LocalQueue resource metrics are absent,
+the ClusterQueue-level share is used only when a ClusterQueue has one
+allocated namespace; multi-tenant ClusterQueues omit the tier breakdown
+rather than emitting an invalid many-to-many join.
+
+### Beyond-quota GPU-hours
+
+`accelerator_gpu_hours_beyond_quota_by_namespace` is Shape 11. It records
+the instantaneous excess in GPU units, not an already-integrated duration:
+
+```promql
+clamp_min(
+  kueue_cluster_queue_resource_usage
+    - kueue_cluster_queue_nominal_quota,
+  0
+)
+```
+
+The subtraction and clamp are applied per ResourceFlavor before excess is
+summed by ClusterQueue, so an over-quota flavor is not canceled by an
+under-quota flavor in the same ClusterQueue.
+
+The rule applies that excess to each tenant according to the tenant's
+current allocated-GPU share of the ClusterQueue. This is necessary because
+Kueue quota metrics are ClusterQueue-scoped while GPU attribution is
+tenant-scoped. The output retains the
+`label_kueue_x_k8s_io_cluster_queue_name` label. For a ClusterQueue with
+six allocated GPUs and a nominal quota of four, one tenant owning all six
+gets a value of `2` at every evaluation interval:
+
+```promql
+sum_over_time(
+  accelerator_gpu_hours_beyond_quota_by_namespace{
+    namespace="team-a",
+    label_kueue_x_k8s_io_cluster_queue_name="training-cq",
+  }[1h]
+) * 15 / 3600
+```
+
+The result is approximately two beyond-quota GPU-hours for a one-hour
+interval, with the same ±15-second recording-rule boundary as the primary
+GPU-hours metric.
+
+When a tenant allocation is present while a ClusterQueue's current resource
+usage is zero, the rule emits a zero beyond-quota value rather than dividing
+by zero. Positive-usage shares retain the calculation above.
+
+### Active, idle, memory, power, and energy
+
+Shape 12 is represented by:
+
+- `accelerator_gpu_hours_active_by_namespace`: the
+  `DCGM_FI_PROF_GR_ENGINE_ACTIVE` occupancy rate aggregated by tenant;
+- `accelerator_gpu_hours_idle_by_namespace`: the per-device allocated rate
+  minus the matching profiler-derived active rate, clamped at zero and
+  aggregated by tenant; and
+- `accelerator_gpu_hours_utilized_by_namespace`: the existing utilization
+  name retained for compatibility.
+
+The DCGM profiling module must be enabled for active and idle values. If
+`DCGM_FI_PROF_GR_ENGINE_ACTIVE` is unavailable, the active/idle
+profiling-derived series are absent; allocation remains available. If
+profiling covers only some allocated GPUs, idle is reported only for the
+covered devices. Activity for uncovered devices remains unknown rather than
+being counted as idle.
+
+Shape 13 uses trusted, workload-attributed DCGM framebuffer metrics:
+
+- `accelerator_gpu_memory_allocated_bytes_by_namespace` is
+  `DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE`, converted from MiB to bytes;
+- `accelerator_gpu_memory_used_bytes_by_namespace` is
+  `DCGM_FI_DEV_FB_USED`, converted from MiB to bytes.
+
+Both metrics exclude free physical devices and untrusted DCGM series before
+the namespace aggregation.
+
+Shape 14 provides:
+
+- `accelerator_gpu_power_usage_watts_by_namespace`, an instantaneous power
+  rate; and
+- `accelerator_gpu_energy_watt_seconds_by_namespace`, the power rate
+  multiplied by the 15-second accounting tick.
+
+For an energy total, use `sum_over_time` over the watt-second series. Divide
+by `3,600` for watt-hours or by `3,600,000` for kilowatt-hours:
+
+```promql
+sum_over_time(
+  accelerator_gpu_energy_watt_seconds_by_namespace{
+    namespace="team-a",
+  }[1h]
+) / 3600000
+```
 
 RHAI-1948 adds the informational `DCGMExporterAvailable` Kubernetes condition;
 it does not add a DCGM scrape metric or a new collector keep-list entry. The
