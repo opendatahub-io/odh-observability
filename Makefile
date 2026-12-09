@@ -202,6 +202,20 @@ test-alerts: validate-prometheus-rules $(PROMETHEUS_ALERT_RULES) ## Run Promethe
 
 CLEANFILES += $(PROMETHEUS_ALERT_RULES)
 
+.PHONY: test-promtool
+test-promtool: ## Run rendered recording-rule promtool tests and fixture coverage checks.
+	@promtool="$${PROMTOOL:-promtool}"; \
+		command -v "$$promtool" >/dev/null || { \
+			echo "promtool is required for test-promtool; install Prometheus or set PROMTOOL"; \
+			exit 1; \
+		}; \
+		promtool_path="$$(command -v "$$promtool")"; \
+		if [[ "$$promtool_path" != /* ]]; then \
+			promtool_path="$$(cd "$$(dirname "$$promtool_path")" && pwd)/$$(basename "$$promtool_path")"; \
+		fi; \
+		PROMTOOL="$$promtool_path" go test ./internal/controller \
+			-run '^TestPromtool' -count=1
+
 ##@ Build
 
 .PHONY: build

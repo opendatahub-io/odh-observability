@@ -12,11 +12,8 @@ import (
 
 // Run the actual rendered federation selectors against representative series,
 // including separate quotas and labels which must not match.
-func TestModelResourceFederationSelectorsPromQL(t *testing.T) {
-	promtool, err := exec.LookPath("promtool")
-	if err != nil {
-		t.Skip("promtool is not installed")
-	}
+func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
+	promtool := resolvePromtool(t)
 	collector := renderCollectorTemplate(t)
 	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
