@@ -336,7 +336,10 @@ spec:
         # Kubernetes application name. Pods without either label are omitted
         # from this shape rather than assigned to an arbitrary bucket. If a
         # selected convention has multiple distinct values for one Pod, omit
-        # that Pod until the stale value expires.
+        # that Pod until the stale value expires. kube_pod_labels includes the
+        # Pod UID, so keep only labels for the newest Pod generation. This
+        # prevents a same-name replacement from inheriting stale metadata while
+        # the federation pipeline still exposes the old label series.
         - record: accelerator_gpu_hours_allocated_by_application
           expr: >-
             sum by (namespace, application)
@@ -348,7 +351,15 @@ spec:
                   max by (namespace, pod, application)
                   (
                     label_replace(
-                      kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"},
+                      (
+                        kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                        and on (namespace, pod, uid)
+                        (
+                          kube_pod_start_time{odh_federation_source="model-resources"}
+                          == on (namespace, pod) group_left
+                          max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                        )
+                      ),
                       "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
                     )
                   )
@@ -359,7 +370,15 @@ spec:
                       max by (namespace, pod, application)
                       (
                         label_replace(
-                          kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"},
+                          (
+                            kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                            and on (namespace, pod, uid)
+                            (
+                              kube_pod_start_time{odh_federation_source="model-resources"}
+                              == on (namespace, pod) group_left
+                              max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                            )
+                          ),
                           "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
                         )
                       )
@@ -372,9 +391,25 @@ spec:
                   (
                     label_replace(
                       (
-                        kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                        (
+                          kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                          and on (namespace, pod, uid)
+                          (
+                            kube_pod_start_time{odh_federation_source="model-resources"}
+                            == on (namespace, pod) group_left
+                            max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                          )
+                        )
                         unless on (namespace, pod)
-                        kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                        (
+                          kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                          and on (namespace, pod, uid)
+                          (
+                            kube_pod_start_time{odh_federation_source="model-resources"}
+                            == on (namespace, pod) group_left
+                            max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                          )
+                        )
                       ),
                       "application", "$1", "label_app_kubernetes_io_name", "(.+)"
                     )
@@ -387,9 +422,25 @@ spec:
                       (
                         label_replace(
                           (
-                            kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                            (
+                              kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                              and on (namespace, pod, uid)
+                              (
+                                kube_pod_start_time{odh_federation_source="model-resources"}
+                                == on (namespace, pod) group_left
+                                max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                              )
+                            )
                             unless on (namespace, pod)
-                            kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                            (
+                              kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                              and on (namespace, pod, uid)
+                              (
+                                kube_pod_start_time{odh_federation_source="model-resources"}
+                                == on (namespace, pod) group_left
+                                max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                              )
+                            )
                           ),
                           "application", "$1", "label_app_kubernetes_io_name", "(.+)"
                         )
@@ -412,6 +463,8 @@ spec:
         # label has multiple distinct values for one Pod, omit that Pod rather
         # than choose an arbitrary billing identity. Without a KServe label
         # the device remains in the generic tenant and GPU-family shapes only.
+        # Restrict metadata to the newest Pod UID so a same-name replacement
+        # cannot inherit stale model metadata from federation.
         - record: accelerator_gpu_hours_allocated_by_served_model
           expr: >-
             sum by (namespace, served_model)
@@ -423,7 +476,15 @@ spec:
                   max by (namespace, pod, served_model)
                   (
                     label_replace(
-                      kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"},
+                      (
+                        kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                        and on (namespace, pod, uid)
+                        (
+                          kube_pod_start_time{odh_federation_source="model-resources"}
+                          == on (namespace, pod) group_left
+                          max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                        )
+                      ),
                       "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
                     )
                   )
@@ -434,7 +495,15 @@ spec:
                       max by (namespace, pod, served_model)
                       (
                         label_replace(
-                          kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"},
+                          (
+                            kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                            and on (namespace, pod, uid)
+                            (
+                              kube_pod_start_time{odh_federation_source="model-resources"}
+                              == on (namespace, pod) group_left
+                              max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                            )
+                          ),
                           "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
                         )
                       )
@@ -447,7 +516,15 @@ spec:
                     max by (namespace, pod, served_model)
                     (
                       label_replace(
-                        kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"},
+                        (
+                          kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"}
+                          and on (namespace, pod, uid)
+                          (
+                            kube_pod_start_time{odh_federation_source="model-resources"}
+                            == on (namespace, pod) group_left
+                            max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                          )
+                        ),
                         "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
                       )
                     )
@@ -458,7 +535,15 @@ spec:
                         max by (namespace, pod, served_model)
                         (
                           label_replace(
-                            kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"},
+                            (
+                              kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"}
+                              and on (namespace, pod, uid)
+                              (
+                                kube_pod_start_time{odh_federation_source="model-resources"}
+                                == on (namespace, pod) group_left
+                                max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                              )
+                            ),
                             "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
                           )
                         )
@@ -468,7 +553,15 @@ spec:
                   unless on (namespace, pod)
                   max by (namespace, pod)
                   (
-                    kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                    (
+                      kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                      and on (namespace, pod, uid)
+                      (
+                        kube_pod_start_time{odh_federation_source="model-resources"}
+                        == on (namespace, pod) group_left
+                        max by (namespace, pod) (kube_pod_start_time{odh_federation_source="model-resources"})
+                      )
+                    )
                   )
                 )
               )
