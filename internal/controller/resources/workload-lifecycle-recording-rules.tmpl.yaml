@@ -144,8 +144,8 @@ spec:
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
     # Owner maps are separate so pods still report lifecycle signals without
-    # readable owners. owner_is_controller="true" keeps each map unique for the
-    # join below (Kubernetes allows one controller owner reference).
+    # readable owners. owner_is_controller="true" keeps pod owners unique for
+    # the join below (Kubernetes allows one controller owner reference).
     - name: rhoai.workload.ownership
       interval: 30s
       rules:
@@ -156,17 +156,24 @@ spec:
           labels:
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
-        # Deployment pods are owned by a ReplicaSet; resolve its owner.
+        # Deployment pods are owned by a ReplicaSet; resolve its owner. The
+        # federation exporter serves the last label set for up to 90s after a
+        # series disappears, so a same-name ReplicaSet replacement can expose
+        # two controller owners for one replicaset. Drop those replicasets
+        # instead of picking an owner arbitrarily: the join below then stays
+        # one-to-one instead of failing many-to-many and breaking the rule.
         - record: workload_replicaset_owner
           expr: >-
             max by (namespace, replicaset, owner_kind, owner_name) (kube_replicaset_owner{odh_federation_source="model-resources", owner_is_controller="true"})
+            unless on (namespace, replicaset) (count by (namespace, replicaset) (kube_replicaset_owner{odh_federation_source="model-resources", owner_is_controller="true"}) > 1)
 {{- if .ClusterName }}
           labels:
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
         # Canonical pod -> workload identity. ReplicaSet owners resolve through
         # workload_replicaset_owner; StatefulSet/Job/DaemonSet owners are direct.
-        # Missing owner data leaves the pod out rather than inventing a workload.
+        # Missing or ambiguous owner data leaves the pod out rather than
+        # inventing a workload.
         - record: workload_pod_workload
           expr: >-
             max by (namespace, pod, uid, workload_kind, workload) (label_replace(label_replace(label_replace(workload_pod_owner{owner_kind="ReplicaSet"}, "replicaset", "$1", "owner_name", "(.+)") * on (namespace, replicaset) group_left (owner_kind, owner_name) workload_replicaset_owner, "workload", "$1", "owner_name", "(.+)"), "workload_kind", "$1", "owner_kind", "(.+)"))
