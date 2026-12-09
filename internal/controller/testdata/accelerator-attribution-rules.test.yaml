@@ -455,6 +455,18 @@ tests:
         values: '0 0'
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
         values: '_ _ 0 0x3'
+      - series: 'DCGM_FI_DEV_FB_USED{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
+        values: '4 4'
+      - series: 'DCGM_FI_DEV_FB_FREE{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
+        values: '8 8'
+      - series: 'DCGM_FI_DEV_FB_USED{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
+        values: '_ _ 16 16x3'
+      - series: 'DCGM_FI_DEV_FB_FREE{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
+        values: '_ _ 16 16x3'
+      - series: 'DCGM_FI_DEV_POWER_USAGE{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
+        values: '40 40'
+      - series: 'DCGM_FI_DEV_POWER_USAGE{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
+        values: '_ _ 80 80x3'
       - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
         values: '0.25 0.25'
       - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="new",odh_dcgm_source="verified"}'
@@ -499,6 +511,24 @@ tests:
         exp_samples:
           - labels: '{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
             value: 8.25
+      # Memory and power must follow the newest workload assignment too. The
+      # old series remains visible through instant-query lookback at 60s, but
+      # its full workload identity must fail the outer freshness guards.
+      - expr: accelerator_gpu_memory_allocated_bytes{UUID="GPU-handoff"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'accelerator_gpu_memory_allocated_bytes{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+            value: 33554432
+      - expr: accelerator_gpu_memory_used_bytes{UUID="GPU-handoff"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'accelerator_gpu_memory_used_bytes{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+            value: 16777216
+      - expr: accelerator_gpu_power_usage_watts{UUID="GPU-handoff"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'accelerator_gpu_power_usage_watts{namespace="team",pod="new",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+            value: 80
       # Time-sliced sharers stay counted, and the per-device shape reflects
       # both assignments of the one device.
       - expr: accelerator_gpu_hours_allocated{UUID="GPU-slice"}
@@ -652,3 +682,46 @@ tests:
             value: 1.5
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-h100-priority",namespace="partial",vendor="nvidia"}'
             value: 0.5
+  # A zero-usage ClusterQueue must not turn a positive tenant allocation into
+  # NaN through division by zero while the Kueue resource metrics catch up.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="zero-usage",pod="job",modelName="A100",UUID="GPU-zero-usage",gpu="0",hostname="gpu-node-zero",node="gpu-node-zero",odh_dcgm_workload_namespace="zero-usage",odh_dcgm_workload_pod="job",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_labels{namespace="zero-usage",pod="job",label_kueue_x_k8s_io_cluster_queue_name="cq-zero",label_kueue_x_k8s_io_local_queue_name="lq-zero",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="zero-cohort",cluster_queue="cq-zero",flavor="nvidia-a100",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '0 0x8'
+      - series: 'kueue_cluster_queue_nominal_quota{cohort="zero-cohort",cluster_queue="cq-zero",flavor="nvidia-a100",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_beyond_quota_by_namespace{namespace="zero-usage"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_beyond_quota_by_namespace{label_kueue_x_k8s_io_cluster_queue_name="cq-zero",namespace="zero-usage",vendor="nvidia"}'
+            value: 0
+  # A LocalQueue recreated against a different ClusterQueue can leave two
+  # mapping series visible during the metric tail. The map must fail closed
+  # instead of making the later group_left join many-to-many.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="overlap",pod="job",modelName="A100",UUID="GPU-overlap",gpu="0",hostname="gpu-node-overlap",node="gpu-node-overlap",odh_dcgm_workload_namespace="overlap",odh_dcgm_workload_pod="job",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_labels{namespace="overlap",pod="job",label_kueue_x_k8s_io_local_queue_name="lq-overlap",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-overlap",namespace="overlap",cluster_queue="cq-old",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-overlap",namespace="overlap",cluster_queue="cq-new",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+    promql_expr_test:
+      - expr: accelerator_kueue_local_queue_cluster_queue{label_kueue_x_k8s_io_local_queue_name="lq-overlap"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_kueue_pod_queue{pod="job"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_gpu_hours_allocated_kueue{pod="job"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="overlap",pod="job",modelName="A100",UUID="GPU-overlap",gpu="0",hostname="gpu-node-overlap",node="gpu-node-overlap",vendor="nvidia"}'
+            value: 1

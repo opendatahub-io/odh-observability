@@ -473,7 +473,10 @@ seconds and uses only federated series carrying the
    `kueue_local_queue_admission_fair_sharing_usage`, which carries the
    LocalQueue `name`, namespace, and `cluster_queue`. The
    `kueue_local_queue_unadmitted_workloads` metric is accepted as a fallback
-   mapping source.
+   mapping source. If a LocalQueue temporarily reports more than one
+   ClusterQueue, the mapping is treated as ambiguous and omitted until it
+   becomes unique; this prevents a many-to-many attribution join during
+   LocalQueue recreation.
 3. ClusterQueue resource metrics add `cohort` and `flavor` dimensions:
    `kueue_cluster_queue_resource_usage` is selected for
    `resource="nvidia.com/gpu"`. These resource-level metrics are optional in
@@ -619,6 +622,10 @@ sum_over_time(
 The result is approximately two beyond-quota GPU-hours for a one-hour
 interval, with the same ±15-second recording-rule boundary as the primary
 GPU-hours metric.
+
+When a tenant allocation is present while a ClusterQueue's current resource
+usage is zero, the rule emits a zero beyond-quota value rather than dividing
+by zero. Positive-usage shares retain the calculation above.
 
 ### Active, idle, memory, power, and energy
 

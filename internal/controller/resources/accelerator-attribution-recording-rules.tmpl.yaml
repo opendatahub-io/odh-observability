@@ -98,11 +98,11 @@ spec:
             max by (namespace, pod, modelName, UUID, gpu, hostname, node)
             (((DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}
             + DCGM_FI_DEV_FB_FREE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
-            and on (UUID, gpu, hostname, node)
+            and
             (count_over_time(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
-            and on (UUID, gpu, hostname, node)
+            and
             (count_over_time(DCGM_FI_DEV_FB_FREE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
-            and on (UUID, gpu, hostname, node)
+            and
             (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
             == on (UUID, gpu, hostname, node) group_left
             max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})))) * 1024 * 1024)
@@ -115,9 +115,9 @@ spec:
           expr: >-
             max by (namespace, pod, modelName, UUID, gpu, hostname, node)
             ((DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}
-            and on (UUID, gpu, hostname, node)
+            and
             (count_over_time(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
-            and on (UUID, gpu, hostname, node)
+            and
             (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
             == on (UUID, gpu, hostname, node) group_left
             max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_FB_USED{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})))) * 1024 * 1024)
@@ -130,9 +130,9 @@ spec:
           expr: >-
             max by (namespace, pod, modelName, UUID, gpu, hostname, node)
             (DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}
-            and on (UUID, gpu, hostname, node)
+            and
             (count_over_time(DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0)
-            and on (UUID, gpu, hostname, node)
+            and
             (timestamp(DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""})
             == on (UUID, gpu, hostname, node) group_left
             max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_POWER_USAGE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))
@@ -159,34 +159,72 @@ spec:
         # fair-sharing metric is preferred because it is emitted for active
         # LocalQueues; the unadmitted metric is a compatibility fallback for
         # installations where only that LocalQueue metric is enabled.
+        # A LocalQueue can briefly expose both its old and new ClusterQueue
+        # during recreation. Such an ambiguous mapping is discarded rather
+        # than passed to a group_left join, which would fail rule evaluation.
         - record: accelerator_kueue_local_queue_cluster_queue
           expr: >-
-            (
-              max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
-              (
-                label_replace(
-                  label_replace(
-                    kueue_local_queue_admission_fair_sharing_usage{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
-                    "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
-                  ),
-                  "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
-                )
-              ) * 0
-            ) + 1
-            or
             (
               (
                 max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
                 (
                   label_replace(
                     label_replace(
-                      kueue_local_queue_unadmitted_workloads{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                      kueue_local_queue_admission_fair_sharing_usage{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
                       "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
                     ),
                     "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
                   )
                 )
-                * 0
+                and on (namespace, label_kueue_x_k8s_io_local_queue_name)
+                (
+                  count by (namespace, label_kueue_x_k8s_io_local_queue_name)
+                  (
+                    max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                    (
+                      label_replace(
+                        label_replace(
+                          kueue_local_queue_admission_fair_sharing_usage{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                          "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                        ),
+                        "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                      )
+                    )
+                  ) == 1
+                )
+              ) * 0
+            ) + 1
+            or
+            (
+              (
+                (
+                  max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                  (
+                    label_replace(
+                      label_replace(
+                        kueue_local_queue_unadmitted_workloads{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                        "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                      ),
+                      "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                    )
+                  )
+                  and on (namespace, label_kueue_x_k8s_io_local_queue_name)
+                  (
+                    count by (namespace, label_kueue_x_k8s_io_local_queue_name)
+                    (
+                      max by (namespace, label_kueue_x_k8s_io_local_queue_name, label_kueue_x_k8s_io_cluster_queue_name)
+                      (
+                        label_replace(
+                          label_replace(
+                            kueue_local_queue_unadmitted_workloads{odh_federation_source="model-resources", name=~".+", cluster_queue=~".+", replica_role!="follower"},
+                            "label_kueue_x_k8s_io_local_queue_name", "$1", "name", "(.+)"
+                          ),
+                          "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
+                        )
+                      )
+                    ) == 1
+                  )
+                ) * 0
               ) + 1
               unless on (namespace, label_kueue_x_k8s_io_local_queue_name)
               max by (namespace, label_kueue_x_k8s_io_local_queue_name)
@@ -433,8 +471,16 @@ spec:
               /
               on (label_kueue_x_k8s_io_cluster_queue_name) group_left
               label_replace(
-                sum by (cluster_queue)
-                (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"}),
+                (
+                  sum by (cluster_queue)
+                  (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                  +
+                  (
+                    sum by (cluster_queue)
+                    (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", replica_role!="follower"})
+                    == bool 0
+                  )
+                ),
                 "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
               )
             )
