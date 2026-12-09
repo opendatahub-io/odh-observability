@@ -1,19 +1,10 @@
 # GPU attribution metric catalog and Thanos export guide
 
-**Traceability:** [RHAI-49220](https://redhat.atlassian.net/browse/RHAI-49220)
-
 This document is the billing-facing catalog for the GPU attribution recording
 rules and the procedure for exporting them through the Data Science Thanos
 Querier API. The raw DCGM families, collection path, exporter prerequisites,
 and device-health metrics remain documented in
 [ACCELERATOR_METRICS.md](ACCELERATOR_METRICS.md).
-
-The catalog was reviewed against the recording-rule implementation in the
-companion changes:
-
-- [RHAI-49213 Kueue accelerator attribution, PR 208](https://github.com/opendatahub-io/odh-observability/pull/208)
-- [RHAI-49214 application and served-model attribution, PR 209](https://github.com/opendatahub-io/odh-observability/pull/209)
-- [RHAI-49215 Prometheus recording-rule validation, PR 210](https://github.com/opendatahub-io/odh-observability/pull/210)
 
 The formulas below describe the delivered companion implementation. A
 deployment must contain the corresponding recording-rule templates before a
