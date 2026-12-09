@@ -299,9 +299,11 @@ spec:
 {{- end }}
         # Owner map scoped to GPU-attributed pods only, so kube_pod_owner
         # cardinality stays proportional to GPU workloads, not cluster size.
-        # Same provenance restriction as the Kueue join above.
+        # Same provenance restriction as the Kueue join above. max collapses
+        # duplicate reports of the same owner after report-only labels are
+        # removed by the aggregation.
         - record: accelerator_pod_owner
-          expr: sum by (namespace, pod, owner_kind, owner_name) (kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
+          expr: max by (namespace, pod, owner_kind, owner_name) (kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
 {{- if .ClusterName }}
           labels:
             cluster: {{ printf "%q" .ClusterName }}
@@ -364,7 +366,9 @@ spec:
 {{- end }}
         # Shape 9: GPU-hours by the ClusterQueue's Cohort. Resource usage is
         # reduced to one cohort series per ClusterQueue before joining, so
-        # multiple ResourceFlavors do not duplicate a tenant's total.
+        # multiple ResourceFlavors do not duplicate a tenant's total. An
+        # ambiguous old/new Cohort transition is discarded rather than
+        # arbitrarily attributing usage or failing the group_left join.
         - record: accelerator_gpu_hours_allocated_by_namespace_cohort
           expr: >-
             sum by (namespace, cohort)
@@ -372,8 +376,18 @@ spec:
               sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name=~".+"})
               * on (label_kueue_x_k8s_io_cluster_queue_name) group_left (cohort)
               label_replace(
-                max by (cluster_queue, cohort)
-                (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", cohort=~".+", replica_role!="follower"} > bool 0),
+                (
+                  max by (cluster_queue, cohort)
+                  (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", cohort=~".+", replica_role!="follower"} > bool 0)
+                  and on (cluster_queue)
+                  (
+                    count by (cluster_queue)
+                    (
+                      max by (cluster_queue, cohort)
+                      (kueue_cluster_queue_resource_usage{odh_federation_source="model-resources", resource="nvidia.com/gpu", cohort=~".+", replica_role!="follower"} > bool 0)
+                    ) == 1
+                  )
+                ),
                 "label_kueue_x_k8s_io_cluster_queue_name", "$1", "cluster_queue", "(.+)"
               )
             )

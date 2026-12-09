@@ -290,7 +290,7 @@ func wantAttributionGroups() []attributionGroupSpec {
 				},
 				{
 					record: "accelerator_pod_owner",
-					expr: `sum by (namespace, pod, owner_kind, owner_name) ` +
+					expr: `max by (namespace, pod, owner_kind, owner_name) ` +
 						`(kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} ` +
 						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
 					noLabel: true,

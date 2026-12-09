@@ -420,6 +420,10 @@ tests:
         values: '1 1x8'
       - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x8'
+      # A second report of the same owner must not double-count the workload
+      # after report-only labels are removed by accelerator_pod_owner.
+      - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",odh_federation_source="model-resources",report="secondary"}'
+        values: '1 1x8'
       - series: 'kube_pod_owner{namespace="typed",pod="train",owner_kind="TrainJob",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x8'
       - series: 'kube_pod_owner{namespace="typed",pod="ray",owner_kind="RayJob",owner_name="ray",owner_is_controller="true",odh_federation_source="model-resources"}'
@@ -429,6 +433,11 @@ tests:
       - series: 'kuberay_cluster_info{name="ray-cluster",namespace="typed",owner_kind="RayJob",odh_federation_source="model-resources"}'
         values: '1 1x8'
     promql_expr_test:
+      - expr: accelerator_pod_owner{pod="pytorch"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch"}'
+            value: 1
       - expr: accelerator_gpu_hours_allocated_by_namespace_workload_type
         eval_time: 120s
         exp_samples:
@@ -724,4 +733,32 @@ tests:
         eval_time: 120s
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="overlap",pod="job",modelName="A100",UUID="GPU-overlap",gpu="0",hostname="gpu-node-overlap",node="gpu-node-overlap",vendor="nvidia"}'
+            value: 1
+  # A ClusterQueue can briefly expose resource usage in both its old and new
+  # Cohort during a transition. Shape 9 must discard that ambiguous mapping
+  # instead of failing many-to-many, without affecting another tenant.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="cohort-overlap",pod="job",modelName="A100",UUID="GPU-cohort-overlap",gpu="0",hostname="gpu-node-cohort-overlap",node="gpu-node-cohort-overlap",odh_dcgm_workload_namespace="cohort-overlap",odh_dcgm_workload_pod="job",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_labels{namespace="cohort-overlap",pod="job",label_kueue_x_k8s_io_cluster_queue_name="cq-cohort-overlap",label_kueue_x_k8s_io_local_queue_name="lq-cohort-overlap",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="old-cohort",cluster_queue="cq-cohort-overlap",flavor="nvidia-a100",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="new-cohort",cluster_queue="cq-cohort-overlap",flavor="nvidia-h100",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '2 2x8'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="cohort-healthy",pod="job",modelName="A100",UUID="GPU-cohort-healthy",gpu="0",hostname="gpu-node-cohort-healthy",node="gpu-node-cohort-healthy",odh_dcgm_workload_namespace="cohort-healthy",odh_dcgm_workload_pod="job",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_labels{namespace="cohort-healthy",pod="job",label_kueue_x_k8s_io_cluster_queue_name="cq-cohort-healthy",label_kueue_x_k8s_io_local_queue_name="lq-cohort-healthy",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="stable-cohort",cluster_queue="cq-cohort-healthy",flavor="nvidia-a100",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_namespace_cohort{namespace="cohort-overlap"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_gpu_hours_allocated_by_namespace_cohort{namespace="cohort-healthy"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace_cohort{cohort="stable-cohort",namespace="cohort-healthy",vendor="nvidia"}'
             value: 1
