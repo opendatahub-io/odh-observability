@@ -157,17 +157,7 @@ func (tc *MonitoringTestCtx) ValidateAcceleratorGPUHoursRecording(t *testing.T) 
 		"DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace=%q,pod=\"monitor-control\",modelName=\"E2E-MONITOR-GPU\",UUID=%q,gpu=\"2\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 0.5\n",
 		namespace, gpu, freeGPU, tc.MonitoringNamespace, monitorGPU,
 		namespace, gpu, freeGPU, tc.MonitoringNamespace, monitorGPU)
-	failureData := fmt.Sprintf(
-		"# TYPE DCGM_FI_DEV_XID_ERRORS gauge\n"+
-			"DCGM_FI_DEV_XID_ERRORS{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 79\n"+
-			"# TYPE DCGM_FI_DEV_ECC_SBE_VOL_TOTAL counter\n"+
-			"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 3\n"+
-			"# TYPE DCGM_FI_DEV_ECC_DBE_VOL_TOTAL counter\n"+
-			"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 5\n"+
-			"# TYPE DCGM_FI_DEV_CLOCK_THROTTLE_REASONS gauge\n"+
-			"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 38\n",
-		namespace, gpu, namespace, gpu, namespace, gpu, namespace, gpu)
-	data += failureData
+	data += dcgmFailureMetricsExposition(namespace, gpu)
 	exporter := "nvidia-dcgm-exporter-e2e-" + id
 	tc.dcgmFixtureExporter(t, exporter, data, "", namespace)
 
