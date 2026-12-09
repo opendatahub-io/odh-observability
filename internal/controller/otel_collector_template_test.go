@@ -182,13 +182,16 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(params) != 19 {
-		t.Fatalf("federation job must have exactly nineteen metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
+	if err != nil || !found || len(params) != 18 {
+		t.Fatalf("federation job must have exactly eighteen metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
 	}
-	for _, want := range []string{
+	expectedMatchers := []string{
 		`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}`,
-		`{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu", type=~"hard|used"}`,
+		`{__name__="node_namespace_pod_container:container_memory_working_set_bytes"}`,
+		`{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}`,
 		`{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}`,
+		`{__name__="kube_pod_container_resource_requests", resource="memory", unit="byte"}`,
+		`{__name__="kube_pod_container_resource_limits", resource="memory", unit="byte"}`,
 		`{__name__=~"kube_deployment_(spec_replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
 		`{__name__=~"kube_statefulset_(replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
 		`{__name__=~"kube_pod_status_(phase|ready|unschedulable|scheduled_time|unscheduled_time)"}`,
@@ -199,22 +202,22 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
-		`{__name__="kube_pod_labels", label_app_kubernetes_io_name=~".+"}`,
-		`{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application=~".+"}`,
-		`{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice=~".+"}`,
-		`{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice=~".+"}`,
 		`{__name__="kuberay_cluster_info", owner_kind="RayJob"}`,
 		`{__name__=~"kueue_cluster_queue_resource_usage|` +
 			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
 			`kueue_local_queue_resource_usage|` +
 			`kueue_local_queue_unadmitted_workloads"}`,
-	} {
+	}
+	for _, want := range expectedMatchers {
 		if !slices.Contains(params, want) {
 			t.Errorf("federation job is missing matcher %q: %v", want, params)
 		}
 	}
-	if len(params) != 19 {
-		t.Errorf("federation job must federate exactly the curated model-resource, lifecycle, and attribution families with attribution enabled: params=%v", params)
+	if len(params) != len(expectedMatchers) {
+		t.Errorf(
+			"federation job must federate exactly the curated model-resource, lifecycle, and attribution families with attribution enabled: got %d matchers, want %d: %v",
+			len(params), len(expectedMatchers), params,
+		)
 	}
 
 	// The Kueue matcher is gated; lifecycle and ownership matchers are
@@ -225,8 +228,11 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("federation job must keep its matchers with attribution disabled: found=%t error=%v", found, err)
 	}
-	if len(disabledParams) != 10 {
-		t.Fatalf("federation job must only drop the Kueue label matcher with attribution disabled: params=%v", disabledParams)
+	if len(disabledParams) != len(expectedMatchers)-5 {
+		t.Fatalf(
+			"federation job must drop the five gated attribution matchers with attribution disabled: got %d matchers, want %d: %v",
+			len(disabledParams), len(expectedMatchers)-5, disabledParams,
+		)
 	}
 	if slices.Contains(disabledParams, `{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`) {
 		t.Errorf("federation job must not pull Kueue attribution labels with attribution disabled: %v", disabledParams)
@@ -239,10 +245,6 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	for _, absent := range []string{
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
-		`{__name__="kube_pod_labels", label_app_kubernetes_io_name=~".+"}`,
-		`{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application=~".+"}`,
-		`{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice=~".+"}`,
-		`{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice=~".+"}`,
 		`{__name__=~"kueue_cluster_queue_resource_usage|` +
 			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
 			`kueue_local_queue_resource_usage|` +

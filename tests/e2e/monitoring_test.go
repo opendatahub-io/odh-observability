@@ -2754,7 +2754,7 @@ func (tc *MonitoringTestCtx) runNetworkingTests(t *testing.T) {
 		t.Run("Prometheus secure proxy authentication", tc.ValidatePrometheusSecureProxyAuthentication)
 		t.Run("Monitoring proxy TLS profile rollout", tc.ValidateMonitoringProxyTLSProfileRollout)
 		t.Run("Tenant workload metrics namespace restriction", tc.ValidateTenantWorkloadMetricsNamespaceRestriction)
-		t.Run("Model CPU resource federation", tc.ValidateModelResourceFederation)
+		t.Run("Model CPU and memory resource federation", tc.ValidateModelResourceFederation)
 		t.Run("Workload lifecycle and scheduling signals", tc.ValidateWorkloadLifecycleSignals)
 		t.Run("Trusted DCGM workload attribution", tc.ValidateTrustedDCGMAttribution)
 		t.Run("Trusted DCGM HTTPS workload attribution", tc.ValidateTrustedDCGMTLSAttribution)
