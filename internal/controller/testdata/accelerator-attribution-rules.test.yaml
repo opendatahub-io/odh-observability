@@ -140,6 +140,21 @@ tests:
             value: 0.5
       # Advanced DCGM attribution: free devices and untrusted samples are
       # excluded before memory/power are aggregated for the tenant.
+      - expr: accelerator_gpu_memory_allocated_bytes
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_memory_allocated_bytes{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+            value: 16777216
+      - expr: accelerator_gpu_memory_used_bytes
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_memory_used_bytes{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+            value: 4194304
+      - expr: accelerator_gpu_power_usage_watts
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_power_usage_watts{namespace="team",pod="model",modelName="A100-SXM4-40GB",UUID="GPU-aaa",gpu="0",hostname="gpu-node-1",node="gpu-node-1",vendor="nvidia"}'
+            value: 80
       - expr: accelerator_gpu_memory_allocated_bytes_by_namespace
         eval_time: 120s
         exp_samples:
