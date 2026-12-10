@@ -134,7 +134,7 @@ spec:
       app.kubernetes.io/part-of: opentelemetry
 {{- end }}
 ---
-# Scrape federated CPU/quota metrics from exactly one collector replica.
+# Scrape federated CPU/memory/quota metrics from exactly one collector replica.
 # The source labels already contain the workload namespace/pod and quota
 # identity; do not apply the workload identity promotion rules above.
 {{- if and .Metrics .MetricsStorage }}

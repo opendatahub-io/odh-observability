@@ -5,6 +5,8 @@ tests:
     input_series:
       - series: 'node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate{namespace="team",pod="model",container="inference"}'
         values: '0.5 0.5'
+      - series: 'node_namespace_pod_container:container_memory_working_set_bytes{cluster="cluster-a",node="worker-1",namespace="team",pod="model",container="inference"}'
+        values: '100 100'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="hard"}'
         values: '8 8'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="used"}'
@@ -17,11 +19,23 @@ tests:
         values: '12 12'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="used"}'
         values: '3 3'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="hard"}'
+        values: '1024 1024'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="used"}'
+        values: '64 64'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-c",resource="requests.cpu",type="hard"}'
         values: '6 6'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="hard"}'
         values: '100 100'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="used"}'
+        values: '60 60'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="hard"}'
+        values: '200 200'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="used"}'
+        values: '120 120'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requestsXcpu",type="hard"}'
+        values: '100 100'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limitsXmemory",type="hard"}'
         values: '100 100'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="cpu",type="other"}'
         values: '100 100'
@@ -29,10 +43,24 @@ tests:
         values: '2 2'
       - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="sidecar",resource="cpu",unit="core"}'
         values: '1 1'
+      - series: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+        values: '0.5 0.5'
       - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="byte"}'
+        values: '100 100'
+      - series: 'kube_pod_container_resource_requests{cluster="cluster-a",namespace="team",pod="model",container="inference",node="worker-1",uid="pod-1",resource="memory",unit="byte"}'
+        values: '64 64'
+      - series: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="memory",unit="wrong"}'
         values: '100 100'
       - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="cpu",unit="wrong"}'
         values: '100 100'
+      - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="wrong"}'
+        values: '100 100'
+      # Init-container resource families are intentionally not part of the
+      # regular-container contract and must not be admitted by its selectors.
+      - series: 'kube_pod_init_container_resource_requests{namespace="team",pod="model",container="init",resource="memory",unit="byte"}'
+        values: '64 64'
+      - series: 'kube_pod_init_container_resource_limits{namespace="team",pod="model",container="init",resource="memory",unit="byte"}'
+        values: '128 128'
       # Kueue-managed pod labels: selected for the GPU-hours attribution join.
       - series: 'kube_pod_labels{namespace="team",pod="model",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a"}'
         values: '1 1'
@@ -108,6 +136,11 @@ tests:
         exp_samples:
           - labels: 'node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate{namespace="team",pod="model",container="inference"}'
             value: 0.5
+      - expr: '@@MEMORY_USAGE_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'node_namespace_pod_container:container_memory_working_set_bytes{cluster="cluster-a",node="worker-1",namespace="team",pod="model",container="inference"}'
+            value: 100
       - expr: '@@QUOTA_MATCHER@@'
         eval_time: 30s
         exp_samples:
@@ -115,14 +148,26 @@ tests:
             value: 8
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="used"}'
             value: 2
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="hard"}'
+            value: 100
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="used"}'
+            value: 60
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.cpu",type="hard"}'
             value: 16
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.cpu",type="used"}'
             value: 4
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="hard"}'
+            value: 200
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="used"}'
+            value: 120
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="hard"}'
             value: 12
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="used"}'
             value: 3
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="hard"}'
+            value: 1024
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="used"}'
+            value: 64
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-c",resource="requests.cpu",type="hard"}'
             value: 6
       - expr: '@@CONTAINER_LIMIT_MATCHER@@'
@@ -132,6 +177,21 @@ tests:
             value: 2
           - labels: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="sidecar",resource="cpu",unit="core"}'
             value: 1
+      - expr: '@@CPU_REQUEST_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+            value: 0.5
+      - expr: '@@MEMORY_REQUEST_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_requests{cluster="cluster-a",namespace="team",pod="model",container="inference",node="worker-1",uid="pod-1",resource="memory",unit="byte"}'
+            value: 64
+      - expr: '@@MEMORY_LIMIT_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="byte"}'
+            value: 100
       # Only Kueue-managed pod labels are federated; queueless pods stay out.
       - expr: '@@POD_LABELS_MATCHER@@'
         eval_time: 30s

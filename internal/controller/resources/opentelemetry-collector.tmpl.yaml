@@ -230,11 +230,27 @@ spec:
               metrics_path: /federate
               params:
                 'match[]':
+                  # Per-container CPU usage in cores, calculated by the
+                  # OpenShift recording rule from cAdvisor CPU seconds.
                   - '{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}'
+                  # Per-container memory working set in bytes from the
+                  # OpenShift cAdvisor recording rule. This is runtime
+                  # working-set usage, not a request or limit.
+                  - '{__name__="node_namespace_pod_container:container_memory_working_set_bytes"}'
                   # Namespace quota accounting (requests and limits) is not
-                  # runtime CPU usage or an individual container's CPU limit.
-                  - '{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu", type=~"hard|used"}'
+                  # runtime CPU/memory usage or an individual container
+                  # resource limit. Keep cpu and requests.cpu distinct even
+                  # though Kubernetes treats them as aliases. The memory
+                  # resource is likewise an alias for requests.memory.
+                  - '{__name__="kube_resourcequota", resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}'
+                  # Container resource contracts. kube-state-metrics reports
+                  # CPU in cores and memory in bytes. These are container
+                  # values and do not claim pod-level or init-container
+                  # semantics.
                   - '{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}'
+                  - '{__name__="kube_pod_container_resource_requests", resource="cpu", unit="core"}'
+                  - '{__name__="kube_pod_container_resource_requests", resource="memory", unit="byte"}'
+                  - '{__name__="kube_pod_container_resource_limits", resource="memory", unit="byte"}'
                   # Curated lifecycle families for the workload-lifecycle
                   # rules. Exact allowlist, not a KSM mirror; kube_pod_labels
                   # stays out (workload-controlled cardinality). Owner families
@@ -340,6 +356,17 @@ spec:
             statements:
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"
+      # The Prometheus receiver creates up and scrape_* report metrics after
+      # metric relabeling, so they do not receive the federation marker from
+      # the scrape config. Stamp those trusted source-health metrics here so
+      # the resource-only ServiceMonitor retains them with the federated data.
+      transform/mark_federation_health:
+        error_mode: propagate
+        metric_statements:
+          - context: datapoint
+            statements:
+              - set(datapoint.attributes["odh_federation_source"], "model-resources") where metric.name == "up"
+              - set(datapoint.attributes["odh_federation_source"], "model-resources") where IsMatch(metric.name, "^scrape_")
       # Source markers are internal trust-boundary labels. Remove any marker
       # supplied by workload scrapes or OTLP clients before export. Match
       # alternate spellings too: the Prometheus exporter normalizes characters
@@ -542,7 +569,7 @@ spec:
       {{- if .MetricsStorage }}
         metrics/federation:
           receivers: [prometheus/cluster_resources]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, transform/mark_federation_health, batch]
           # Every replica federates; only the ordinal-0 MonitoringStack scrape
           # deduplicates these samples. Do not send them to custom exporters.
           exporters: [prometheus/federation]

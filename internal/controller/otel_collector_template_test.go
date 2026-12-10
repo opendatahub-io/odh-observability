@@ -87,6 +87,29 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 	}
 }
 
+func TestFederationPipelineMarksScrapeHealthMetrics(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	processors := renderedProcessors(t, collector)
+	transform, found, err := unstructured.NestedMap(processors, "transform/mark_federation_health")
+	if err != nil || !found {
+		t.Fatalf("federation health marker transform must be present: found=%t error=%v", found, err)
+	}
+	metricStatements, ok := transform["metric_statements"].([]any)
+	if !ok || len(metricStatements) != 1 {
+		t.Fatalf("federation health marker must contain one metric statement block: %v", transform["metric_statements"])
+	}
+	blocks := statementBlocksByContext(t, metricStatements)
+	requireStatements(t, "federation health marker", blocks["datapoint"], []string{
+		`set(datapoint.attributes["odh_federation_source"], "model-resources") where metric.name == "up"`,
+		`set(datapoint.attributes["odh_federation_source"], "model-resources") where IsMatch(metric.name, "^scrape_")`,
+	})
+
+	pipeline := metricsPipelines(t, collector)["metrics/federation"]
+	if !containsString(pipeline["processors"], "transform/mark_federation_health") {
+		t.Errorf("metrics/federation pipeline must mark scrape health metrics: %v", pipeline["processors"])
+	}
+}
+
 func TestDCGMMetricRelabelingNormalizesHostname(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	config, found, err := unstructured.NestedMap(collector.Object, "spec", "config")
@@ -182,13 +205,14 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(params) != 19 {
-		t.Fatalf("federation job must have exactly nineteen metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
-	}
-	for _, want := range []string{
+	expectedMatchers := []string{
 		`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}`,
-		`{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu", type=~"hard|used"}`,
+		`{__name__="node_namespace_pod_container:container_memory_working_set_bytes"}`,
+		`{__name__="kube_resourcequota", resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}`,
 		`{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}`,
+		`{__name__="kube_pod_container_resource_requests", resource="cpu", unit="core"}`,
+		`{__name__="kube_pod_container_resource_requests", resource="memory", unit="byte"}`,
+		`{__name__="kube_pod_container_resource_limits", resource="memory", unit="byte"}`,
 		`{__name__=~"kube_deployment_(spec_replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
 		`{__name__=~"kube_statefulset_(replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
 		`{__name__=~"kube_pod_status_(phase|ready|unschedulable|scheduled_time|unscheduled_time)"}`,
@@ -208,25 +232,30 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
 			`kueue_local_queue_resource_usage|` +
 			`kueue_local_queue_unadmitted_workloads"}`,
-	} {
+	}
+	if err != nil || !found || len(params) != len(expectedMatchers) {
+		t.Fatalf("federation job must have exactly %d metric matchers with attribution enabled: found=%t params=%v error=%v", len(expectedMatchers), found, params, err)
+	}
+	for _, want := range expectedMatchers {
 		if !slices.Contains(params, want) {
 			t.Errorf("federation job is missing matcher %q: %v", want, params)
 		}
 	}
-	if len(params) != 19 {
-		t.Errorf("federation job must federate exactly the curated model-resource, lifecycle, and attribution families with attribution enabled: params=%v", params)
-	}
 
-	// The Kueue matcher is gated; lifecycle and ownership matchers are
-	// unconditional because those rules deploy whenever metrics storage exists.
+	// The nine attribution matchers are gated; lifecycle and ownership matchers
+	// are unconditional because those rules deploy whenever metrics storage
+	// exists.
 	disabled := renderCollectorTemplateWithDCGMScrapeEnabled(t, false)
 	disabledJob := renderedPrometheusScrapeJobsForReceiver(t, disabled, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	disabledParams, found, err := unstructured.NestedStringSlice(disabledJob, "params", "match[]")
 	if err != nil || !found {
 		t.Fatalf("federation job must keep its matchers with attribution disabled: found=%t error=%v", found, err)
 	}
-	if len(disabledParams) != 10 {
-		t.Fatalf("federation job must only drop the Kueue label matcher with attribution disabled: params=%v", disabledParams)
+	if len(disabledParams) != len(expectedMatchers)-9 {
+		t.Fatalf(
+			"federation job must drop the nine gated attribution matchers with attribution disabled: got %d matchers, want %d: %v",
+			len(disabledParams), len(expectedMatchers)-9, disabledParams,
+		)
 	}
 	if slices.Contains(disabledParams, `{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`) {
 		t.Errorf("federation job must not pull Kueue attribution labels with attribution disabled: %v", disabledParams)
