@@ -21,17 +21,35 @@ source `namespace` label. Quota series must retain `namespace`,
 | --- | --- | --- | --- |
 | CPU usage | `node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate` | cores | Per-container instantaneous CPU rate from the OpenShift recording rule. |
 | Memory usage | `node_namespace_pod_container:container_memory_working_set_bytes` | bytes | Per-container working-set usage from the OpenShift recording rule. |
+| CPU request | `kube_pod_container_resource_requests{resource="cpu",unit="core"}` | cores | Declared request for one regular container. |
 | CPU limit | `kube_pod_container_resource_limits{resource="cpu",unit="core"}` | cores | Declared limit for one regular container. |
 | Memory request | `kube_pod_container_resource_requests{resource="memory",unit="byte"}` | bytes | Declared request for one regular container. |
 | Memory limit | `kube_pod_container_resource_limits{resource="memory",unit="byte"}` | bytes | Declared limit for one regular container. |
-| CPU and memory quota | `kube_resourcequota{resource=~"cpu\|requests[.]cpu\|limits[.]cpu\|requests[.]memory\|limits[.]memory",type=~"hard\|used"}` | cores for CPU; bytes for memory | Namespace `ResourceQuota` accounting. |
+| CPU and memory quota | `kube_resourcequota{resource=~"cpu\|memory\|requests[.]cpu\|limits[.]cpu\|requests[.]memory\|limits[.]memory",type=~"hard\|used"}` | cores for CPU; bytes for memory | Namespace `ResourceQuota` accounting. |
 
-The container families retain the source `namespace`, `pod`, `container`,
-`resource`, and `unit` labels. They may also contain source identity labels
-such as `cluster`, `node`, and `uid`; consumers must not drop those labels
-before deciding how to deduplicate or join series. Quota families retain
-`namespace`, `resourcequota`, `resource`, and `type`. The values `hard` and
-`used` are distinguished by `type`.
+The source label sets differ by family and are preserved by federation:
+
+- CPU usage retains `namespace`, `pod`, and `container` only (apart from
+  `__name__`). It has no `resource` or `unit` labels because the OpenShift
+  recording rule sums by those three workload labels.
+- Memory usage retains `namespace`, `pod`, and `container` plus cAdvisor
+  identity labels such as `id`, `image`, `name`, `instance`, and `job` (and
+  other source labels when present). It also has no `resource` or `unit`
+  labels; unlike the CPU rule, the CMO memory rule does not sum by the
+  cAdvisor labels.
+- CPU request and limit families retain `namespace`, `pod`, `container`,
+  `resource`, and `unit`, plus source kube-state-metrics identity labels such
+  as `cluster`, `node`, and `uid` when present.
+- Memory request and limit families have the same label shape as the CPU
+  request and limit families, with `resource="memory"` and `unit="byte"`.
+- Quota families retain `namespace`, `resourcequota`, `resource`, and `type`.
+  The values `hard` and `used` are distinguished by `type`.
+
+Consumers must not drop source identity labels before deciding how to
+deduplicate or join series. Joins between usage and container resource
+families should use the documented common workload labels
+(`namespace`, `pod`, and `container`); quota joins additionally use
+`resourcequota` and `resource`.
 
 The `kube_pod_container_*` families describe regular containers only.
 `kube_pod_init_container_*` families are intentionally not federated. This
@@ -95,18 +113,30 @@ query_prometheus() {
 # Label-preserving checks: inspect data.result.metric in each response.
 query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate",namespace=~".+",pod=~".+",container=~".+"})'
 query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_memory_working_set_bytes",namespace=~".+",pod=~".+",container=~".+"})'
+query_prometheus 'count by (__name__,namespace,pod,container,resource,unit) ({__name__="kube_pod_container_resource_requests",resource="cpu",unit="core",namespace=~".+",pod=~".+",container=~".+"})'
 query_prometheus 'count by (__name__,namespace,pod,container,resource,unit) ({__name__="kube_pod_container_resource_requests",resource="memory",unit="byte",namespace=~".+",pod=~".+",container=~".+"})'
 query_prometheus 'count by (__name__,namespace,pod,container,resource,unit) ({__name__="kube_pod_container_resource_limits",resource="cpu",unit="core",namespace=~".+",pod=~".+",container=~".+"})'
 query_prometheus 'count by (__name__,namespace,pod,container,resource,unit) ({__name__="kube_pod_container_resource_limits",resource="memory",unit="byte",namespace=~".+",pod=~".+",container=~".+"})'
-query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=~".+"})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=~".+"})'
 
 # Empty-label checks: each response should contain no series. The grouping
 # keeps the offending label visible if a source violates the contract.
 query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate",namespace="",pod=~".*",container=~".*"})'
 query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate",namespace=~".+",pod="",container=~".*"})'
 query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate",namespace=~".+",pod=~".+",container=""})'
-query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace="",resourcequota=~".+"})'
-query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=""})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_memory_working_set_bytes",namespace="",pod=~".*",container=~".*"})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_memory_working_set_bytes",namespace=~".+",pod="",container=~".*"})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__="node_namespace_pod_container:container_memory_working_set_bytes",namespace=~".+",pod=~".+",container=""})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="cpu",unit="core",namespace="",pod=~".*",container=~".*"})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="cpu",unit="core",namespace=~".+",pod="",container=~".*"})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="cpu",unit="core",namespace=~".+",pod=~".+",container=""})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="memory",unit="byte",namespace="",pod=~".*",container=~".*"})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="memory",unit="byte",namespace=~".+",pod="",container=~".*"})'
+query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="memory",unit="byte",namespace=~".+",pod=~".+",container=""})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace="",resourcequota=~".+"})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=""})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=~".+",resource=""})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=~".+",resource=~".+",type=""})'
 ```
 
 The response must contain the expected family, units, and non-empty workload
@@ -175,7 +205,7 @@ the same namespace, quota object, and resource:
 max by (namespace, resourcequota, resource) (
   kube_resourcequota{
     type="used",
-    resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",
+    resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",
     odh_federation_source="model-resources"
   }
 )
@@ -184,7 +214,7 @@ on (namespace, resourcequota, resource)
 max by (namespace, resourcequota, resource) (
   kube_resourcequota{
     type="hard",
-    resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",
+    resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",
     odh_federation_source="model-resources"
   }
 )
@@ -214,10 +244,11 @@ post-change cardinality from the source Prometheus:
 count by (namespace, __name__) (
   {__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}
   or {__name__="node_namespace_pod_container:container_memory_working_set_bytes"}
+  or {__name__="kube_pod_container_resource_requests",resource="cpu",unit="core"}
   or {__name__="kube_pod_container_resource_limits",resource="cpu",unit="core"}
   or {__name__="kube_pod_container_resource_requests",resource="memory",unit="byte"}
   or {__name__="kube_pod_container_resource_limits",resource="memory",unit="byte"}
-  or {__name__="kube_resourcequota",resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used"}
+  or {__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used"}
 )
 ```
 
@@ -234,9 +265,11 @@ new families. Do not add a scrape limit as a substitute for this review:
 silently dropping an authorized workload's resource contract would violate
 the federation's completeness requirement.
 
-The promtool selector fixture covers positive CPU and memory usage, limits,
-requests, and quota `hard`/`used` series, plus wrong units and unrelated
-resource names and init-container families. End-to-end federation coverage
-verifies freshness, source labels, exact result cardinality, memory values,
+The promtool selector fixture covers positive CPU and memory usage, CPU and
+memory requests and limits, both canonical and alias quota resource values,
+and quota `hard`/`used` series, plus wrong units and unrelated resource names
+and init-container families. End-to-end federation coverage verifies source
+target health (`up` and `scrape_samples_scraped`), sample freshness, source
+labels, exact result cardinality, positive memory usage, memory values,
 cross-namespace authorization, and namespace isolation through the Data
 Science namespace proxy.

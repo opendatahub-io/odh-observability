@@ -182,14 +182,12 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(params) != 18 {
-		t.Fatalf("federation job must have exactly eighteen metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
-	}
 	expectedMatchers := []string{
 		`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}`,
 		`{__name__="node_namespace_pod_container:container_memory_working_set_bytes"}`,
-		`{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}`,
+		`{__name__="kube_resourcequota", resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}`,
 		`{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}`,
+		`{__name__="kube_pod_container_resource_requests", resource="cpu", unit="core"}`,
 		`{__name__="kube_pod_container_resource_requests", resource="memory", unit="byte"}`,
 		`{__name__="kube_pod_container_resource_limits", resource="memory", unit="byte"}`,
 		`{__name__=~"kube_deployment_(spec_replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
@@ -208,20 +206,18 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 			`kueue_local_queue_resource_usage|` +
 			`kueue_local_queue_unadmitted_workloads"}`,
 	}
+	if err != nil || !found || len(params) != len(expectedMatchers) {
+		t.Fatalf("federation job must have exactly %d metric matchers with attribution enabled: found=%t params=%v error=%v", len(expectedMatchers), found, params, err)
+	}
 	for _, want := range expectedMatchers {
 		if !slices.Contains(params, want) {
 			t.Errorf("federation job is missing matcher %q: %v", want, params)
 		}
 	}
-	if len(params) != len(expectedMatchers) {
-		t.Errorf(
-			"federation job must federate exactly the curated model-resource, lifecycle, and attribution families with attribution enabled: got %d matchers, want %d: %v",
-			len(params), len(expectedMatchers), params,
-		)
-	}
 
-	// The Kueue matcher is gated; lifecycle and ownership matchers are
-	// unconditional because those rules deploy whenever metrics storage exists.
+	// The five attribution matchers are gated; lifecycle and ownership matchers
+	// are unconditional because those rules deploy whenever metrics storage
+	// exists.
 	disabled := renderCollectorTemplateWithDCGMScrapeEnabled(t, false)
 	disabledJob := renderedPrometheusScrapeJobsForReceiver(t, disabled, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	disabledParams, found, err := unstructured.NestedStringSlice(disabledJob, "params", "match[]")

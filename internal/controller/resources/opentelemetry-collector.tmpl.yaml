@@ -240,13 +240,15 @@ spec:
                   # Namespace quota accounting (requests and limits) is not
                   # runtime CPU/memory usage or an individual container
                   # resource limit. Keep cpu and requests.cpu distinct even
-                  # though Kubernetes treats them as aliases.
-                  - '{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}'
+                  # though Kubernetes treats them as aliases. The memory
+                  # resource is likewise an alias for requests.memory.
+                  - '{__name__="kube_resourcequota", resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}'
                   # Container resource contracts. kube-state-metrics reports
                   # CPU in cores and memory in bytes. These are container
                   # values and do not claim pod-level or init-container
                   # semantics.
                   - '{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}'
+                  - '{__name__="kube_pod_container_resource_requests", resource="cpu", unit="core"}'
                   - '{__name__="kube_pod_container_resource_requests", resource="memory", unit="byte"}'
                   - '{__name__="kube_pod_container_resource_limits", resource="memory", unit="byte"}'
                   # Curated lifecycle families for the workload-lifecycle

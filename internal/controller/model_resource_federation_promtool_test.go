@@ -17,8 +17,8 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(matchers) != 18 {
-		t.Fatalf("expected eighteen federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
+	if err != nil || !found || len(matchers) != 19 {
+		t.Fatalf("expected nineteen federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
 	}
 	matcherWithPrefix := func(prefix string) string {
 		for _, matcher := range matchers {
@@ -34,11 +34,12 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacer := strings.NewReplacer(
-		"@@CPU_USAGE_MATCHER@@", matcherWithPrefix(`{__name__="node_namespace_pod_container`),
+		"@@CPU_USAGE_MATCHER@@", matcherWithPrefix(`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"`),
 		"@@MEMORY_USAGE_MATCHER@@", matcherWithPrefix(`{__name__="node_namespace_pod_container:container_memory_working_set_bytes"`),
 		"@@QUOTA_MATCHER@@", matcherWithPrefix(`{__name__="kube_resourcequota`),
 		"@@CONTAINER_LIMIT_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_limits`),
-		"@@CONTAINER_REQUEST_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_requests"`),
+		"@@CPU_REQUEST_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_requests", resource="cpu"`),
+		"@@MEMORY_REQUEST_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_requests", resource="memory"`),
 		"@@MEMORY_LIMIT_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_limits", resource="memory"`),
 		"@@POD_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels`),
 		"@@POD_LOCAL_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name`),

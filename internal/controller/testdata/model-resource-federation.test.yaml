@@ -19,6 +19,10 @@ tests:
         values: '12 12'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="used"}'
         values: '3 3'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="hard"}'
+        values: '1024 1024'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="used"}'
+        values: '64 64'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-c",resource="requests.cpu",type="hard"}'
         values: '6 6'
       - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="hard"}'
@@ -39,6 +43,8 @@ tests:
         values: '2 2'
       - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="sidecar",resource="cpu",unit="core"}'
         values: '1 1'
+      - series: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+        values: '0.5 0.5'
       - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="byte"}'
         values: '100 100'
       - series: 'kube_pod_container_resource_requests{cluster="cluster-a",namespace="team",pod="model",container="inference",node="worker-1",uid="pod-1",resource="memory",unit="byte"}'
@@ -158,6 +164,10 @@ tests:
             value: 12
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="used"}'
             value: 3
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="hard"}'
+            value: 1024
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="used"}'
+            value: 64
           - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-c",resource="requests.cpu",type="hard"}'
             value: 6
       - expr: '@@CONTAINER_LIMIT_MATCHER@@'
@@ -167,7 +177,12 @@ tests:
             value: 2
           - labels: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="sidecar",resource="cpu",unit="core"}'
             value: 1
-      - expr: '@@CONTAINER_REQUEST_MATCHER@@'
+      - expr: '@@CPU_REQUEST_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+            value: 0.5
+      - expr: '@@MEMORY_REQUEST_MATCHER@@'
         eval_time: 30s
         exp_samples:
           - labels: 'kube_pod_container_resource_requests{cluster="cluster-a",namespace="team",pod="model",container="inference",node="worker-1",uid="pod-1",resource="memory",unit="byte"}'
