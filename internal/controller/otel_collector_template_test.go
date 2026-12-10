@@ -223,6 +223,10 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_app_kubernetes_io_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application=~".+"}`,
+		`{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice=~".+"}`,
+		`{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice=~".+"}`,
 		`{__name__="kuberay_cluster_info", owner_kind="RayJob"}`,
 		`{__name__=~"kueue_cluster_queue_resource_usage|` +
 			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
@@ -238,7 +242,7 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		}
 	}
 
-	// The five attribution matchers are gated; lifecycle and ownership matchers
+	// The nine attribution matchers are gated; lifecycle and ownership matchers
 	// are unconditional because those rules deploy whenever metrics storage
 	// exists.
 	disabled := renderCollectorTemplateWithDCGMScrapeEnabled(t, false)
@@ -247,10 +251,10 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("federation job must keep its matchers with attribution disabled: found=%t error=%v", found, err)
 	}
-	if len(disabledParams) != len(expectedMatchers)-5 {
+	if len(disabledParams) != len(expectedMatchers)-9 {
 		t.Fatalf(
-			"federation job must drop the five gated attribution matchers with attribution disabled: got %d matchers, want %d: %v",
-			len(disabledParams), len(expectedMatchers)-5, disabledParams,
+			"federation job must drop the nine gated attribution matchers with attribution disabled: got %d matchers, want %d: %v",
+			len(disabledParams), len(expectedMatchers)-9, disabledParams,
 		)
 	}
 	if slices.Contains(disabledParams, `{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`) {
@@ -264,6 +268,10 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	for _, absent := range []string{
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
 		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_app_kubernetes_io_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application=~".+"}`,
+		`{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice=~".+"}`,
+		`{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice=~".+"}`,
 		`{__name__=~"kueue_cluster_queue_resource_usage|` +
 			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
 			`kueue_local_queue_resource_usage|` +
