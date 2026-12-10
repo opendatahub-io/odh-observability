@@ -1,0 +1,150 @@
+# Optional environment fixture for the README's public-certificate workaround.
+# Create its fresh Namespace separately; keep this proxy until key cleanup ends.
+apiVersion: template.openshift.io/v1
+kind: Template
+metadata:
+  name: ai-grid-access-gateway-proxy
+parameters:
+  - name: NAMESPACE
+    required: true
+  - name: GATEWAY_HOST
+    required: true
+  - name: GATEWAY_SERVICE
+    value: maas-default-gateway-maas-gateway-class.openshift-ingress.svc
+objects:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: proxy
+      namespace: ${NAMESPACE}
+    data:
+      proxy.py: |
+        import http.client
+        import os
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+               "te", "trailer", "transfer-encoding", "upgrade"}
+
+        class Proxy(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def relay(self):
+                if self.path == "/proxy-health":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.send_error(400)
+                    return
+                if self.headers.get("Transfer-Encoding") or not 0 <= length <= 2 << 20:
+                    self.send_error(413)
+                    return
+                body = self.rfile.read(length) if length else None
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() not in HOP | {"host", "content-length"}}
+                headers["Host"] = os.environ["GATEWAY_HOST"]
+                connection = http.client.HTTPConnection(os.environ["GATEWAY_SERVICE"], 80, timeout=60)
+                try:
+                    connection.request(self.command, self.path, body=body, headers=headers)
+                    response = connection.getresponse()
+                    data = response.read()
+                    self.send_response(response.status)
+                    for key, value in response.getheaders():
+                        if key.lower() not in HOP | {"content-length"}:
+                            self.send_header(key, value)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except Exception:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                finally:
+                    connection.close()
+
+            do_GET = relay
+            do_POST = relay
+            do_DELETE = relay
+
+        ThreadingHTTPServer(("0.0.0.0", 8080), Proxy).serve_forever()
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: proxy
+      namespace: ${NAMESPACE}
+      labels:
+        app: gateway-proxy
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: registry.access.redhat.com/ubi9/python-311@sha256:a0bdb55576fc5b8d6704279307817828ef027e1065533ceba133fe9516003a6c
+          command: [python3, -B, /proxy/proxy.py]
+          env:
+            - name: GATEWAY_HOST
+              value: ${GATEWAY_HOST}
+            - name: GATEWAY_SERVICE
+              value: ${GATEWAY_SERVICE}
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            httpGet:
+              path: /proxy-health
+              port: 8080
+            periodSeconds: 2
+          volumeMounts:
+            - name: proxy
+              mountPath: /proxy
+              readOnly: true
+      volumes:
+        - name: proxy
+          configMap:
+            name: proxy
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: proxy
+      namespace: ${NAMESPACE}
+    spec:
+      selector:
+        app: gateway-proxy
+      ports:
+        - name: http
+          port: 8080
+          targetPort: 8080
+  - apiVersion: route.openshift.io/v1
+    kind: Route
+    metadata:
+      name: proxy
+      namespace: ${NAMESPACE}
+    spec:
+      to:
+        kind: Service
+        name: proxy
+      port:
+        targetPort: http
+      tls:
+        termination: edge
+        insecureEdgeTerminationPolicy: Redirect

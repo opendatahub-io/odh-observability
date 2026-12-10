@@ -1,0 +1,250 @@
+package access
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	providerAdminAuthorized         = "ProviderAdminAuthorized"
+	organizationAdminDeniedProvider = "OrganizationAdminDeniedProvider"
+	organizationAdminAuthorizedLogs = "OrganizationAdminAuthorizedLogs"
+	organizationAdminForeignLogs    = "OrganizationAdminForeignLogs"
+	organizationUserOwnLogs         = "OrganizationUserOwnLogs"
+	organizationUserWithoutOnlyUser = "OrganizationUserWithoutOnlyUser"
+)
+
+// Case is one of the six AI Grid persona access scenarios. Run performs only reads;
+// identities, inference and nonempty controls must already be prepared.
+type Case struct {
+	Name string
+	Run  func(context.Context) error
+}
+
+type accessChecks struct {
+	p                          *Suite
+	admin, foreign, alice, bob *actor
+}
+
+// Cases returns six independently verifiable scenarios. Negative cases repeat
+// their authorized controls, including when selected alone with go test -run.
+func (p *Suite) Cases() []Case {
+	actors := map[string]*actor{}
+	for _, actor := range p.actors {
+		actors[actor.Name] = actor
+	}
+	c := accessChecks{p: p, admin: actors["org-a-admin"], foreign: actors["org-b-admin"], alice: actors["org-a-alice"], bob: actors["org-a-bob"]}
+	cases := []Case{
+		{Name: providerAdminAuthorized, Run: c.providerAccess},
+		{Name: organizationAdminDeniedProvider, Run: c.providerDenied},
+		{Name: organizationAdminAuthorizedLogs, Run: c.organizationAccess},
+		{Name: organizationAdminForeignLogs, Run: c.organizationIsolation},
+		{Name: organizationUserOwnLogs, Run: c.userAccess},
+		{Name: organizationUserWithoutOnlyUser, Run: c.userDenied},
+	}
+	for i := range cases {
+		run := cases[i].Run
+		cases[i].Run = func(ctx context.Context) error {
+			if p.state != ready {
+				return errors.New("access cases require an active preparation with nonempty known data")
+			}
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			return run(ctx)
+		}
+	}
+	return cases
+}
+
+func (c accessChecks) providerPaths() (string, string) {
+	project := url.PathEscape(c.p.cfg.ProviderProject)
+	view := "/perses/api/api/v1/projects/" + project + "/dashboards"
+	query := "/perses/api/proxy/projects/" + project + "/datasources/" + url.PathEscape(c.p.cfg.ProviderDatasource) +
+		"/api/v1/query?" + url.Values{queryParam: {"count(up)"}}.Encode()
+	return view, query
+}
+
+func (c accessChecks) providerAccess(ctx context.Context) error {
+	view, query := c.providerPaths()
+	var dashboards []struct {
+		Kind     string `json:"kind"`
+		Metadata struct {
+			Name    string `json:"name"`
+			Project string `json:"project"`
+		} `json:"metadata"`
+	}
+	if _, err := c.p.provider.call(ctx, http.MethodGet, view, "", nil, &dashboards); err != nil {
+		return fmt.Errorf("provider protected view: %w", err)
+	}
+	if len(dashboards) == 0 {
+		return errors.New("provider protected view returned no dashboards")
+	}
+	for _, dashboard := range dashboards {
+		if dashboard.Kind != "Dashboard" || dashboard.Metadata.Name == "" || dashboard.Metadata.Project != c.p.cfg.ProviderProject {
+			return errors.New("provider view did not return dashboards belonging to the expected project")
+		}
+	}
+	var response struct {
+		Status string `json:"status"`
+		Data   struct {
+			Type   string `json:"resultType"`
+			Result []struct {
+				Value []json.RawMessage `json:"value"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if _, err := c.p.provider.call(ctx, http.MethodGet, query, "", nil, &response); err != nil {
+		return fmt.Errorf("provider authorized fleet query: %w", err)
+	}
+	if response.Status != querySuccess || response.Data.Type != "vector" || len(response.Data.Result) != 1 || len(response.Data.Result[0].Value) != 2 {
+		return errors.New("provider fleet count(up) did not return a successful nonempty vector")
+	}
+	var text string
+	if err := json.Unmarshal(response.Data.Result[0].Value[1], &text); err != nil {
+		return errors.New("provider fleet query returned an invalid sample")
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return errors.New("provider fleet query must contain a finite positive count(up) sample")
+	}
+	return nil
+}
+
+func (c accessChecks) providerDenied(ctx context.Context) error {
+	if err := c.providerAccess(ctx); err != nil {
+		return fmt.Errorf("provider denial positive control: %w", err)
+	}
+	view, query := c.providerPaths()
+	for _, actor := range []*actor{c.admin, c.foreign} {
+		// A Keycloak token may be rejected by the provider's OpenShift auth
+		// layer. First prove that it still authenticates as the intended actor.
+		spoke := c.p.cfg.Spokes[0]
+		if err := actor.checkMaaS(ctx, actor.apis[spoke.Context]); err != nil {
+			return fmt.Errorf("[%s] organization credential control: %w", actor.Name, err)
+		}
+		client, err := actor.client(c.p.cfg.ProviderURL, c.p.cfg.ProviderCA)
+		if err != nil {
+			return err
+		}
+		for _, path := range []string{view, query} {
+			_, err := (endpoint{base: c.p.cfg.ProviderURL, client: client}).call(ctx, http.MethodGet, path, "", nil, nil)
+			if !isStatus(err, http.StatusUnauthorized) && !isStatus(err, http.StatusForbidden) {
+				return fmt.Errorf("[%s] provider path must deny the organization credential with 401/403: %w", actor.Name, unexpectedResult(err))
+			}
+		}
+	}
+	return nil
+}
+
+func (c accessChecks) organizationAccess(ctx context.Context) error {
+	for _, spoke := range c.p.cfg.Spokes {
+		params := c.p.logParams(c.p.selector)
+		for _, actor := range []*actor{c.admin, c.foreign} {
+			if err := c.authorizedLogs(ctx, spoke, actor, params, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c accessChecks) organizationIsolation(ctx context.Context) error {
+	foreignQuery := strings.TrimSuffix(c.p.selector, "}") + ",organization_id=" + strconv.Quote(c.foreign.OrganizationID) + "}"
+	for _, spoke := range c.p.cfg.Spokes {
+		if err := c.authorizedLogs(ctx, spoke, c.admin, c.p.logParams(c.p.selector), false); err != nil {
+			return err
+		}
+		params := c.p.logParams(foreignQuery)
+		if err := c.authorizedLogs(ctx, spoke, c.foreign, params, false); err != nil {
+			return fmt.Errorf("foreign-organization positive control: %w", err)
+		}
+		counts, err := c.p.readLogs(ctx, spoke, c.admin, params)
+		if isStatus(err, http.StatusForbidden) {
+			continue // A valid request may be explicitly denied or server-filtered.
+		}
+		if err != nil {
+			return err
+		}
+		for _, fixture := range c.p.fixtures {
+			if fixture.owner.OrganizationID != c.admin.OrganizationID && counts[fixture.Name] > 0 {
+				return fmt.Errorf("[%s] foreign-organization query returned data to Org A", spoke.Context)
+			}
+		}
+	}
+	return nil
+}
+
+func (c accessChecks) userAccess(ctx context.Context) error {
+	for _, spoke := range c.p.cfg.Spokes {
+		params := c.p.logParams(c.p.selector)
+		if err := c.authorizedLogs(ctx, spoke, c.admin, params, false); err != nil {
+			return err
+		}
+		params.Set("only_user", "true")
+		for _, actor := range []*actor{c.alice, c.bob} {
+			if err := c.authorizedLogs(ctx, spoke, actor, params, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c accessChecks) userDenied(ctx context.Context) error {
+	for _, spoke := range c.p.cfg.Spokes {
+		params := c.p.logParams(c.p.selector)
+		if err := c.authorizedLogs(ctx, spoke, c.admin, params, false); err != nil {
+			return err
+		}
+		for _, actor := range []*actor{c.alice, c.bob} {
+			params.Set("only_user", "true")
+			if err := c.authorizedLogs(ctx, spoke, actor, params, true); err != nil {
+				return err
+			}
+			params.Del("only_user")
+			_, err := c.p.readLogs(ctx, spoke, actor, params)
+			if !isStatus(err, http.StatusForbidden) {
+				return fmt.Errorf("[%s/%s] same query without only_user must return 403: %w", spoke.Context, actor.Name, unexpectedResult(err))
+			}
+		}
+	}
+	return nil
+}
+
+func (c accessChecks) authorizedLogs(ctx context.Context, spoke Spoke, actor *actor, params url.Values, onlyUser bool) error {
+	counts, err := c.p.readLogs(ctx, spoke, actor, params)
+	if err != nil {
+		return err
+	}
+	expected := c.p.expectedSubscriptions(actor, onlyUser)
+	for subscription := range expected {
+		if counts[subscription] == 0 {
+			return fmt.Errorf("[%s/%s] expected subscription data missing: %s", spoke.Context, actor.Name, subscription)
+		}
+	}
+
+	if len(expected) == 0 {
+		return errors.New("authorized log control has no prepared expected subscriptions")
+	}
+	for subscription, count := range counts {
+		if count > 0 && !expected[subscription] {
+			return fmt.Errorf("[%s/%s] log query leaked another organization or user's subscription", spoke.Context, actor.Name)
+		}
+	}
+	return nil
+}
+
+func unexpectedResult(err error) error {
+	if err == nil {
+		return errors.New("request unexpectedly succeeded")
+	}
+	return err
+}
