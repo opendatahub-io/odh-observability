@@ -84,7 +84,7 @@ tests:
         values: '100 100x20'
       - series: 'kube_pod_status_scheduled_time{namespace="team",pod="stopped",uid="uid-stopped",odh_federation_source="model-resources"}'
         values: '50 50x20'
-      - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true",uid="uid-model",odh_federation_source="model-resources"}'
         values: '1 1x20'
       - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-a",namespace="team",cluster_queue="cq-a",odh_federation_source="model-resources"}'
         values: '3 3x20'
@@ -112,6 +112,11 @@ tests:
       # Forged application and served-model metadata without the federation
       # provenance marker must not enter either billing join.
       - series: 'kube_pod_labels{namespace="team",pod="model",label_rhoai_opendatahub_io_application="forged-application",label_serving_kserve_io_inferenceservice="forged-model"}'
+        values: '1 1x20'
+      # A legitimate non-controller ownerRef, as kube-state-metrics emits it.
+      # Only the controller owner is kept, so this cannot make the owner join
+      # ambiguous.
+      - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Node",owner_name="gpu-node-1",owner_is_controller="false",odh_federation_source="model-resources"}'
         values: '1 1x20'
       # Forged owner for a GPU-attributed pod: must not enter the owner map.
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="evil-job"}'
@@ -227,7 +232,13 @@ tests:
       - expr: accelerator_gpu_hours_allocated_kueue{label_kueue_x_k8s_io_cluster_queue_name="forged-cq"}
         eval_time: 120s
         exp_samples: []
-      # Tier 2: owner map scoped to GPU-attributed pods only.
+      # Tier 2: owner map scoped to GPU-attributed pods only and filtered to
+      # the current Pod generation.
+      - expr: accelerator_pod_controller_owner
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_pod_controller_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train"}'
+            value: 1
       - expr: accelerator_pod_owner
         eval_time: 120s
         exp_samples:
@@ -235,6 +246,25 @@ tests:
             value: 1
       # Forged owner metadata without the federation marker is ignored.
       - expr: accelerator_pod_owner{owner_name="evil-job"}
+        eval_time: 120s
+        exp_samples: []
+      # Non-controller ownerRefs are excluded from the map.
+      - expr: accelerator_pod_owner{owner_kind="Node"}
+        eval_time: 120s
+        exp_samples: []
+      # Owner aggregation: attributed pods group by controller owner, while
+      # pods without owner metadata remain visible as a per-namespace residual
+      # instead of being dropped or assigned an invented owner.
+      - expr: accelerator_gpu_hours_allocated_by_owner
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="team",owner_kind="Job",owner_name="train",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="team",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="other",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_owner{owner_kind="Node"}
         eval_time: 120s
         exp_samples: []
       # Tier 3: Shape 2 — primary billing metric. At 120s the stopped series
@@ -276,13 +306,17 @@ tests:
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_by_cluster{vendor="nvidia"}'
             value: 3
-      # Tier 3: Shape 6 — per GPU family.
-      - expr: accelerator_gpu_hours_allocated_by_model
+      # Tier 3: Shape 6 — per namespace and GPU family. Namespace is retained
+      # because the RHOAI namespace proxy hides series without it.
+      - expr: accelerator_gpu_hours_allocated_by_model{namespace="team"}
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated_by_model{modelName="A100-SXM4-40GB",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated_by_model{namespace="team",modelName="A100-SXM4-40GB",vendor="nvidia"}'
             value: 2
-          - labels: 'accelerator_gpu_hours_allocated_by_model{modelName="H100",vendor="nvidia"}'
+      - expr: accelerator_gpu_hours_allocated_by_model{namespace="other"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_model{namespace="other",modelName="H100",vendor="nvidia"}'
             value: 1
       # Tier 3: Shape 7 — per device (pod dropped, UUID kept).
       - expr: accelerator_gpu_hours_allocated_by_device
@@ -480,20 +514,31 @@ tests:
         values: '0 0x8'
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="typed",pod="ray-worker",modelName="H100",UUID="GPU-typed-ray-worker",gpu="4",hostname="gpu-node-typed",node="gpu-node-typed",odh_dcgm_workload_namespace="typed",odh_dcgm_workload_pod="ray-worker",odh_dcgm_source="verified"}'
         values: '0 0x8'
-      - series: 'kube_pod_owner{namespace="typed",pod="job",owner_kind="Job",owner_name="job",owner_is_controller="true",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_owner{namespace="typed",pod="job",owner_kind="Job",owner_name="job",owner_is_controller="true",uid="uid-typed-job",odh_federation_source="model-resources"}'
         values: '1 1x8'
-      - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",uid="uid-typed-pytorch",odh_federation_source="model-resources"}'
         values: '1 1x8'
       # A second report of the same owner must not double-count the workload
       # after report-only labels are removed by accelerator_pod_owner.
-      - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",odh_federation_source="model-resources",report="secondary"}'
+      - series: 'kube_pod_owner{namespace="typed",pod="pytorch",owner_kind="PyTorchJob",owner_name="pytorch",owner_is_controller="true",uid="uid-typed-pytorch",odh_federation_source="model-resources",report="secondary"}'
         values: '1 1x8'
-      - series: 'kube_pod_owner{namespace="typed",pod="train",owner_kind="TrainJob",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_owner{namespace="typed",pod="train",owner_kind="TrainJob",owner_name="train",owner_is_controller="true",uid="uid-typed-train",odh_federation_source="model-resources"}'
         values: '1 1x8'
-      - series: 'kube_pod_owner{namespace="typed",pod="ray",owner_kind="RayJob",owner_name="ray",owner_is_controller="true",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_owner{namespace="typed",pod="ray",owner_kind="RayJob",owner_name="ray",owner_is_controller="true",uid="uid-typed-ray",odh_federation_source="model-resources"}'
         values: '1 1x8'
-      - series: 'kube_pod_owner{namespace="typed",pod="ray-worker",owner_kind="RayCluster",owner_name="ray-cluster",owner_is_controller="true",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_owner{namespace="typed",pod="ray-worker",owner_kind="RayCluster",owner_name="ray-cluster",owner_is_controller="true",uid="uid-typed-ray-worker",odh_federation_source="model-resources"}'
         values: '1 1x8'
+
+      - series: 'kube_pod_status_scheduled_time{namespace="typed",pod="job",uid="uid-typed-job",odh_federation_source="model-resources"}'
+        values: '50 50x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="typed",pod="pytorch",uid="uid-typed-pytorch",odh_federation_source="model-resources"}'
+        values: '50 50x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="typed",pod="train",uid="uid-typed-train",odh_federation_source="model-resources"}'
+        values: '50 50x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="typed",pod="ray",uid="uid-typed-ray",odh_federation_source="model-resources"}'
+        values: '50 50x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="typed",pod="ray-worker",uid="uid-typed-ray-worker",odh_federation_source="model-resources"}'
+        values: '50 50x8'
       - series: 'kuberay_cluster_info{name="ray-cluster",namespace="typed",owner_kind="RayJob",odh_federation_source="model-resources"}'
         values: '1 1x8'
     promql_expr_test:
@@ -564,13 +609,18 @@ tests:
         exp_samples: []
   # Release-and-reassignment at the timing boundary: while the previous pod's
   # samples are still inside the 45s presence window, the timestamp freshness
-  # guard must keep only the assignment carrying the device's newest sample,
-  # so one GPU is never billed to two pods at once. The guard's effect is on
-  # the recorded sample stream (what sum_over_time integrates), not on instant
-  # queries, whose 5m lookback still shows the last record — hence the
-  # sum_over_time assertions. Pod old's raw samples end at tick 30s; pod new
-  # starts at tick 60s on the same device; without the guard, old would also
-  # be recorded at rule eval 60s (its window (15s,60s] still holds tick 30s).
+  # guard keeps only the assignment carrying the device's newest sample. This
+  # fixture models explicit sample timestamps; the built-in collector's
+  # Prometheus exporter does not send timestamps (send_timestamps defaults to
+  # false), so production can count both assignments until the old series
+  # expires metric_expiration (90s) after its last collection and a later scrape
+  # marks it stale, as documented in ACCELERATOR_METRICS.md. The
+  # guard's effect is on the recorded sample stream (what sum_over_time
+  # integrates), not on instant queries, whose 5m lookback still shows the
+  # last record — hence the sum_over_time assertions. Pod old's raw samples
+  # end at tick 30s; pod new starts at tick 60s on the same device; without
+  # the guard, old would also be recorded at rule eval 60s (its window
+  # (15s,60s] still holds tick 30s).
   - interval: 30s
     input_series:
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'
@@ -966,4 +1016,162 @@ tests:
         eval_time: 120s
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_cohort{cohort="stable-cohort",namespace="cohort-healthy",vendor="nvidia"}'
+            value: 1
+  # A same-name pod replacement with a different controller can expose two
+  # controller owners while the federation cache retains the old series. The
+  # owner map must drop that ambiguous pod instead of failing the by_owner
+  # join many-to-many; the allocation remains a namespace residual.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous-owner",pod="model",modelName="A100",UUID="GPU-ambiguous-owner",gpu="0",hostname="gpu-node-ambiguous-owner",node="gpu-node-ambiguous-owner",odh_dcgm_workload_namespace="ambiguous-owner",odh_dcgm_workload_pod="model",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_owner{namespace="ambiguous-owner",pod="model",owner_kind="Job",owner_name="old-job",owner_is_controller="true",uid="uid-ambiguous-owner",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_owner{namespace="ambiguous-owner",pod="model",owner_kind="Job",owner_name="new-job",owner_is_controller="true",uid="uid-ambiguous-owner",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous-owner",pod="model",uid="uid-ambiguous-owner",odh_federation_source="model-resources"}'
+        values: '50 50x8'
+    promql_expr_test:
+      - expr: accelerator_pod_owner{namespace="ambiguous-owner"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_gpu_hours_allocated_by_owner{namespace="ambiguous-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="ambiguous-owner",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_namespace{namespace="ambiguous-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace{namespace="ambiguous-owner",vendor="nvidia"}'
+            value: 1
+
+  # A controller-owned pod replaced by an ownerless pod with the same name must
+  # not inherit the old controller from the cached owner row. Only the newest
+  # scheduled Pod generation is eligible for owner attribution; the replacement
+  # remains a namespace residual.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="stale-owner",pod="model",modelName="A100",UUID="GPU-stale-owner",gpu="0",hostname="gpu-node-stale-owner",node="gpu-node-stale-owner",odh_dcgm_workload_namespace="stale-owner",odh_dcgm_workload_pod="model",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_owner{namespace="stale-owner",pod="model",owner_kind="Job",owner_name="old-job",owner_is_controller="true",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="stale-owner",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '10 10x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="stale-owner",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '20 20x8'
+    promql_expr_test:
+      # The GPU-scoped generation map keeps both cached generations so the
+      # owner rule can select the newest scheduled UID.
+      - expr: accelerator_gpu_pod_generation{namespace="stale-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_pod_generation{namespace="stale-owner",pod="model",uid="old-uid"}'
+            value: 10
+          - labels: 'accelerator_gpu_pod_generation{namespace="stale-owner",pod="model",uid="new-uid"}'
+            value: 20
+      - expr: accelerator_pod_controller_owner{namespace="stale-owner"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_pod_owner{namespace="stale-owner",owner_name="old-job"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_gpu_hours_allocated_by_owner{namespace="stale-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="stale-owner",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_namespace{namespace="stale-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace{namespace="stale-owner",vendor="nvidia"}'
+            value: 1
+
+  # A controller-owned pod replaced by an ownerless pod with the same name can
+  # tie on kube_pod_status_scheduled_time: the value has second resolution, so a
+  # fast replacement shares the cached old pod's scheduled time. A tie is not a
+  # generation selector, so the owner map must drop the pair instead of letting
+  # the lone cached old controller row claim the replacement's allocation. The
+  # allocation stays a namespace residual.
+  - name: ownerless same-timestamp replacement is not attributed to the stale controller
+    interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="tied-owner",pod="model",modelName="A100",UUID="GPU-tied-owner",gpu="0",hostname="gpu-node-tied-owner",node="gpu-node-tied-owner",odh_dcgm_workload_namespace="tied-owner",odh_dcgm_workload_pod="model",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_owner{namespace="tied-owner",pod="model",owner_kind="Job",owner_name="old-job",owner_is_controller="true",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="tied-owner",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '10 10x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="tied-owner",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '10 10x8'
+    promql_expr_test:
+      - expr: accelerator_pod_controller_owner{namespace="tied-owner"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_pod_owner{namespace="tied-owner"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_gpu_hours_allocated_by_owner{namespace="tied-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="tied-owner",vendor="nvidia"}'
+            value: 1
+
+  # A same-name replacement with a different controller and a later scheduled
+  # time: the newest generation's owner row survives the UID join, so the pair
+  # keeps a single owner. accelerator_gpu_hours_allocated carries no Pod UID, so
+  # cached allocation from the old generation (same namespace and pod name) is
+  # attributed to the replacement's controller for the overlap window instead
+  # of becoming a residual.
+  - name: later-generation replacement attributes the shared pod name to its controller
+    interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="replacement-owner",pod="model",modelName="A100",UUID="GPU-replacement-owner",gpu="0",hostname="gpu-node-replacement-owner",node="gpu-node-replacement-owner",odh_dcgm_workload_namespace="replacement-owner",odh_dcgm_workload_pod="model",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_owner{namespace="replacement-owner",pod="model",owner_kind="Job",owner_name="old-job",owner_is_controller="true",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_owner{namespace="replacement-owner",pod="model",owner_kind="Job",owner_name="new-job",owner_is_controller="true",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="replacement-owner",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '10 10x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="replacement-owner",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '20 20x8'
+    promql_expr_test:
+      - expr: accelerator_pod_owner{namespace="replacement-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_pod_owner{namespace="replacement-owner",pod="model",owner_kind="Job",owner_name="new-job"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_owner{namespace="replacement-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="replacement-owner",owner_kind="Job",owner_name="new-job",vendor="nvidia"}'
+            value: 1
+
+  # A same-name replacement's DCGM allocation can reach Prometheus before the
+  # federation publishes the new Pod's kube_pod_status_scheduled_time. While
+  # only the cached old generation is visible the generation guard has a single
+  # candidate, so its owner wins and the replacement's GPU-hours are attributed
+  # to the old controller until the new scheduled time arrives or the cached
+  # metadata expires. This pins that bounded gap (documented in
+  # ACCELERATOR_METRICS.md) instead of pretending it is a residual.
+  - name: replacement allocation before the new scheduled time keeps the cached owner
+    interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="pre-schedule-owner",pod="model",modelName="A100",UUID="GPU-pre-schedule-owner",gpu="0",hostname="gpu-node-pre-schedule-owner",node="gpu-node-pre-schedule-owner",odh_dcgm_workload_namespace="pre-schedule-owner",odh_dcgm_workload_pod="model",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_owner{namespace="pre-schedule-owner",pod="model",owner_kind="Job",owner_name="old-job",owner_is_controller="true",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_status_scheduled_time{namespace="pre-schedule-owner",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '10 10x8'
+    promql_expr_test:
+      - expr: accelerator_pod_owner{namespace="pre-schedule-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_pod_owner{namespace="pre-schedule-owner",pod="model",owner_kind="Job",owner_name="old-job"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_owner{namespace="pre-schedule-owner"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="pre-schedule-owner",owner_kind="Job",owner_name="old-job",vendor="nvidia"}'
             value: 1

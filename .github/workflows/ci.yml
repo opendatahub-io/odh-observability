@@ -77,6 +77,23 @@ jobs:
           sudo install -m 0755 promtool /usr/local/bin/promtool
           promtool --version
 
+      - name: Download and verify otelcol-contrib
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          OTELCOL_VERSION: 0.158.0
+          OTELCOL_SHA256: 7623348c295ec7b00d86c30040a30730f7e3537e813b34c880c1d5abb9bbe8d5
+        run: |
+          set -euo pipefail
+          archive="otelcol-contrib_${OTELCOL_VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" \
+            "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/${archive}"
+          printf '%s  %s\n' "$OTELCOL_SHA256" "$archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$archive" otelcol-contrib
+          sudo install -m 0755 otelcol-contrib /usr/local/bin/otelcol-contrib
+          otelcol-contrib --version
+
       - name: Run tests
         run: make test
 

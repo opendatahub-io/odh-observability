@@ -356,10 +356,34 @@ func wantAttributionGroups() []attributionGroupSpec {
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
-					record: "accelerator_pod_owner",
+					record: "accelerator_gpu_pod_generation",
+					expr: `max by (namespace, pod, uid) ` +
+						`(kube_pod_status_scheduled_time{odh_federation_source="model-resources"} ` +
+						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
+					noLabel: true,
+				},
+				{
+					record: "accelerator_pod_controller_owner",
 					expr: `max by (namespace, pod, owner_kind, owner_name) ` +
 						`(kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} ` +
-						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
+						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)) ` +
+						`and on (namespace, pod, uid) ` +
+						`(accelerator_gpu_pod_generation ` +
+						`== on (namespace, pod) group_left ` +
+						`max by (namespace, pod) (accelerator_gpu_pod_generation)) ` +
+						`and on (namespace, pod) ` +
+						`(count by (namespace, pod) ` +
+						`(accelerator_gpu_pod_generation ` +
+						`== on (namespace, pod) group_left ` +
+						`max by (namespace, pod) (accelerator_gpu_pod_generation)) ` +
+						`== 1))`,
+					noLabel: true,
+				},
+				{
+					record: "accelerator_pod_owner",
+					expr: `accelerator_pod_controller_owner ` +
+						`and on (namespace, pod) ` +
+						`(count by (namespace, pod) (accelerator_pod_controller_owner) == 1)`,
 					noLabel: true,
 				},
 			},
@@ -413,7 +437,7 @@ func wantAttributionGroups() []attributionGroupSpec {
 				},
 				{
 					record: "accelerator_gpu_hours_allocated_by_model",
-					expr:   `sum by (modelName) (accelerator_gpu_hours_allocated)`,
+					expr:   `sum by (namespace, modelName) (accelerator_gpu_hours_allocated)`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
@@ -424,6 +448,16 @@ func wantAttributionGroups() []attributionGroupSpec {
 				{
 					record: "accelerator_gpu_hours_allocated_by_namespace_queue",
 					expr:   `sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_owner",
+					expr: `sum by (namespace, owner_kind, owner_name) ` +
+						`((accelerator_gpu_hours_allocated ` +
+						`* on (namespace, pod) group_left (owner_kind, owner_name) ` +
+						`accelerator_pod_owner) or ` +
+						`(accelerator_gpu_hours_allocated ` +
+						`unless on (namespace, pod) accelerator_pod_owner))`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{

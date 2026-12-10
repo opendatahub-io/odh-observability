@@ -102,9 +102,14 @@ max by (namespace, pod, modelName, UUID, gpu, hostname, node)
 The utilization record replaces `present` with a 45-second
 `avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE[45s])` expression and applies the
 same freshness guard. `max` removes duplicate collector views during
-TargetAllocator failover. The timestamp guard prevents a released assignment
-and its successor from both being billed during a handoff. Equal timestamps
-are retained, so simultaneous time-sliced assignments remain visible.
+TargetAllocator failover. The collector's Prometheus exporter does not send
+sample timestamps (`send_timestamps` defaults to false), so Prometheus stamps
+cached and new series at the same scrape time. During a reassignment the
+previous and new pod can both be counted. The old series is expired
+`metric_expiration` (`90s`) after its last collection, not after the
+reassignment, so the overlap depends on the old series' remaining lifetime
+plus up to one scrape interval before Prometheus marks it stale. Equal
+timestamps keep simultaneous time-sliced assignments visible.
 
 The 45-second presence window tolerates jitter on the 30-second scrape lattice.
 Allocation normally clears within about two minutes after workload labels
@@ -146,6 +151,8 @@ No shape is silently omitted. The implementation status is:
     repository does not own cross-cluster federation, deduplication, region
     identity, or currency/rate-card policy. Aggregate separate cluster exports
     in the billing system.
+16. **Shape 16, GPU-hours per workload owner — delivered with
+    controller-owner and ambiguity limitations.**
 
 ## Recording-rule catalog
 
@@ -177,7 +184,9 @@ No shape is silently omitted. The implementation status is:
   `accelerator_gpu_hours_allocated`, plus `vendor` and optional `cluster`.
 - **Accuracy and limitations:** requires the DCGM profiling module. A missing
   profiler series is unknown activity, not zero activity and not full idle
-  time. The profiler value is already a 0–1 ratio.
+  time. The profiler value is normally a 0–1 ratio. The collector does not
+  clamp exporter-provided ratios; newer exporters can report pod/process
+  values above 1.0, and those values are preserved.
 
 #### `accelerator_gpu_memory_allocated_bytes`
 
@@ -320,28 +329,76 @@ No shape is silently omitted. The implementation status is:
 
 #### `accelerator_pod_owner`
 
-- **Role:** GPU-scoped owner map used by the supplementary workload-type
-  breakdown.
-- **Formula:**
+- **Role:** GPU-scoped, current-generation controller-owner map used by the
+  owner and supplementary workload-type breakdowns.
+- **Formula:** first map the scheduled time of GPU-attributed Pods into
+  `accelerator_gpu_pod_generation`, one series per `(namespace, pod, uid)`.
+  Scoping the federated `kube_pod_status_scheduled_time` scan here keeps the
+  owner rules proportional to GPU workloads instead of every Pod in the
+  cluster:
 
   ```promql
-  sum by (namespace, pod, owner_kind, owner_name)
+  max by (namespace, pod, uid)
+    (kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+     and on (namespace, pod)
+     (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
+  ```
+
+  then select the current generation's controller owner into
+  `accelerator_pod_controller_owner`:
+
+  ```promql
+  max by (namespace, pod, owner_kind, owner_name)
     (kube_pod_owner{
        odh_federation_source="model-resources",
        owner_is_controller="true"
      }
      and on (namespace, pod)
-     (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
+     (count by (namespace, pod) (accelerator_gpu_hours_allocated))
+     and on (namespace, pod, uid)
+     (accelerator_gpu_pod_generation
+      == on (namespace, pod) group_left
+      max by (namespace, pod) (accelerator_gpu_pod_generation))
+     and on (namespace, pod)
+     (count by (namespace, pod)
+      (accelerator_gpu_pod_generation
+       == on (namespace, pod) group_left
+       max by (namespace, pod) (accelerator_gpu_pod_generation))
+      == 1))
   ```
 
-- **Sources:** federated controller owners from `kube_pod_owner` and the
-  trusted allocation record.
+  The uniqueness guard makes the newest scheduled time a generation selector
+  only while it is unique: when a same-name replacement ties with the cached
+  old Pod, the newest generation is not identifiable and the pair is dropped.
+
+  then drop ambiguous Pods with more than one current owner to form
+  `accelerator_pod_owner`:
+
+  ```promql
+  accelerator_pod_controller_owner
+    and on (namespace, pod)
+    (count by (namespace, pod) (accelerator_pod_controller_owner) == 1)
+  ```
+
+- **Sources:** federated controller owners from `kube_pod_owner`, the
+  `accelerator_gpu_pod_generation` map built from federated
+  `kube_pod_status_scheduled_time`, and the trusted allocation record.
 - **Output labels:** `namespace`, `pod`, `owner_kind`, and `owner_name`.
   This record intentionally has no `vendor` label; a configured `cluster`
   label may still be added.
 - **Accuracy and limitations:** owners of non-GPU Pods are excluded. Only
-  controller owners are accepted. Ray worker Pods require the optional
-  KubeRay `kuberay_cluster_info` mapping described under workload type.
+  controller owners are accepted, and only the newest scheduled Pod UID is
+  eligible: a deleted Pod's cached owner row is ignored, so a same-name
+  ownerless replacement remains a namespace residual. That holds once the
+  replacement's scheduled-time sample is visible; DCGM and the federation
+  scrape independently, so a replacement allocation that appears first can be
+  attributed to the cached old controller until the new scheduled time arrives
+  or the old metadata expires. `kube_pod_status_scheduled_time` has second
+  resolution, so a fast replacement can tie with the cached old Pod; a tie
+  drops the owner row instead of guessing the generation. Pods with two
+  distinct current controller owners are omitted from the map. Ray worker Pods
+  require the optional KubeRay `kuberay_cluster_info` mapping described under
+  workload type.
 
 ### Shape 2: GPU-hours per tenant
 
@@ -463,17 +520,25 @@ No shape is silently omitted. The implementation status is:
 ### Shape 6: GPU-hours per GPU family
 
 - **Recording rule:** `accelerator_gpu_hours_allocated_by_model`.
-- **Formula:** `sum by (modelName) (accelerator_gpu_hours_allocated)`.
+- **Formula:** `sum by (namespace, modelName)
+  (accelerator_gpu_hours_allocated)`.
 - **Sources:** `accelerator_gpu_hours_allocated`.
-- **Attribution labels:** `modelName`, `vendor`, and optional `cluster`.
-  Tenant and Pod labels are intentionally dropped.
+- **Attribution labels:** `namespace`, `modelName`, `vendor`, and optional
+  `cluster`. Pod labels are intentionally dropped.
 - **Accuracy and limitations:** a missing DCGM product name is not assigned
-  to a synthetic family. This shape is cluster-wide by default; use the
-  tenant shape when tenant attribution is required.
+  to a synthetic family. The shape keeps `namespace` so authorized
+  tenant-scoped queries can return it.
+- **Cluster-wide per-family query:** aggregate the namespaced shape through
+  the cluster-wide lane with
+  `sum by (modelName) (accelerator_gpu_hours_allocated_by_model)`. Shape 3 is
+  the total across all families and cannot replace this breakdown.
 - **Point query:**
 
   ```promql
-  accelerator_gpu_hours_allocated_by_model{modelName="NVIDIA-A100-SXM4-40GB"}
+  accelerator_gpu_hours_allocated_by_model{
+    namespace="team-a",
+    modelName="NVIDIA-A100-SXM4-40GB",
+  }
   ```
 
 - **Range total:**
@@ -481,7 +546,8 @@ No shape is silently omitted. The implementation status is:
   ```promql
   sum_over_time(
     accelerator_gpu_hours_allocated_by_model{
-      modelName="NVIDIA-A100-SXM4-40GB"
+      namespace="team-a",
+      modelName="NVIDIA-A100-SXM4-40GB",
     }[1h]
   ) * 15 / 3600
   ```
@@ -764,6 +830,54 @@ is a lower bound during collection gaps.
 
   ```promql
   accelerator_gpu_energy_watt_seconds_by_namespace{namespace="team-a"}
+  ```
+
+### Shape 16: GPU-hours per workload owner
+
+- **Recording rule:** `accelerator_gpu_hours_allocated_by_owner`.
+- **Formula:** join `accelerator_gpu_hours_allocated` to
+  `accelerator_pod_owner` on `(namespace, pod)` and `sum by (namespace,
+  owner_kind, owner_name)`. `accelerator_pod_owner` keeps only the newest Pod
+  generation's controller owner and drops tied or ambiguous owners; pods
+  without owner metadata, with an ambiguous owner, or whose generation cannot
+  be identified remain as a namespace residual with no owner labels. The
+  limitations below cover the window before a replacement's metadata is
+  federated.
+- **Sources:** `accelerator_gpu_hours_allocated`, federated `kube_pod_owner`,
+  and federated `kube_pod_status_scheduled_time` (to select the current Pod
+  generation).
+- **Attribution labels:** `namespace`, `owner_kind`, `owner_name`, `vendor`,
+  and optional `cluster`. The ownerless or ambiguous residual carries only
+  `namespace`, `vendor`, and optional `cluster`.
+- **Accuracy and limitations:** a missing `kube_pod_owner` row, two
+  distinct controller owners for one current Pod UID, or a same-second
+  scheduled-time tie between the old and new Pod generation omits owner
+  attribution rather than inventing one. Owner metadata is filtered to the
+  newest scheduled Pod UID, so a deleted pod's cached controller row is
+  ignored and a same-name ownerless replacement remains a namespace residual.
+  When the old and new generations have different scheduled times, the
+  replacement's controller is selected even while both cached owner rows
+  exist. `accelerator_gpu_hours_allocated` carries no Pod UID, so cached
+  allocation from the old generation (same namespace and pod name) is
+  attributed to that controller for the overlap window instead of becoming a
+  residual. The same applies in the other direction before the replacement's
+  scheduled time reaches federation: while only the old generation is visible,
+  a replacement allocation that arrives first is attributed to the cached old
+  controller until the new scheduled time appears. Namespace totals still
+  include those pods. The owner is the controller (for example `ReplicaSet` or
+  `Job`), not a human user.
+- **Point query:**
+
+  ```promql
+  accelerator_gpu_hours_allocated_by_owner{namespace="team-a"}
+  ```
+
+- **Range total:**
+
+  ```promql
+  sum_over_time(
+    accelerator_gpu_hours_allocated_by_owner{namespace="team-a"}[1h]
+  ) * 15 / 3600
   ```
 
 ### Supplementary workload-type dimension
@@ -1158,10 +1272,13 @@ Shape 5 served model:
   accelerator_gpu_hours_allocated_by_served_model{namespace="team-a",served_model="fraud-detector"}
 
 Shape 6 GPU family:
-  accelerator_gpu_hours_allocated_by_model{modelName="NVIDIA-A100-SXM4-40GB"}
+  accelerator_gpu_hours_allocated_by_model{namespace="team-a",modelName="NVIDIA-A100-SXM4-40GB"}
 
 Shape 7 device:
   accelerator_gpu_hours_allocated_by_device{namespace="team-a",UUID="GPU-1234"}
+
+Shape 16 owner:
+  accelerator_gpu_hours_allocated_by_owner{namespace="team-a"}
 
 Queue slice:
   accelerator_gpu_hours_allocated_by_namespace_queue{namespace="team-a",label_kueue_x_k8s_io_cluster_queue_name="training-cq"}
@@ -1320,9 +1437,9 @@ deployed:
    must still be successful.
 5. For a non-Perses cluster-wide exporter, confirm that an additive
    NetworkPolicy admits its exact namespace and pod labels to TCP/8444 before
-   testing authorization. Then run the cluster-wide Shape 3 and Shape 6
-   queries through the `8444` lane using a `cluster-monitoring-view` identity.
-   Query Shapes 9–11 through `8443` for a tenant, or use `8444` only for an
+   testing authorization. Then run the cluster-wide Shape 3 query through the
+   `8444` lane using a `cluster-monitoring-view` identity. Query Shape 6 and
+   Shapes 9–11 through `8443` for a tenant, or use `8444` only for an
    all-tenant export or direct validation of their cluster-scoped Kueue inputs.
 6. Save the JSON responses and run the CSV converter. Verify that tenant,
    metric units, converted totals, GPU model, `gpu_tier`, and Cohort columns
