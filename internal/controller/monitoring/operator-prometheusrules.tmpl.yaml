@@ -62,20 +62,20 @@ spec:
 
         - alert: FederatedResourceScrapeTargetDown
           expr: |
-            absent(up{job="data-science-prometheus-resources-monitor"}) or up{job="data-science-prometheus-resources-monitor"} == 0
+            absent(up{job="data-science-prometheus-resources"}) or up{job="data-science-prometheus-resources"} == 0
           for: 10m
           labels:
             severity: critical
           annotations:
             summary: "Federated model-resource scrape target is down"
-            description: "The data-science-prometheus-resources-monitor target has been down for more than 10 minutes. Federated model-resource data is not reaching the Data Science Prometheus."
+            description: "The data-science-prometheus-resources target has been down for more than 10 minutes. Federated model-resource data is not reaching the Data Science Prometheus."
             triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
 
         - alert: FederatedModelResourceDataMissing
           expr: |
             # absent_over_time supplies the ten-minute persistence window;
             # do not add a second for: clause or detection doubles.
-            (up{job="data-science-prometheus-resources-monitor"} == 1)
+            (up{job="data-science-prometheus-resources"} == 1)
             and on()
             absent_over_time(kube_pod_start_time{odh_federation_source="model-resources"}[10m])
           labels:

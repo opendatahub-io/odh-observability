@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -95,6 +96,17 @@ var committedFederatedMetricFamilies = []string{
 	"workload_updated_replicas",
 }
 
+// These lifecycle families are populated by the running fixture itself.
+// Condition-dependent families remain optional because their source series are
+// intentionally sparse when the corresponding condition is false.
+var fixtureBackedFederatedMetricFamilies = map[string]struct{}{
+	"workload_container_restarts_total": {},
+	"workload_pod_phase":                {},
+	"workload_pod_ready":                {},
+	"workload_pod_scheduled_time":       {},
+	"workload_pod_start_time":           {},
+}
+
 type prometheusQueryRangeResponse struct {
 	Status string `json:"status"`
 	Data   struct {
@@ -174,6 +186,7 @@ func (tc *MonitoringTestCtx) ValidateFederatedDataDelivery(t *testing.T) {
 	// A real workload provides a positive control for latency, freshness,
 	// provenance, and disappearance after source deletion.
 	fixture := modelResourceFixturePod(namespace)
+	fixture.SetOwnerReferences([]metav1.OwnerReference{namespaceOwnerReference(t, tc, namespace)})
 	fixtureCreated := time.Now()
 	tc.createFixtureResource(t, gvk.Pod, fixture)
 	t.Cleanup(func() {
@@ -185,15 +198,17 @@ func (tc *MonitoringTestCtx) ValidateFederatedDataDelivery(t *testing.T) {
 	waitForFederatedFixtureRunning(t, tc, namespace, fixture.Name)
 
 	fixtureQuery := `workload_pod_start_time{pod="cpu-limit-fixture"}`
+	fixtureFreshnessQuery := `timestamp(workload_pod_start_time{pod="cpu-limit-fixture"})`
 	deliveryStarted := time.Now()
 	fixtureResponse := waitForFederatedFixtureDelivery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureQuery)
 	t.Logf("federated fixture delivery latency from pod creation to first query result: %s", time.Since(fixtureCreated))
 	require.NotEmpty(t, fixtureResponse.Data.Result)
 	assertNamespaceOnlySeries(t, fixtureResponse.Data.Result, namespace)
-	validateFederatedFixtureFreshness(t, fixtureResponse, time.Now())
+	freshnessResponse := waitForFederatedFixtureDelivery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureFreshnessQuery)
+	validateFederatedFixtureFreshness(t, freshnessResponse, time.Now())
 
 	validateFederatedFixtureProvenanceAndDeduplication(t, tc, proxyClient, routeHost, viewer, namespace)
-	validateCommittedFederatedFamilies(t, tc, proxyClient, routeHost, viewer, namespace)
+	validateCommittedFederatedFamilies(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
 	rangeBytes, rangeSeries := validateFederatedRangeQuery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureQuery)
 	t.Logf("federated range-query evidence: bytes=%d series=%d elapsed=%s", rangeBytes, rangeSeries, time.Since(deliveryStarted))
 	validateFederatedNamespaceIsolation(t, tc, proxyClient, routeHost, viewer, foreignViewer, foreignNamespace, fixtureQuery)
@@ -243,8 +258,10 @@ func validateFederatedFixtureFreshness(t *testing.T, response prometheusQueryRes
 	t.Helper()
 	for _, result := range response.Data.Result {
 		require.Len(t, result.Value, 2)
-		timestamp, ok := result.Value[0].(float64)
-		require.True(t, ok, "instant-query sample timestamp must be numeric")
+		timestampText, ok := result.Value[1].(string)
+		require.True(t, ok, "timestamp() sample value must be a string")
+		timestamp, err := strconv.ParseFloat(timestampText, 64)
+		require.NoError(t, err, "timestamp() sample value must be numeric")
 		sampleAge := observedAt.Sub(time.Unix(0, int64(timestamp*float64(time.Second))))
 		require.GreaterOrEqual(t, sampleAge, -time.Minute, "sample timestamp is unexpectedly in the future")
 		require.LessOrEqual(t, sampleAge, federatedDeliveryMaxSampleAge,
@@ -288,7 +305,7 @@ func validateCommittedFederatedFamilies(
 	t *testing.T,
 	tc *MonitoringTestCtx,
 	proxyClient *http.Client,
-	routeHost, token, namespace string,
+	routeHost, token, namespace, fixtureName string,
 ) {
 	t.Helper()
 	for _, family := range committedFederatedMetricFamilies {
@@ -300,7 +317,41 @@ func validateCommittedFederatedFamilies(
 			require.LessOrEqual(t, len(response.Data.Result), federatedDeliveryMaxSeries)
 			require.LessOrEqual(t, bodyBytes, namespaceProxyMaxResponseSize)
 			assertNamespaceOnlySeries(t, response.Data.Result, namespace)
+			if _, required := fixtureBackedFederatedMetricFamilies[family]; required {
+				requireFederatedFixtureSeries(t, response.Data.Result, namespace, fixtureName, family)
+			}
 		})
+	}
+}
+
+func requireFederatedFixtureSeries(
+	t *testing.T,
+	series []struct {
+		Metric map[string]string `json:"metric"`
+		Value  []any             `json:"value"`
+	},
+	namespace, fixtureName, family string,
+) {
+	t.Helper()
+	for _, result := range series {
+		if result.Metric["namespace"] == namespace && result.Metric["pod"] == fixtureName {
+			return
+		}
+	}
+	require.Failf(t, "missing fixture series", "family %q did not return fixture pod %q in namespace %q", family, fixtureName, namespace)
+}
+
+func namespaceOwnerReference(t *testing.T, tc *MonitoringTestCtx, namespace string) metav1.OwnerReference {
+	t.Helper()
+	owner := &unstructured.Unstructured{}
+	owner.SetGroupVersionKind(gvk.Namespace)
+	require.NoError(t, tc.Client().Get(tc.Context(), types.NamespacedName{Name: namespace}, owner))
+	require.NotEmpty(t, owner.GetUID(), "fixture namespace must have a UID before creating owned resources")
+	return metav1.OwnerReference{
+		APIVersion: "v1",
+		Kind:       "Namespace",
+		Name:       namespace,
+		UID:        owner.GetUID(),
 	}
 }
 

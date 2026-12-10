@@ -175,7 +175,7 @@ tests:
   # FederatedResourceScrapeTargetDown
   - interval: 1m
     input_series:
-      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+      - series: 'up{job="data-science-prometheus-resources"}'
         values: "1x15"
       - series: 'kube_pod_start_time{namespace="team-a",pod="model-a",odh_federation_source="model-resources"}'
         values: "1x15"
@@ -186,7 +186,7 @@ tests:
 
   - interval: 1m
     input_series:
-      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+      - series: 'up{job="data-science-prometheus-resources"}'
         values: "0x15"
     alert_rule_test:
       - eval_time: 12m
@@ -194,17 +194,17 @@ tests:
         exp_alerts:
           - exp_labels:
               alertname: FederatedResourceScrapeTargetDown
-              job: "data-science-prometheus-resources-monitor"
+              job: "data-science-prometheus-resources"
               severity: critical
             exp_annotations:
               summary: "Federated model-resource scrape target is down"
-              description: "The data-science-prometheus-resources-monitor target has been down for more than 10 minutes. Federated model-resource data is not reaching the Data Science Prometheus."
+              description: "The data-science-prometheus-resources target has been down for more than 10 minutes. Federated model-resource data is not reaching the Data Science Prometheus."
               triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
 
   # FederatedModelResourceDataMissing
   - interval: 1m
     input_series:
-      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+      - series: 'up{job="data-science-prometheus-resources"}'
         values: "1x15"
     alert_rule_test:
       - eval_time: 12m
@@ -212,7 +212,7 @@ tests:
         exp_alerts:
           - exp_labels:
               alertname: FederatedModelResourceDataMissing
-              job: "data-science-prometheus-resources-monitor"
+              job: "data-science-prometheus-resources"
               severity: warning
             exp_annotations:
               summary: "Federated model-resource data is stale or missing"
@@ -221,7 +221,7 @@ tests:
 
   - interval: 1m
     input_series:
-      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+      - series: 'up{job="data-science-prometheus-resources"}'
         values: "1x30"
       - series: 'kube_pod_start_time{namespace="team-a",pod="model-a",odh_federation_source="model-resources"}'
         values: "1 1"
@@ -231,7 +231,7 @@ tests:
         exp_alerts:
           - exp_labels:
               alertname: FederatedModelResourceDataMissing
-              job: "data-science-prometheus-resources-monitor"
+              job: "data-science-prometheus-resources"
               severity: warning
             exp_annotations:
               summary: "Federated model-resource data is stale or missing"
@@ -240,7 +240,7 @@ tests:
 
   - interval: 1m
     input_series:
-      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+      - series: 'up{job="data-science-prometheus-resources"}'
         values: "1x15"
       - series: 'kube_pod_start_time{namespace="team-a",pod="model-a",odh_federation_source="model-resources"}'
         values: "1x15"

@@ -1386,6 +1386,7 @@ func (tc *MonitoringTestCtx) requestServiceAccountToken(t *testing.T, namespace,
 func (tc *MonitoringTestCtx) metricsViewerToken(t *testing.T, name, namespace string) string {
 	t.Helper()
 	tc = tc.WithT(t)
+	roleOwner := namespaceOwnerReference(t, tc, namespace)
 
 	tc.EventuallyResourceCreatedOrPatched(
 		WithMinimalObject(gvk.ServiceAccount, types.NamespacedName{
@@ -1399,6 +1400,7 @@ func (tc *MonitoringTestCtx) metricsViewerToken(t *testing.T, name, namespace st
 			Namespace: namespace,
 		}),
 		WithMutateFunc(func(u *unstructured.Unstructured) error {
+			u.SetOwnerReferences([]metav1.OwnerReference{roleOwner})
 			u.Object["rules"] = []any{map[string]any{
 				"apiGroups": []any{"metrics.k8s.io"},
 				"resources": []any{"pods"},
