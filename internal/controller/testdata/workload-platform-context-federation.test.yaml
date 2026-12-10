@@ -3,9 +3,9 @@ evaluation_interval: 30s
 tests:
   - interval: 30s
     input_series:
-      - series: 'kube_pod_spec_node_name{namespace="team",pod="model",uid="uid-model",node="worker-1"}'
+      - series: 'kube_pod_info{namespace="team",pod="model",uid="uid-model",node="worker-1"}'
         values: '1 1'
-      - series: 'kube_pod_spec_node_name{namespace="team",node="worker-1"}'
+      - series: 'kube_pod_info{namespace="team",node="worker-1"}'
         values: '1 1'
       - series: 'kube_pod_status_reason{namespace="team",pod="model",reason="Evicted"}'
         values: '1 1'
@@ -30,7 +30,7 @@ tests:
       - expr: '@@POD_NODE_MATCHER@@'
         eval_time: 30s
         exp_samples:
-          - labels: 'kube_pod_spec_node_name{namespace="team",node="worker-1",pod="model",uid="uid-model"}'
+          - labels: 'kube_pod_info{namespace="team",node="worker-1",pod="model",uid="uid-model"}'
             value: 1
       - expr: '@@POD_EVICTED_MATCHER@@'
         eval_time: 30s

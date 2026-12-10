@@ -296,7 +296,7 @@ func TestPlatformContextFederationScrapeIsSanitizedAndAuthenticated(t *testing.T
 		t.Fatalf("platform-context federation job must have exactly three metric matchers: found=%t params=%v error=%v", found, params, err)
 	}
 	for _, want := range []string{
-		`{__name__="kube_pod_spec_node_name", namespace=~".+", pod=~".+", node=~".+"}`,
+		`{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}`,
 		`{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}`,
 		`{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}`,
 	} {

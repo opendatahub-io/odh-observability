@@ -93,7 +93,7 @@ func TestPromtoolPlatformContextFederationSelectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacer := strings.NewReplacer(
-		"@@POD_NODE_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_spec_node_name`),
+		"@@POD_NODE_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_info`),
 		"@@POD_EVICTED_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_status_reason`),
 		"@@NETWORK_MATCHER@@", matcherWithPrefix(`{__name__=~"container_network_`),
 	)

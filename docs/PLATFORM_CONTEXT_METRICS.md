@@ -35,7 +35,7 @@ Consumers must use the recorded families rather than depending on raw names.
 | --- | --- | --- | --- |
 | Pod placement | `workload_pod_node` | DS namespace proxy | **RHOAI-queryable** when `namespace`, `pod`, and `node` are present |
 | Eviction | `workload_pod_evicted` | DS namespace proxy | **RHOAI-queryable** for the active `Evicted` reason |
-| Network receive/transmit bytes | `workload_pod_network_{receive,transmit}_bytes_per_second` | DS namespace proxy | **RHOAI-queryable** when stable `namespace`, `pod`, and `interface` labels exist |
+| Network receive/transmit bytes | `workload_pod_network_{receive,transmit}_bytes_per_second` | DS namespace proxy | **RHOAI-queryable** when stable `namespace`, `pod`, `interface`, and verified `uid` labels exist |
 | Network receive/transmit errors | `workload_pod_network_{receive,transmit}_errors_per_second` | DS namespace proxy | **RHOAI-queryable** under the same label contract |
 | Network receive/transmit drops | `workload_pod_network_{receive,transmit}_drops_per_second` | DS namespace proxy | **RHOAI-queryable** under the same label contract |
 | Readiness, phase, restarts, and unschedulable state | Existing `workload_pod_*` and `workload_container_*` families | DS namespace proxy | **RHOAI-queryable** through workload-lifecycle rules |
@@ -60,8 +60,8 @@ implementation of “affects this workload.”
   numeric measurement.
 - **Labels:** `namespace`, `pod`, `node`, and `uid` when the source provides
   the pod UID.
-- **Source:** `kube_pod_spec_node_name` with non-empty `namespace`, `pod`, and
-  `node` labels.
+- **Source:** `kube_pod_info` with non-empty `namespace`, `pod`, and `node`
+  labels. The source UID is retained when available.
 - **Reduction:** `max by (namespace,pod,uid,node)`, with conflicting node
   identities removed by a fail-closed uniqueness check.
 - **Empty data:** a missing series means the pod is not scheduled, the source
@@ -69,8 +69,8 @@ implementation of “affects this workload.”
   conflicting. Use lifecycle phase and unschedulable signals to distinguish
   those cases; do not turn absence into an empty-string node.
 
-The minimal node-name family is used instead of `kube_pod_info`, so host IP,
-pod IP, creator, and other unrelated pod metadata are not promoted.
+`kube_pod_info` is reduced before tenant storage, so host IP, pod IP, creator,
+and other unrelated pod metadata are not promoted.
 
 ### `workload_pod_evicted`
 
@@ -99,10 +99,10 @@ The six network families are normalized from monotonic counters:
 | `transmit_drops_per_second` | `container_network_transmit_packets_dropped_total` | packets/second |
 
 The full family names have the prefix
-`workload_pod_network_`. Each output series has `namespace`, `pod`, and
-`interface`, plus `uid` when the source provides it. The `interface` label is
-retained to prevent adding a source's aggregate series to its per-interface
-series. A workload total is:
+`workload_pod_network_`. Each output series has `namespace`, `pod`, `interface`,
+and the verified pod-generation `uid`. The `interface` label is retained to
+prevent adding a source's aggregate series to its per-interface series. A
+workload total is:
 
 ```promql
 sum by (namespace, pod) (
@@ -111,17 +111,24 @@ sum by (namespace, pod) (
 ```
 
 Rules use a five-minute `rate()` window and evaluate every 30 seconds. The
-rate is emitted only while the newest source sample is within 90 seconds and
-the window contains no counter reset. A rate requires enough counter samples;
-a newly created, stopped, stale, reset, or unsupported source can therefore
-produce no series. A fresh zero rate is a real “no observed
-errors/drops/traffic” value. Missing data remains unknown.
+rate is emitted only while the newest sample delivered to the tenant
+Prometheus is within 90 seconds of rule evaluation, the counter carries a UID
+matching a current verified `kube_pod_info` generation, and the window contains
+no counter reset. This is a delivery-freshness bound, not a source-collection
+freshness guarantee: if federation continues to return an upstream stale
+series, each successful tenant scrape can refresh its delivery timestamp and
+the rate can remain published. If delivery stops, the 90-second guard, plus up
+to one 30-second rule-evaluation interval, suppresses the rate within roughly
+120 seconds of the last successful delivery. A rate also requires enough
+counter samples; a newly created, stopped, stale, reset, reused-without-UID,
+or unsupported source can therefore produce no series. A fresh zero rate is a
+real “no observed errors/drops/traffic” value. Missing data remains unknown.
 
-The source contract requires stable `namespace`, `pod`, and `interface`
-labels. Container-runtime variants that use different labels are not
-normalized by guessing label names. Until a tested adapter exists, those
-variants are unavailable rather than tenant-visible under a misleading
-identity.
+The source contract requires stable `namespace`, `pod`, `interface`, and
+verified pod-generation `uid` labels. Container-runtime variants that use
+different labels are not normalized by guessing label names. Until a tested
+adapter exists, those variants are unavailable rather than tenant-visible
+under a misleading identity.
 
 ## Federated input allowlist
 
@@ -129,7 +136,7 @@ The federation receiver permits the following platform-context selectors in
 addition to the existing resource and lifecycle selectors:
 
 ```text
-{__name__="kube_pod_spec_node_name", namespace=~".+", pod=~".+", node=~".+"}
+{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}
 {__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}
 {__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}
 ```
@@ -178,7 +185,7 @@ Consumers must preserve these outcomes:
 | Empty successful vector | No eligible series was returned; this is not automatically “healthy” |
 | Missing placement | Unscheduled, source unavailable, stale data, or pod generation mismatch |
 | Missing eviction | No active eviction was observed only when independent fresh pod status exists; otherwise unknown |
-| Missing network rate | Not enough samples, unsupported runtime labels, stopped/stale source, or no eligible interface |
+| Missing network rate | Not enough samples, unsupported runtime labels, stopped/stale source, missing or unverified pod generation, or no eligible interface |
 | Query error, partial response, unauthorized response | Availability/authorization failure, not a workload zero |
 
 Recording rules do not fabricate zeros for absent limits, owners, placement,
@@ -191,15 +198,15 @@ should display “not available” or “unknown” until independent evidence s
 The namespace-linked design is approved for this implementation because:
 
 - every new input requires non-empty namespace and pod labels at federation;
-- the placement input is the minimal node-name family rather than broad pod
-  metadata;
+- the placement input is `kube_pod_info`, reduced to namespace, pod, UID, and
+  node rather than broad pod metadata;
 - the receiver overwrites, and rules require, a trusted federation marker;
-- network outputs retain only namespace, pod, interface, and optional UID
+- network outputs retain only namespace, pod, interface, and verified UID
   identity;
 - no raw node-only, cluster-capacity, kubelet, scheduler, or other-tenant
   series is federated;
 - no cluster-wide aggregation is published through the namespace proxy;
-- network output cardinality is bounded by pods, interfaces, and optional UIDs,
+- network output cardinality is bounded by pods, interfaces, and verified UIDs,
   and the source allowlist contains only six counter families;
 - source labels are reduced before platform-context samples enter the tenant
   store;
