@@ -229,7 +229,7 @@ func reservedRecordingRuleNames(t *testing.T) []string {
 	t.Helper()
 	recordRE := regexp.MustCompile(`(?m)^\s*- record:\s*(\S+)`)
 	var names []string
-	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate} {
+	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate, WorkloadPlatformContextRulesTemplate} {
 		templateBytes, err := resourcesFS.ReadFile(path)
 		if err != nil {
 			t.Fatalf("reading %s: %v", path, err)

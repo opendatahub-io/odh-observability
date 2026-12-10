@@ -314,7 +314,38 @@ spec:
               static_configs:
                 - targets:
                     - prometheus-k8s.openshift-monitoring.svc:9091
-      {{- end }}
+            - job_name: 'cluster-prometheus-workload-platform-context'
+              # Keep platform-context inputs separate so their high-cardinality
+              # source labels can be reduced before they enter the tenant store.
+              scrape_interval: 30s
+              scrape_timeout: 10s
+              scheme: https
+              metrics_path: /federate
+              params:
+                'match[]':
+                  - '{__name__="kube_pod_spec_node_name", namespace=~".+", pod=~".+", node=~".+"}'
+                  - '{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}'
+                  - '{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}'
+              bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+              tls_config:
+                ca_file: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
+                server_name: prometheus-k8s.openshift-monitoring.svc
+              honor_labels: true
+              metric_relabel_configs:
+                - action: replace
+                  target_label: odh_federation_source
+                  replacement: model-resources
+                - action: labeldrop
+                  regex: 'prometheus(_replica)?'
+                # Recording rules need only these identity dimensions. This
+                # prevents cAdvisor IDs, images, container names, and scrape
+                # metadata from entering the tenant Prometheus.
+                - action: labelkeep
+                  regex: '__name__|namespace|pod|uid|node|interface|reason|odh_federation_source'
+              static_configs:
+                - targets:
+                    - prometheus-k8s.openshift-monitoring.svc:9091
+       {{- end }}
       otlp:
         protocols:
           grpc:

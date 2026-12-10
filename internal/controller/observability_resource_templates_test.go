@@ -740,6 +740,124 @@ func TestWorkloadLifecycleRulesTemplateContract(t *testing.T) {
 	})
 }
 
+func TestWorkloadPlatformContextRulesTemplateContract(t *testing.T) {
+	renderData := func(clusterName string) map[string]any {
+		return map[string]any{
+			"ClusterName": clusterName,
+			"Namespace":   testMonitoringNamespace,
+		}
+	}
+	wantGroups := []string{
+		"rhoai.workload.network",
+		"rhoai.workload.placement",
+	}
+	wantRecords := []string{
+		"workload_pod_evicted",
+		"workload_pod_network_receive_bytes_per_second",
+		"workload_pod_network_receive_drops_per_second",
+		"workload_pod_network_receive_errors_per_second",
+		"workload_pod_network_transmit_bytes_per_second",
+		"workload_pod_network_transmit_drops_per_second",
+		"workload_pod_network_transmit_errors_per_second",
+		"workload_pod_node",
+	}
+	slices.Sort(wantRecords)
+
+	assertRules := func(t *testing.T, resources []unstructured.Unstructured, clusterName string) {
+		t.Helper()
+		if len(resources) != 1 {
+			t.Fatalf("expected one PrometheusRule, got %d", len(resources))
+		}
+		rule := resources[0]
+		if rule.GetKind() != "PrometheusRule" || rule.GetName() != "data-science-workload-platform-context-recording-rules" {
+			t.Fatalf("unexpected resource %s/%s", rule.GetKind(), rule.GetName())
+		}
+		if rule.GetNamespace() != testMonitoringNamespace {
+			t.Errorf("PrometheusRule must deploy into the monitoring namespace, got %q", rule.GetNamespace())
+		}
+		groups, found, err := unstructured.NestedSlice(rule.Object, "spec", "groups")
+		if err != nil || !found {
+			t.Fatalf("recording rule groups: found=%t error=%v", found, err)
+		}
+		gotGroups := make([]string, 0, len(groups))
+		var gotRecords []string
+		for _, rawGroup := range groups {
+			group, ok := rawGroup.(map[string]any)
+			if !ok {
+				t.Fatalf("group has unexpected type %T", rawGroup)
+			}
+			groupName, ok := group["name"].(string)
+			if !ok {
+				t.Fatalf("group name has unexpected type %T", group["name"])
+			}
+			gotGroups = append(gotGroups, groupName)
+			rawRules, ok := group["rules"].([]any)
+			if !ok || len(rawRules) == 0 {
+				t.Fatalf("group %v has no rules", groupName)
+			}
+			for _, rawRule := range rawRules {
+				record, ok := rawRule.(map[string]any)
+				if !ok {
+					t.Fatalf("rule has unexpected type %T", rawRule)
+				}
+				recordName, ok := record["record"].(string)
+				if !ok {
+					t.Fatalf("record name has unexpected type %T", record["record"])
+				}
+				gotRecords = append(gotRecords, recordName)
+				expr, _ := record["expr"].(string)
+				if !strings.Contains(expr, `odh_federation_source="model-resources"`) {
+					t.Errorf("recording rule %v must use the trusted federation marker: %q", recordName, expr)
+				}
+				if !strings.Contains(expr, "namespace") || !strings.Contains(expr, "pod") {
+					t.Errorf("recording rule %v must keep namespace and pod identity: %q", recordName, expr)
+				}
+				if strings.Contains(expr, "kube_node_") {
+					t.Errorf("tenant platform-context rule %v must not consume raw node metrics: %q", recordName, expr)
+				}
+				if strings.Contains(recordName, "network_") && !strings.Contains(expr, "rate(") {
+					t.Errorf("network rule %v must normalize counters to a per-second rate: %q", recordName, expr)
+				}
+				if strings.Contains(recordName, "network_") {
+					for _, fragment := range []string{"timestamp(", "resets(", "uid"} {
+						if !strings.Contains(expr, fragment) {
+							t.Errorf("network rule %v must guard stale/reset-contaminated generations with %q: %q", recordName, fragment, expr)
+						}
+					}
+				}
+				labels, hasLabels := record["labels"].(map[string]any)
+				if clusterName == "" {
+					if hasLabels {
+						t.Errorf("recording rule %v must carry no static labels without a cluster name, got %#v", recordName, labels)
+					}
+					continue
+				}
+				if !hasLabels || !reflect.DeepEqual(labels, map[string]any{"cluster": clusterName}) {
+					t.Errorf("recording rule %v must carry only the cluster label, got %#v", recordName, record["labels"])
+				}
+			}
+		}
+		slices.Sort(gotGroups)
+		if !slices.Equal(gotGroups, wantGroups) {
+			t.Errorf("unexpected rule groups: got %v, want %v", gotGroups, wantGroups)
+		}
+		slices.Sort(gotRecords)
+		if !slices.Equal(gotRecords, wantRecords) {
+			t.Errorf("unexpected recording rules: got %v, want %v", gotRecords, wantRecords)
+		}
+	}
+
+	t.Run("renders the curated workload platform context rules", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, WorkloadPlatformContextRulesTemplate, renderData(""))
+		assertRules(t, resources, "")
+	})
+
+	t.Run("adds the cluster label to every rule when a cluster name is set", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, WorkloadPlatformContextRulesTemplate, renderData("hub-spoke-1"))
+		assertRules(t, resources, "hub-spoke-1")
+	})
+}
+
 func stringMap(in map[string]string) map[string]any {
 	out := make(map[string]any, len(in))
 	for k, v := range in {
@@ -779,6 +897,7 @@ func TestDeployMonitoringStackWithQuerierIncludesTelemetryResources(t *testing.T
 		AcceleratorRecordingRulesTemplate,
 		AcceleratorAttributionRulesTemplate,
 		WorkloadLifecycleRulesTemplate,
+		WorkloadPlatformContextRulesTemplate,
 		PrometheusRouteTemplate,
 		PrometheusServiceOverrideTemplate,
 		PrometheusNetworkPolicyTemplate,
