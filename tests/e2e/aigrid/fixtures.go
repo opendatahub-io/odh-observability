@@ -66,14 +66,7 @@ func (m MaaSClient) request(ctx context.Context, method, path string, body, into
 		return errors.New("construct MaaS management request")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	data, err := doRequest(m.Client, req)
-	if err != nil {
-		return err
-	}
-	if into != nil && json.Unmarshal(data, into) != nil {
-		return errors.New("invalid JSON response from MaaS management API")
-	}
-	return nil
+	return doRequest(m.Client, req, into)
 }
 
 // Fixture creates a fresh subscription and matching key. Register Cleanup before
@@ -85,9 +78,18 @@ type Fixture struct {
 	Spoke  Spoke
 	Name   string
 
-	objects       []*unstructured.Unstructured
-	keyID         string
-	mintAttempted bool
+	objects         []*unstructured.Unstructured
+	keyID           string
+	unverifiedKeyID string
+	mintAttempted   bool
+	keysRevoked     bool
+}
+
+type keyMetadata struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Subscription string `json:"subscription"`
+	Ephemeral    bool   `json:"ephemeral"`
 }
 
 func NewFixture(c client.Client, api MaaSClient, spoke Spoke) *Fixture {
@@ -139,23 +141,22 @@ func (f *Fixture) Prepare(ctx context.Context, interval, timeout time.Duration) 
 		return "", fmt.Errorf("fresh MaaS policy/subscription and downstream token-policy enforcement: %w", err)
 	}
 	var minted struct {
-		ID           string `json:"id"`
-		Key          string `json:"key"`
-		Subscription string `json:"subscription"`
-		Ephemeral    bool   `json:"ephemeral"`
+		keyMetadata
+
+		Key string `json:"key"`
 	}
-	f.mintAttempted = true
+	f.keyID, f.unverifiedKeyID, f.mintAttempted, f.keysRevoked = "", "", true, false
 	err = f.MaaS.request(ctx, http.MethodPost, keyPath, map[string]any{
 		nameField: f.Name, subscriptionField: f.Name, "expiresIn": "1h", ephemeralField: true,
 	}, &minted)
-	// Retain the ID even if validation fails, so the returned key is revoked.
-	f.keyID = minted.ID
 	if err != nil {
 		return "", fmt.Errorf("mint fresh subscription key: %w", err)
 	}
-	if minted.ID == "" || strings.TrimSpace(minted.Key) == "" || minted.Subscription != f.Name || !minted.Ephemeral {
-		return "", errors.New("MaaS must return an ephemeral key bound to the fresh subscription")
+	if !f.ownsKey(minted.keyMetadata) || strings.TrimSpace(minted.Key) == "" {
+		f.unverifiedKeyID = strings.TrimSpace(minted.ID)
+		return "", errors.New("MaaS must return an ephemeral key with the expected name and subscription")
 	}
+	f.keyID = minted.ID
 	f.Spoke.Subscription = f.Name
 	return minted.Key, nil
 }
@@ -227,10 +228,13 @@ func (f *Fixture) meteringReady(ctx context.Context, subscription *unstructured.
 // prevent deletion of existing resources, including replacement objects.
 func (f *Fixture) Cleanup(ctx context.Context) error {
 	var errs []error
-	if f.mintAttempted {
+	if !f.KeysRevoked() {
 		if err := f.revoke(ctx); err != nil {
-			errs = append(errs, err)
+			// Preserve the subscription and its owner credentials until revocation
+			// succeeds, so cleanup can safely retry an ambiguous or failed mint.
+			return err
 		}
+		f.keysRevoked = true
 	}
 	for _, obj := range slices.Backward(f.objects) {
 		if err := f.deleteOwned(ctx, obj); err != nil {
@@ -240,7 +244,12 @@ func (f *Fixture) Cleanup(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// KeysRevoked reports whether cleanup can proceed without the key owner's credentials.
+func (f *Fixture) KeysRevoked() bool { return !f.mintAttempted || f.keysRevoked }
+
 func (f *Fixture) deleteOwned(ctx context.Context, original *unstructured.Unstructured) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	current := original.DeepCopy()
 	err := f.Client.Get(ctx, client.ObjectKeyFromObject(original), current)
 	if k8serr.IsNotFound(err) {
@@ -266,18 +275,14 @@ func (f *Fixture) deleteOwned(ctx context.Context, original *unstructured.Unstru
 }
 
 func (f *Fixture) revoke(ctx context.Context) error {
+	var errs []error
 	ids := []string{f.keyID}
 	if f.keyID == "" {
 		// A timed-out POST can have minted a key. Search metadata (never key
 		// values), including ephemeral entries, and check exact ownership.
 		var result struct {
-			Data []struct {
-				ID           string `json:"id"`
-				Name         string `json:"name"`
-				Subscription string `json:"subscription"`
-				Ephemeral    bool   `json:"ephemeral"`
-			} `json:"data"`
-			HasMore bool `json:"has_more"`
+			Data    []keyMetadata `json:"data"`
+			HasMore bool          `json:"has_more"`
 		}
 		err := f.MaaS.request(ctx, http.MethodPost, keyPath+"/search", map[string]any{
 			"filters":    map[string]any{subscriptionField: f.Name, "includeEphemeral": true},
@@ -289,20 +294,54 @@ func (f *Fixture) revoke(ctx context.Context) error {
 		if result.HasMore {
 			return errors.New("unexpected paginated keys for a fresh subscription; cleanup cannot confirm revocation")
 		}
+		// MaaS search uses an explicit empty array when no keys match.
+		if result.Data == nil {
+			return errors.New("key search did not return a valid key collection; cleanup cannot confirm revocation")
+		}
 		ids = nil
 		for _, key := range result.Data {
-			if key.ID != "" && key.Name == f.Name && key.Subscription == f.Name && key.Ephemeral {
+			if f.ownsKey(key) {
 				ids = append(ids, key.ID)
 			}
 		}
+		if f.unverifiedKeyID != "" && !slices.Contains(ids, f.unverifiedKeyID) {
+			if err := f.verifyMintedKey(ctx); err != nil {
+				errs = append(errs, err)
+			} else {
+				ids = append(ids, f.unverifiedKeyID)
+			}
+		}
 	}
-	var errs []error
 	for _, id := range ids {
 		err := f.MaaS.request(ctx, http.MethodDelete, keyPath+"/"+url.PathEscape(id), nil, nil)
-		var status httpStatusError
+		var status HTTPStatusError
 		if err != nil && (!errors.As(err, &status) || status != http.StatusNotFound) {
 			errs = append(errs, fmt.Errorf("revoke fixture key: %w", err))
+			continue
+		}
+		if id == f.unverifiedKeyID {
+			f.unverifiedKeyID = ""
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (f *Fixture) ownsKey(key keyMetadata) bool {
+	return strings.TrimSpace(key.ID) != "" && key.Name == f.Name && key.Subscription == f.Name && key.Ephemeral
+}
+
+func (f *Fixture) verifyMintedKey(ctx context.Context) error {
+	// An invalid mint response may contain an unrelated ID. Query metadata only,
+	// and keep cleanup pending if the service cannot confirm this fixture owns it.
+	if _, err := uuid.Parse(f.unverifiedKeyID); err != nil {
+		return errors.New("cannot verify key ownership after invalid mint response: invalid key ID")
+	}
+	var key keyMetadata
+	if err := f.MaaS.request(ctx, http.MethodGet, keyPath+"/"+url.PathEscape(f.unverifiedKeyID), nil, &key); err != nil {
+		return fmt.Errorf("cannot verify key ownership after invalid mint response: %w", err)
+	}
+	if key.ID != f.unverifiedKeyID || !f.ownsKey(key) {
+		return errors.New("cannot verify key ownership after invalid mint response: key metadata does not match the fixture")
+	}
+	return nil
 }

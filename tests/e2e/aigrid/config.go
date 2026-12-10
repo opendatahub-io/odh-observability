@@ -127,7 +127,7 @@ func (c Config) Validate() error {
 		return errors.New("metricNameRE must be a valid RE2 expression")
 	}
 	for name, b := range map[string]Backend{"metrics": c.Metrics, "logs": c.Logs} {
-		if err := validateURL(b.URL); err != nil {
+		if err := ValidateHTTPSURL(b.URL); err != nil {
 			return fmt.Errorf("%s.url: %w", name, err)
 		}
 		if b.TokenFile == "" {
@@ -162,17 +162,18 @@ func (c Config) Validate() error {
 		if !regexp.MustCompile(`@sha256:[a-f0-9]{64}$`).MatchString(s.ExpectedControllerImage) {
 			return fmt.Errorf("spokes[%d].expectedControllerImage must be pinned by sha256 digest", i)
 		}
-		if err := validateURL(s.InferenceURL); err != nil {
+		if err := ValidateHTTPSURL(s.InferenceURL); err != nil {
 			return fmt.Errorf("spokes[%d].inferenceURL: %w", i, err)
 		}
-		if err := validateURL(s.MaaS.APIURL); err != nil {
+		if err := ValidateHTTPSURL(s.MaaS.APIURL); err != nil {
 			return fmt.Errorf("spokes[%d].maas.apiURL: %w", i, err)
 		}
 	}
 	return nil
 }
 
-func validateURL(raw string) error {
+// ValidateHTTPSURL checks the endpoint and omits its value from any error.
+func ValidateHTTPSURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("require an HTTPS URL without credentials, query parameters or a fragment")

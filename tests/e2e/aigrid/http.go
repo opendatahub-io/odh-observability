@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -69,16 +71,7 @@ func (g Grafana) Request(ctx context.Context, method, path string, body, into an
 	}
 	req.SetBasicAuth("admin", g.Password)
 	req.Header.Set("Content-Type", "application/json")
-	data, err := doRequest(g.Client, req)
-	if err != nil {
-		return err
-	}
-	if into != nil {
-		if err := json.Unmarshal(data, into); err != nil {
-			return errors.New("invalid JSON response from Grafana/datasource")
-		}
-	}
-	return nil
+	return doRequest(g.Client, req, into)
 }
 
 func (g Grafana) AddDatasource(ctx context.Context, uid, name, kind string, b Backend) error {
@@ -159,10 +152,6 @@ func Infer(ctx context.Context, client *http.Client, s Spoke, apiKey, runID stri
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-ID", runID)
-	data, err := doRequest(client, req)
-	if err != nil {
-		return err
-	}
 	var response struct {
 		Choices []json.RawMessage `json:"choices"`
 		Usage   struct {
@@ -171,8 +160,8 @@ func Infer(ctx context.Context, client *http.Client, s Spoke, apiKey, runID stri
 			Total      int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return errors.New("inference response is not JSON")
+	if err := doRequest(client, req, &response); err != nil {
+		return err
 	}
 	if len(response.Choices) == 0 || response.Usage.Prompt <= 0 || response.Usage.Completion <= 0 ||
 		response.Usage.Total != response.Usage.Prompt+response.Usage.Completion {
@@ -181,19 +170,43 @@ func Infer(ctx context.Context, client *http.Client, s Spoke, apiKey, runID stri
 	return nil
 }
 
-func doRequest(client *http.Client, req *http.Request) ([]byte, error) {
+func doRequest(client *http.Client, req *http.Request, into any) error {
 	response, err := client.Do(req)
 	if err != nil {
-		// Keep URL/query credentials and transport diagnostics out of artifacts.
-		return nil, errors.New("HTTP request failed (check endpoint reachability, TLS and timeout)")
+		return SanitizeHTTPError(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, httpStatusError(response.StatusCode)
+		return HTTPStatusError(response.StatusCode)
 	}
+	return ReadJSONResponse(response.Body, into)
+}
+
+// SanitizeHTTPError classifies request failures without exposing URLs or diagnostics.
+func SanitizeHTTPError(err error) error {
+	if temporaryHTTPFailure(err) {
+		return ErrTemporaryHTTPFailure
+	}
+	return errors.New("HTTP request failed (check endpoint reachability, TLS and timeout)")
+}
+
+// ErrTemporaryHTTPFailure identifies a timeout or a dropped/unavailable connection.
+var ErrTemporaryHTTPFailure = errors.New("temporary HTTP transport failure")
+
+func temporaryHTTPFailure(err error) bool {
+	var network net.Error
+	return (errors.As(err, &network) && network.Timeout()) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, ErrTemporaryHTTPFailure)
+}
+
+// ReadResponse reads at most 2 MiB without exposing response data in errors.
+func ReadResponse(body io.Reader) ([]byte, error) {
 	const limit = 2 << 20
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
+		if temporaryHTTPFailure(err) {
+			return nil, ErrTemporaryHTTPFailure
+		}
 		return nil, errors.New("read HTTP response")
 	}
 	if len(data) > limit {
@@ -202,6 +215,19 @@ func doRequest(client *http.Client, req *http.Request) ([]byte, error) {
 	return data, nil
 }
 
-type httpStatusError int
+// ReadJSONResponse reads a bounded response and optionally decodes its JSON body.
+func ReadJSONResponse(body io.Reader, into any) error {
+	data, err := ReadResponse(body)
+	if err != nil {
+		return err
+	}
+	if into != nil && json.Unmarshal(data, into) != nil {
+		return errors.New("invalid JSON response")
+	}
+	return nil
+}
 
-func (s httpStatusError) Error() string { return fmt.Sprintf("HTTP status %d", s) }
+// HTTPStatusError reports the status without including the request or response body.
+type HTTPStatusError int
+
+func (s HTTPStatusError) Error() string { return fmt.Sprintf("HTTP status %d", s) }
