@@ -1,0 +1,216 @@
+---
+# The Tempo query proxy fronts the Tempo gateway and enforces namespace
+# isolation for non-admin project users (RHAI-133383): search queries are
+# scoped to the caller's namespaces via an injected TraceQL matcher, and
+# get-by-ID responses are filtered to allowed namespaces. It is the Tempo
+# counterpart of the metrics lane's kube-rbac-proxy + prom-label-proxy pair,
+# implemented as the "tempo-query-proxy" subcommand of this operator image.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: data-science-tempo-query-proxy
+  namespace: {{.Namespace}}
+  labels:
+    app: data-science-tempo-query-proxy
+    platform.opendatahub.io/part-of: monitoring
+---
+# Upstream Stage-1: the proxy forwards with its own service account, so the
+# gateway's cluster-scoped SAR (get tempo.grafana.com/<tenant> named traces)
+# passes through this narrow ClusterRoleBinding. Bound to this service
+# account only; isolation is enforced by the proxy, not the gateway.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: data-science-tempo-query-proxy
+  labels:
+    platform.opendatahub.io/part-of: monitoring
+rules:
+  - apiGroups:
+      - tempo.grafana.com
+    resources:
+      - {{ .Namespace }}
+    resourceNames:
+      - traces
+    verbs:
+      - get
+  # The gateway's query-RBAC OPA path resolves the forwarded identity's
+  # accessible namespaces by listing namespaces; without this the gateway
+  # rejects every request from this proxy with 403.
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: data-science-tempo-query-proxy
+  labels:
+    platform.opendatahub.io/part-of: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: data-science-tempo-query-proxy
+subjects:
+  - kind: ServiceAccount
+    name: data-science-tempo-query-proxy
+    namespace: {{.Namespace}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: data-science-tempo-query-proxy
+  namespace: {{.Namespace}}
+  labels:
+    app: data-science-tempo-query-proxy
+    platform.opendatahub.io/part-of: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: data-science-tempo-query-proxy
+  template:
+    metadata:
+      labels:
+        app: data-science-tempo-query-proxy
+    spec:
+      serviceAccountName: data-science-tempo-query-proxy
+      containers:
+        - name: tempo-query-proxy
+          image: {{.TempoQueryProxyImage}}
+          command:
+            - /manager
+            - tempo-query-proxy
+          args:
+            - --listen=0.0.0.0:8443
+            - --upstream=https://{{.TempoGatewayService}}.{{.Namespace}}.svc.cluster.local:8080
+            - --tenant={{.Namespace}}
+            - --tls-cert=/etc/tls/private/tls.crt
+            - --tls-key=/etc/tls/private/tls.key
+            - --upstream-ca=/etc/upstream-ca/service-ca.crt
+          ports:
+            - containerPort: 8443
+              name: https
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            limits:
+              cpu: 100m
+              memory: 128Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          terminationMessagePolicy: FallbackToLogsOnError
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls/private
+              readOnly: true
+            - name: upstream-ca
+              mountPath: /etc/upstream-ca
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: data-science-tempo-query-proxy-tls
+        - name: upstream-ca
+          configMap:
+            name: tempo-service-ca
+      nodeSelector:
+        kubernetes.io/os: linux
+      securityContext:
+        runAsNonRoot: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: data-science-tempo-query-proxy
+  namespace: {{.Namespace}}
+  labels:
+    app: data-science-tempo-query-proxy
+    platform.opendatahub.io/part-of: monitoring
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: data-science-tempo-query-proxy-tls
+spec:
+  type: ClusterIP
+  ports:
+    - name: https
+      port: 8443
+      protocol: TCP
+      targetPort: https
+  selector:
+    app: data-science-tempo-query-proxy
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-science-tempo-query-proxy-ingress
+  namespace: {{.Namespace}}
+  labels:
+    app: data-science-tempo-query-proxy
+    platform.opendatahub.io/part-of: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: data-science-tempo-query-proxy
+  policyTypes:
+    - Ingress
+  ingress:
+    # Only the OpenShift Router reaches the proxy through its Route.
+    - from:
+      {{ if .GatewayNamespace }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{.GatewayNamespace}}
+      {{ else }}
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/ingress: ""
+      {{ end }}
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+# User-facing trace queries. The gateway Route (data-science-tempo-route)
+# remains for cluster administrators and platform service accounts.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: data-science-tempo-query-proxy-route
+  namespace: {{.Namespace}}
+  labels:
+    app: data-science-tempo-query-proxy
+    platform.opendatahub.io/part-of: monitoring
+spec:
+  to:
+    kind: Service
+    name: data-science-tempo-query-proxy
+    weight: 100
+  port:
+    targetPort: https
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None

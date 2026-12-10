@@ -89,6 +89,19 @@ func main() {
 	// The controller path replaces this with the flag-configured logger below.
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
+	// The "tempo-query-proxy" subcommand runs the namespace-scoped Tempo
+	// query proxy (see runTempoQueryProxy), the Tempo counterpart of the
+	// metrics lane's kube-rbac-proxy + prom-label-proxy pair. It also reuses
+	// this operator image, so no extra container image has to be shipped for
+	// disconnected installs.
+	if len(os.Args) > 1 && os.Args[1] == "tempo-query-proxy" {
+		if err := runTempoQueryProxy(os.Args[2:]); err != nil {
+			ctrl.Log.WithName("tempo-query-proxy").Error(err, "tempo query proxy failed")
+			os.Exit(1)
+		}
+		return
+	}
+
 	// The "method-gate" subcommand runs a minimal read-only reverse proxy
 	// (see runMethodGate). It reuses this operator image as
 	// a sidecar, so no extra container image has to be shipped for disconnected

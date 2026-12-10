@@ -882,12 +882,15 @@ func addImageURLs(templateData map[string]any) error {
 	// as a sidecar. There is no digest fallback: an image built before that
 	// subcommand treats "method-gate" as a non-flag and starts the manager,
 	// which never listens on :9092. OPERATOR_IMAGE is set on the operator
-	// Deployment to the operator's own image.
+	// Deployment to the operator's own image. TempoQueryProxyImage runs the
+	// "tempo-query-proxy" subcommand of the same binary under the same
+	// constraint.
 	image := os.Getenv("OPERATOR_IMAGE")
 	if image == "" {
-		return errors.New("OPERATOR_IMAGE is empty: the method-gate sidecar must use this operator image")
+		return errors.New("OPERATOR_IMAGE is empty: the method-gate and tempo-query-proxy sidecars must use this operator image")
 	}
 	templateData["HTTPMethodGateImage"] = image
+	templateData["TempoQueryProxyImage"] = image
 	return nil
 }
 

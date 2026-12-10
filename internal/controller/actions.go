@@ -56,6 +56,8 @@ const (
 	AlertmanagerRouteTemplate                        = "resources/alertmanager-route.tmpl.yaml"
 	TempoMonolithicTemplate                          = "resources/tempo-monolithic.tmpl.yaml"
 	TempoStackTemplate                               = "resources/tempo-stack.tmpl.yaml"
+	TempoTracesRBACTemplate                          = "resources/tempo-traces-rbac.tmpl.yaml"
+	TempoQueryProxyTemplate                          = "resources/data-science-tempo-query-proxy.tmpl.yaml"
 	OpenTelemetryCollectorTemplate                   = "resources/opentelemetry-collector.tmpl.yaml"
 	CollectorServiceMonitorsTemplate                 = "resources/collector-servicemonitors.tmpl.yaml"
 	CollectorMonitorServiceTemplate                  = "resources/collector-monitor-service.tmpl.yaml"
@@ -287,7 +289,12 @@ func deployTracingStack(
 	}
 
 	cm.MarkTrue(conditions.ConditionTempoAvailable)
-	*sources = append(*sources, src(tempoTemplate), src(TempoRouteTemplate))
+	*sources = append(*sources,
+		src(tempoTemplate),
+		src(TempoTracesRBACTemplate),
+		src(TempoQueryProxyTemplate),
+		src(TempoRouteTemplate),
+	)
 	if tempoGVK == gvk.TempoMonolithic {
 		*sources = append(*sources, src(TempoMonolithicNetworkPolicyTemplate))
 	}
