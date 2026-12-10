@@ -171,3 +171,80 @@ tests:
               summary: "Data Science Alertmanager self-monitoring scrape target is down"
               description: "The alertmanager-self target has been down for more than 10 minutes. Alertmanager health cannot be verified, which may mask alert delivery failures."
               triage: "https://github.com/opendatahub-io/opendatahub-operator/blob/main/docs/troubleshooting.md#alertmanager-self-scrape-target-down"
+
+  # FederatedResourceScrapeTargetDown
+  - interval: 1m
+    input_series:
+      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+        values: "1x15"
+      - series: 'kube_pod_start_time{namespace="team-a",pod="model-a",odh_federation_source="model-resources"}'
+        values: "1x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FederatedResourceScrapeTargetDown
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+        values: "0x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FederatedResourceScrapeTargetDown
+        exp_alerts:
+          - exp_labels:
+              alertname: FederatedResourceScrapeTargetDown
+              job: "data-science-prometheus-resources-monitor"
+              severity: critical
+            exp_annotations:
+              summary: "Federated model-resource scrape target is down"
+              description: "The data-science-prometheus-resources-monitor target has been down for more than 10 minutes. Federated model-resource data is not reaching the Data Science Prometheus."
+              triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
+
+  # FederatedModelResourceDataMissing
+  - interval: 1m
+    input_series:
+      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+        values: "1x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FederatedModelResourceDataMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: FederatedModelResourceDataMissing
+              job: "data-science-prometheus-resources-monitor"
+              severity: warning
+            exp_annotations:
+              summary: "Federated model-resource data is stale or missing"
+              description: "The federation scrape target is up, but no kube_pod_start_time series carrying odh_federation_source=model-resources has arrived for more than 10 minutes. Check the source Prometheus, federation receiver, and source RBAC."
+              triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+        values: "1x30"
+      - series: 'kube_pod_start_time{namespace="team-a",pod="model-a",odh_federation_source="model-resources"}'
+        values: "1 1"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FederatedModelResourceDataMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: FederatedModelResourceDataMissing
+              job: "data-science-prometheus-resources-monitor"
+              severity: warning
+            exp_annotations:
+              summary: "Federated model-resource data is stale or missing"
+              description: "The federation scrape target is up, but no kube_pod_start_time series carrying odh_federation_source=model-resources has arrived for more than 10 minutes. Check the source Prometheus, federation receiver, and source RBAC."
+              triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="data-science-prometheus-resources-monitor"}'
+        values: "1x15"
+      - series: 'kube_pod_start_time{namespace="team-a",pod="model-a",odh_federation_source="model-resources"}'
+        values: "1x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FederatedModelResourceDataMissing
+        exp_alerts: []

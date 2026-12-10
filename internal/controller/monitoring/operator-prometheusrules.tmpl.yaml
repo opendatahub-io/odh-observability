@@ -60,6 +60,31 @@ spec:
             description: "The data-science-prometheus-monitor target has been down for more than 10 minutes. Application metrics forwarded through the collector are not being collected."
             triage: "https://github.com/opendatahub-io/opendatahub-operator/blob/main/docs/troubleshooting.md#collector-telemetry--prometheus-exporter-scrape-target-down"
 
+        - alert: FederatedResourceScrapeTargetDown
+          expr: |
+            absent(up{job="data-science-prometheus-resources-monitor"}) or up{job="data-science-prometheus-resources-monitor"} == 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Federated model-resource scrape target is down"
+            description: "The data-science-prometheus-resources-monitor target has been down for more than 10 minutes. Federated model-resource data is not reaching the Data Science Prometheus."
+            triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
+
+        - alert: FederatedModelResourceDataMissing
+          expr: |
+            # absent_over_time supplies the ten-minute persistence window;
+            # do not add a second for: clause or detection doubles.
+            (up{job="data-science-prometheus-resources-monitor"} == 1)
+            and on()
+            absent_over_time(kube_pod_start_time{odh_federation_source="model-resources"}[10m])
+          labels:
+            severity: warning
+          annotations:
+            summary: "Federated model-resource data is stale or missing"
+            description: "The federation scrape target is up, but no kube_pod_start_time series carrying odh_federation_source=model-resources has arrived for more than 10 minutes. Check the source Prometheus, federation receiver, and source RBAC."
+            triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
+
         - alert: AlertmanagerSelfScrapeTargetDown
           expr: |
             absent(up{job="alertmanager-self"}) or up{job="alertmanager-self"} == 0
