@@ -17,8 +17,8 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(matchers) != 20 {
-		t.Fatalf("expected twenty federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
+	if err != nil || !found || len(matchers) != 19 {
+		t.Fatalf("expected nineteen federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
 	}
 	matcherWithPrefix := func(prefix string) string {
 		for _, matcher := range matchers {
@@ -51,7 +51,6 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 		"@@POD_STATUS_MATCHER@@", matcherWithPrefix(`{__name__=~"kube_pod_status_`),
 		"@@POD_CONTAINER_STATUS_MATCHER@@", matcherWithPrefix(`{__name__=~"kube_pod_container_status_`),
 		"@@POD_START_TIME_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_start_time"`),
-		"@@POD_CREATED_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_created"`),
 		"@@KUBERAY_CLUSTER_INFO_MATCHER@@", matcherWithPrefix(`{__name__="kuberay_cluster_info`),
 		"@@KUEUE_METRICS_MATCHER@@", matcherWithPrefix(`{__name__=~"kueue_`),
 	)

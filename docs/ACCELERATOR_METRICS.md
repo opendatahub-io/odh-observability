@@ -485,9 +485,12 @@ with federated `kube_pod_labels`:
 3. Pods without either label are omitted from this shape; they remain present
    in the namespace, cluster, and other applicable shapes.
 4. When federation briefly exposes more than one UID for a reused Pod name,
-   only labels for the newest `kube_pod_created` UID are joined. Creation time
-   is used instead of `kube_pod_start_time` so a replacement cannot inherit
-   the old application during the interval before its start-time series arrives.
+   only labels for the newest `kube_pod_status_scheduled_time` UID are joined.
+   Scheduled time is used instead of `kube_pod_start_time` so a replacement
+   cannot inherit the old application during the interval before its
+   start-time series arrives. This uses the stable pod-status family already
+   included in the OpenShift federation contract; `kube_pod_created` is not
+   required.
 
 Example:
 

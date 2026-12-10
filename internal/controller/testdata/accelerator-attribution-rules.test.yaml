@@ -74,15 +74,15 @@ tests:
         values: '1 1x20'
       - series: 'kube_pod_start_time{namespace="team",pod="model",uid="uid-model",odh_federation_source="model-resources"}'
         values: '100 100x20'
-      - series: 'kube_pod_created{namespace="team",pod="model",uid="uid-model",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="model",uid="uid-model",odh_federation_source="model-resources"}'
         values: '50 50x20'
       - series: 'kube_pod_start_time{namespace="other",pod="plain",uid="uid-plain",odh_federation_source="model-resources"}'
         values: '100 100x20'
-      - series: 'kube_pod_created{namespace="other",pod="plain",uid="uid-plain",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="other",pod="plain",uid="uid-plain",odh_federation_source="model-resources"}'
         values: '50 50x20'
       - series: 'kube_pod_start_time{namespace="team",pod="stopped",uid="uid-stopped",odh_federation_source="model-resources"}'
         values: '100 100x20'
-      - series: 'kube_pod_created{namespace="team",pod="stopped",uid="uid-stopped",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="stopped",uid="uid-stopped",odh_federation_source="model-resources"}'
         values: '50 50x20'
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x20'
@@ -498,7 +498,7 @@ tests:
         values: '0 0 0'
       - series: 'kube_pod_start_time{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",odh_federation_source="model-resources"}'
         values: '100 100 100'
-      - series: 'kube_pod_created{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",odh_federation_source="model-resources"}'
         values: '50 50 50'
       - series: 'kube_pod_labels{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",label_rhoai_opendatahub_io_application="first",odh_federation_source="model-resources"}'
         values: '1 1 1'
@@ -508,7 +508,7 @@ tests:
         values: '0 0 0'
       - series: 'kube_pod_start_time{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",odh_federation_source="model-resources"}'
         values: '100 100 100'
-      - series: 'kube_pod_created{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",odh_federation_source="model-resources"}'
         values: '50 50 50'
       - series: 'kube_pod_labels{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",label_app_kubernetes_io_name="first",odh_federation_source="model-resources"}'
         values: '1 1 1'
@@ -527,7 +527,7 @@ tests:
         values: '0 0 0'
       - series: 'kube_pod_start_time{namespace="ambiguous",pod="model",uid="uid-served",odh_federation_source="model-resources"}'
         values: '100 100 100'
-      - series: 'kube_pod_created{namespace="ambiguous",pod="model",uid="uid-served",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous",pod="model",uid="uid-served",odh_federation_source="model-resources"}'
         values: '50 50 50'
       - series: 'kube_pod_labels{namespace="ambiguous",pod="model",uid="uid-served",label_serving_kserve_io_inferenceservice="first",odh_federation_source="model-resources"}'
         values: '1 1 1'
@@ -686,7 +686,7 @@ tests:
   # A replacement Pod can reuse the old Pod's namespace/name while the
   # federation pipeline still exposes the old kube_pod_labels series. The
   # replacement's GPU and application label arrive before its
-  # kube_pod_start_time; kube_pod_created must select the new UID during that
+  # kube_pod_start_time; kube_pod_status_scheduled_time must select the new UID during that
   # transition rather than briefly attributing the GPU to the old application.
   - name: recreated pod switches attribution before start time arrives
     interval: 30s
@@ -695,9 +695,9 @@ tests:
         values: '0 0'
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="recreated-before-start",pod="model",odh_dcgm_workload_namespace="recreated-before-start",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-new",gpu="0",hostname="gpu-node-8",node="gpu-node-8",odh_dcgm_source="verified"}'
         values: '_ _ 0 0 0'
-      - series: 'kube_pod_created{namespace="recreated-before-start",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated-before-start",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
         values: '50 50 50 50 50'
-      - series: 'kube_pod_created{namespace="recreated-before-start",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated-before-start",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
         values: '_ 200 200 200 200'
       - series: 'kube_pod_start_time{namespace="recreated-before-start",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
         values: '100 100 100 100 100'
@@ -726,9 +726,9 @@ tests:
         values: '100 100 100 100'
       - series: 'kube_pod_start_time{namespace="recreated",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
         values: '_ _ 200 200'
-      - series: 'kube_pod_created{namespace="recreated",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
         values: '50 50 50 50'
-      - series: 'kube_pod_created{namespace="recreated",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
         values: '_ _ 150 150'
       - series: 'kube_pod_labels{namespace="recreated",pod="model",uid="old-uid",label_rhoai_opendatahub_io_application="old-application",odh_federation_source="model-resources"}'
         values: '1 1 1 1'

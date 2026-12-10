@@ -76,7 +76,7 @@ tests:
         values: '1 1'
       - series: 'kube_pod_start_time{namespace="team",pod="model"}'
         values: '100 100'
-      - series: 'kube_pod_created{namespace="team",pod="model"}'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="model"}'
         values: '50 50'
       - series: 'kube_pod_status_unschedulable{namespace="team",pod="model"}'
         values: '1 1'
@@ -196,6 +196,8 @@ tests:
             value: 1
           - labels: 'kube_pod_status_unschedulable{namespace="team",pod="model"}'
             value: 1
+          - labels: 'kube_pod_status_scheduled_time{namespace="team",pod="model"}'
+            value: 50
       - expr: '@@POD_CONTAINER_STATUS_MATCHER@@'
         eval_time: 30s
         exp_samples:
@@ -208,11 +210,6 @@ tests:
         exp_samples:
           - labels: 'kube_pod_start_time{namespace="team",pod="model"}'
             value: 100
-      - expr: '@@POD_CREATED_MATCHER@@'
-        eval_time: 30s
-        exp_samples:
-          - labels: 'kube_pod_created{namespace="team",pod="model"}'
-            value: 50
       - expr: '@@REPLICASET_OWNER_MATCHER@@'
         eval_time: 30s
         exp_samples:
