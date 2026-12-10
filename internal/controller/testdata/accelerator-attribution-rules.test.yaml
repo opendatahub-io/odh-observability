@@ -113,6 +113,11 @@ tests:
       # provenance marker must not enter either billing join.
       - series: 'kube_pod_labels{namespace="team",pod="model",label_rhoai_opendatahub_io_application="forged-application",label_serving_kserve_io_inferenceservice="forged-model"}'
         values: '1 1x20'
+      # A legitimate non-controller ownerRef, as kube-state-metrics emits it.
+      # Only the controller owner is kept, so this cannot make the owner join
+      # ambiguous.
+      - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Node",owner_name="gpu-node-1",owner_is_controller="false",odh_federation_source="model-resources"}'
+        values: '1 1x20'
       # Forged owner for a GPU-attributed pod: must not enter the owner map.
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="evil-job"}'
         values: '1 1x20'
@@ -237,6 +242,25 @@ tests:
       - expr: accelerator_pod_owner{owner_name="evil-job"}
         eval_time: 120s
         exp_samples: []
+      # Non-controller ownerRefs are excluded from the map.
+      - expr: accelerator_pod_owner{owner_kind="Node"}
+        eval_time: 120s
+        exp_samples: []
+      # Owner aggregation: attributed pods group by controller owner, while
+      # pods without owner metadata remain visible as a per-namespace residual
+      # instead of being dropped or assigned an invented owner.
+      - expr: accelerator_gpu_hours_allocated_by_owner
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="team",owner_kind="Job",owner_name="train",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="team",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_owner{namespace="other",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_owner{owner_kind="Node"}
+        eval_time: 120s
+        exp_samples: []
       # Tier 3: Shape 2 — primary billing metric. At 120s the stopped series
       # still contributes to team via the lookback. The free device adds no
       # bucket: it never enters Tier 1.
@@ -276,13 +300,17 @@ tests:
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_by_cluster{vendor="nvidia"}'
             value: 3
-      # Tier 3: Shape 6 — per GPU family.
-      - expr: accelerator_gpu_hours_allocated_by_model
+      # Tier 3: Shape 6 — per namespace and GPU family. Namespace is retained
+      # because the RHOAI namespace proxy hides series without it.
+      - expr: accelerator_gpu_hours_allocated_by_model{namespace="team"}
         eval_time: 120s
         exp_samples:
-          - labels: 'accelerator_gpu_hours_allocated_by_model{modelName="A100-SXM4-40GB",vendor="nvidia"}'
+          - labels: 'accelerator_gpu_hours_allocated_by_model{namespace="team",modelName="A100-SXM4-40GB",vendor="nvidia"}'
             value: 2
-          - labels: 'accelerator_gpu_hours_allocated_by_model{modelName="H100",vendor="nvidia"}'
+      - expr: accelerator_gpu_hours_allocated_by_model{namespace="other"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_model{namespace="other",modelName="H100",vendor="nvidia"}'
             value: 1
       # Tier 3: Shape 7 — per device (pod dropped, UUID kept).
       - expr: accelerator_gpu_hours_allocated_by_device
@@ -541,13 +569,17 @@ tests:
         exp_samples: []
   # Release-and-reassignment at the timing boundary: while the previous pod's
   # samples are still inside the 45s presence window, the timestamp freshness
-  # guard must keep only the assignment carrying the device's newest sample,
-  # so one GPU is never billed to two pods at once. The guard's effect is on
-  # the recorded sample stream (what sum_over_time integrates), not on instant
-  # queries, whose 5m lookback still shows the last record — hence the
-  # sum_over_time assertions. Pod old's raw samples end at tick 30s; pod new
-  # starts at tick 60s on the same device; without the guard, old would also
-  # be recorded at rule eval 60s (its window (15s,60s] still holds tick 30s).
+  # guard keeps only the assignment carrying the device's newest sample. This
+  # fixture models explicit sample timestamps; the built-in collector's
+  # Prometheus exporter does not send timestamps (send_timestamps defaults to
+  # false), so production can count both assignments for up to
+  # metric_expiration (90s) as documented in ACCELERATOR_METRICS.md. The
+  # guard's effect is on the recorded sample stream (what sum_over_time
+  # integrates), not on instant queries, whose 5m lookback still shows the
+  # last record — hence the sum_over_time assertions. Pod old's raw samples
+  # end at tick 30s; pod new starts at tick 60s on the same device; without
+  # the guard, old would also be recorded at rule eval 60s (its window
+  # (15s,60s] still holds tick 30s).
   - interval: 30s
     input_series:
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team",pod="old",modelName="A100-SXM4-40GB",UUID="GPU-handoff",gpu="0",hostname="gpu-node-1",node="gpu-node-1",odh_dcgm_workload_namespace="team",odh_dcgm_workload_pod="old",odh_dcgm_source="verified"}'

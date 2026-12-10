@@ -37,9 +37,11 @@ The shipped path is:
    The TargetAllocator-managed allocation receiver performs one additional
    scrape for trusted attribution; that receiver discards its samples, so the
    extra request does not create duplicate exported series.
-4. The collector keeps only the 15 `DCGM_FI_*` names in this catalog. GPU
-   utilization and memory-copy utilization are converted from exporter
-   percentages to ratios in the collector; their metric names are unchanged.
+4. The collector admits the catalog's canonical `DCGM_FI_*` names and the
+   typed names newer exporters emit (`*_RATIO`, `*_BYTES`, `*_CELSIUS`,
+   `*_WATTS`, `*_HERTZ`), then normalizes every typed field to its canonical
+   name and unit (see [Exporter field naming](#exporter-field-naming)). GPU
+   utilization and memory-copy utilization are ratios after collection.
 5. When metrics storage is configured, the Data Science MonitoringStack stores
    the resulting series and evaluates the `accelerator_*` recording rules
    described below. With exporters-only metrics configuration, the collector
@@ -65,9 +67,14 @@ The default file comments out the volatile ECC fields and omits the
 clock-reason fields; the collector still admits those names so an administrator
 can enable them with a custom CSV. The legacy `DCGM_FI_DEV_XID_ERROR` spelling
 and the alternate clock-reason spelling remain allowlisted for exporter
-versions that use those names. During live validation, GPU Operator 26.7.3
-emitted the original nine fields; the XID, ECC, and clock-reason fields were
-admitted by the collector but absent from that cluster's custom CSV.
+versions that use those names. Live validation has seen both schemes on GPU
+Operator 26.7.3: older exporter images emitted the original nine fields, while
+`nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless` emitted the typed
+names from its default CSV. The image tag pairs dcgm-exporter 4.7.0 with DCGM
+4.9.0; do not infer typed output from the exporter version alone, because the
+DCGM default CSV bundled in the image selects the field names.
+The collector normalizes both; the XID, ECC, and clock-reason fields were
+admitted by the collector but absent from those clusters' CSV configuration.
 
 The built-in scrape is enabled by default when `spec.metrics` is configured.
 To supply an administrator-owned `ServiceMonitor` or `PodMonitor` instead,
@@ -146,6 +153,40 @@ trusted built-in path can promote verified workload identity to canonical
 `namespace`/`pod` labels for its own recording-rule join; that promotion is
 performed only after provenance checks and is not a reason to use those labels
 for generic DCGM joins.
+
+### Exporter field naming
+
+DCGM Exporter has shipped two naming schemes. The collector accepts both and
+normalizes typed fields to the canonical names used by the derived series and
+recording rules, so queries and dashboards do not depend on the exporter
+version.
+
+| Exporter field | Canonical field | Collector conversion |
+| --- | --- | --- |
+| `DCGM_FI_DEV_GPU_UTIL` (percent) | `DCGM_FI_DEV_GPU_UTIL` | divide by 100 |
+| `DCGM_FI_DEV_GPU_UTIL_RATIO` | `DCGM_FI_DEV_GPU_UTIL` | none (already a ratio) |
+| `DCGM_FI_DEV_MEM_COPY_UTIL` (percent) | `DCGM_FI_DEV_MEM_COPY_UTIL` | divide by 100 |
+| `DCGM_FI_DEV_MEMORY_UTIL_RATIO` | `DCGM_FI_DEV_MEM_COPY_UTIL` | none |
+| `DCGM_FI_PROF_GR_ENGINE_ACTIVE` | `DCGM_FI_PROF_GR_ENGINE_ACTIVE` | none |
+| `DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO` | `DCGM_FI_PROF_GR_ENGINE_ACTIVE` | none |
+| `DCGM_FI_DEV_FB_USED` (MiB) | `DCGM_FI_DEV_FB_USED` | none |
+| `DCGM_FI_DEV_FB_USED_BYTES` | `DCGM_FI_DEV_FB_USED` | divide by 1048576 |
+| `DCGM_FI_DEV_FB_FREE` (MiB) | `DCGM_FI_DEV_FB_FREE` | none |
+| `DCGM_FI_DEV_FB_FREE_BYTES` | `DCGM_FI_DEV_FB_FREE` | divide by 1048576 |
+| `DCGM_FI_DEV_GPU_TEMP` (degrees Celsius) | `DCGM_FI_DEV_GPU_TEMP` | none |
+| `DCGM_FI_DEV_GPU_TEMP_CELSIUS` | `DCGM_FI_DEV_GPU_TEMP` | none |
+| `DCGM_FI_DEV_POWER_USAGE` (watts) | `DCGM_FI_DEV_POWER_USAGE` | none |
+| `DCGM_FI_DEV_BOARD_POWER_WATTS` | `DCGM_FI_DEV_POWER_USAGE` | none |
+| `DCGM_FI_DEV_SM_CLOCK` (MHz) | `DCGM_FI_DEV_SM_CLOCK` | none |
+| `DCGM_FI_DEV_SM_CLOCK_HERTZ` | `DCGM_FI_DEV_SM_CLOCK` | divide by 1000000 |
+| `DCGM_FI_DEV_MEM_CLOCK` (MHz) | `DCGM_FI_DEV_MEM_CLOCK` | none |
+| `DCGM_FI_DEV_MEMORY_CLOCK_HERTZ` | `DCGM_FI_DEV_MEM_CLOCK` | divide by 1000000 |
+
+The XID, ECC, and clock-event fields keep the same names in both schemes; the
+two accepted spellings for XID and clock-event reasons remain normalized by the
+recording rules. Because only the trusted receiver stamps
+`odh_dcgm_source="verified"`, normalized series produced by any other pipeline
+are still dropped at the MonitoringStack scrape boundary.
 
 ## Scraped DCGM metrics
 
@@ -440,6 +481,7 @@ These are Prometheus recording rules, not additional scrape inputs:
 - `accelerator_gpu_hours_allocated_by_namespace_cohort`
 - `accelerator_gpu_hours_allocated_by_namespace_gpu_tier`
 - `accelerator_gpu_hours_allocated_by_namespace_workload_type`
+- `accelerator_gpu_hours_allocated_by_owner`
 - `accelerator_gpu_hours_beyond_quota_by_namespace`
 - `accelerator_gpu_hours_active_by_namespace`
 - `accelerator_gpu_hours_idle_by_namespace`
@@ -454,9 +496,12 @@ These are Prometheus recording rules, not additional scrape inputs:
 The first group evaluates every 30 seconds. GPU-hours attribution and scrape
 health evaluate every 15 seconds. Derived series carry `vendor="nvidia"`,
 except `accelerator_pod_owner`, whose owner mapping intentionally has no
-vendor label. Direct device-level rules inherit the source labels, while
-attribution and billing rules retain only the labels required by their
-explicit grouping. The attribution and billing outputs do not retain raw
+vendor label. `accelerator_pod_owner` and
+`accelerator_gpu_hours_allocated_by_owner` map only the pod's controller
+owner; non-controller ownerRefs are excluded so the owner join has exactly one
+right-hand series per pod. Direct device-level rules inherit the source
+labels, while attribution and billing rules retain only the labels required by
+their explicit grouping. The attribution and billing outputs do not retain raw
 `exported_*` or `odh_dcgm_*` provenance labels. For example,
 `accelerator_gpu_hours_allocated` retains
 `namespace`, `pod`, `modelName`, `UUID`, `gpu`, `hostname`, and `node`.
@@ -790,6 +835,139 @@ it does not add a DCGM scrape metric or a new collector keep-list entry. The
 condition distinguishes an absent or disabled exporter from a cluster with no
 GPU workload and remains non-degrading.
 
+## GPU allocation versus utilization
+
+The two GPU-hours series answer different questions and must not be used
+interchangeably:
+
+- `accelerator_gpu_hours_allocated` records `1` for each attributed
+  `(namespace, pod, UUID, gpu, hostname, node)` while the device assignment is
+  present. Its unit is GPU-hours per hour: one allocated device contributes
+  one GPU-hour per hour regardless of how busy it is. An idle model still
+  holds allocation. Unattributed devices never enter this series.
+- `accelerator_gpu_hours_utilized` records the time average of
+  `DCGM_FI_PROF_GR_ENGINE_ACTIVE` over the same presence window, as a `0` to
+  `1` graphics-engine occupancy fraction. Its unit is GPU-hours per hour of
+  full-device use, so it never exceeds allocation for the same device.
+
+Both signals are evaluated every `15s` from a `30s` scrape. Tier 1 keeps a
+device assignment visible for a `45s` presence window (1.5 scrapes) so scrape
+jitter cannot empty it. The rules also compare sample timestamps so that, when
+the exporter emits sample timestamps, only the assignment with the device's
+newest sample survives a pod handoff. The built-in pipeline does not send
+timestamps from the collector's Prometheus exporter (`send_timestamps` is
+false), so Prometheus stamps cached and new series at the same scrape time.
+During a reassignment the previous and new pod can therefore both be counted
+for up to the collector's `metric_expiration` (`90s`). After that window only
+the new assignment remains; this is a bounded overcount, not permanent
+double-billing.
+Because scrape samples are sparse, integrate recorded samples only:
+
+```promql
+sum_over_time(accelerator_gpu_hours_allocated{namespace="team"}[24h]) * 15 / 3600
+sum_over_time(accelerator_gpu_hours_utilized{namespace="team"}[24h]) * 15 / 3600
+```
+
+`15` is the rule evaluation interval in seconds and `3600` converts seconds to
+hours. Do not integrate with `avg_over_time(...) * <range hours>`: samples
+absent after a release are missing time, not zeros, and the average would bill
+the whole range as allocated. Apply the same formula to any
+`accelerator_gpu_hours_allocated_by_*` or `..._utilized_by_*` series; the
+aggregated shapes are instantaneous values on the same `15s` grid.
+
+A released device stops contributing after the presence window drains and the
+collector expires the series, typically within about two minutes and worst case
+within about five. That tail is a data-availability limit, not allocation time.
+
+`accelerator_gpu_hours_utilized` and its aggregates require the DCGM profiling
+module and `DCGM_FI_PROF_GR_ENGINE_ACTIVE`. When that field is unavailable the
+utilization series are absent; allocation remains available and must not be
+substituted for utilization.
+
+The attribution shapes retain these labels (plus `vendor`, and `cluster` when
+the operator has a cluster name):
+
+| Series | Grouping labels |
+| --- | --- |
+| `accelerator_gpu_hours_allocated` | `namespace`, `pod`, `modelName`, `UUID`, `gpu`, `hostname`, `node` |
+| `accelerator_gpu_hours_allocated_kueue` | As `..._allocated`, plus the Kueue cluster/local queue labels when present |
+| `accelerator_gpu_hours_allocated_by_namespace` | `namespace` |
+| `accelerator_gpu_hours_allocated_by_cluster` | None (cluster-wide lane) |
+| `accelerator_gpu_hours_allocated_by_model` | `namespace`, `modelName` |
+| `accelerator_gpu_hours_allocated_by_device` | `namespace`, `modelName`, `UUID` |
+| `accelerator_gpu_hours_allocated_by_namespace_queue` | `namespace`, Kueue cluster-queue label when present |
+| `accelerator_gpu_hours_allocated_by_owner` | `namespace`, `owner_kind`, `owner_name`; ownerless pods appear as a namespace-only residual |
+| `accelerator_gpu_hours_utilized` | As `..._allocated` |
+| `accelerator_gpu_hours_utilized_by_namespace` | `namespace` |
+
+Every tenant-visible shape keeps `namespace`, because the RHOAI namespace
+proxy only returns series carrying it. `accelerator_gpu_hours_allocated_by_cluster`
+is deliberately namespace-less and is queryable only through the cluster-wide
+lane.
+
+## Missing metadata behavior
+
+Missing data means unknown or not applicable. It is never reported as zero and
+never replaced by a guessed identity.
+
+| Condition | Effect | Signal that remains |
+| --- | --- | --- |
+| Trusted built-in DCGM scrape disabled | No verified DCGM input reaches the rules, so device health, allocation, utilization, and attribution records are absent; the `DCGMExporterAvailable` condition explains why. | No fabricated accelerator series. |
+| Exporter reports neither workload namespace nor pod | No per-workload, per-namespace, per-queue, or per-owner records. | Device-level `accelerator_gpu_utilization`, `accelerator_memory_used_bytes`, `accelerator_temperature_celsius`, and `accelerator_power_usage_watts`, which carry only device and target labels. |
+| Exporter reports only one of namespace or pod | Same as above: both workload labels are required before either is promoted. | Device-level health records. |
+| Kueue labels absent | `accelerator_gpu_hours_allocated_kueue` keeps the row with the queue labels absent, and `accelerator_gpu_hours_allocated_by_namespace_queue` shows a per-namespace series with no cluster-queue label. | Base allocation and every allocation shape. |
+| Owner metadata absent | `accelerator_pod_owner` has no row. `accelerator_gpu_hours_allocated_by_owner` keeps the GPU-hours as a per-namespace residual with no `owner_kind` or `owner_name`. | Base allocation, `_by_namespace`, and the other allocation shapes. |
+| Profiling metric absent | `accelerator_gpu_hours_utilized` and `accelerator_gpu_hours_utilized_by_namespace` are absent. | Allocation series. |
+| DCGM scrape gaps | `accelerator_dcgm_scrape_up` and `accelerator_dcgm_scrape_availability` report the gap. | Billing rules never depend on scrape health and are not backfilled across gaps. |
+
+## Device identity, MIG, and other accelerator vendors
+
+This contract is NVIDIA-specific. It assumes the certified NVIDIA GPU Operator
+DCGM Exporter and the device labels in [Label schema](#label-schema). The
+allocation guard identifies a device by `(UUID, gpu, hostname, node)`; `UUID`
+is the stable identity, while the `gpu` index can change after a reboot or MIG
+reconfiguration. `hostname` is the normalized lowercase spelling, and `node`
+identifies the Kubernetes node. The per-device aggregation keys on
+`(namespace, modelName, UUID)`; for MIG, `UUID` is the parent device, so
+slices collapse into one device shape.
+
+- **MIG:** the exporter reports MIG measurements under the parent device
+  identity and adds `GPU_I_ID` and `GPU_I_PROFILE` labels for the instance.
+  The accelerator attribution rules group by `(UUID, gpu, hostname, node)` and
+  do not retain those slice labels, so the parent device is the attribution
+  unit: slices are not separately identified or billed. Stable slice-level
+  identity and accounting are intentionally deferred (see
+  [PROMTOOL_RULE_TESTS.md](PROMTOOL_RULE_TESTS.md)). Do not infer one
+  allocation per MIG slice, and do not compare these counts with
+  `nvidia.com/gpu` capacity: MIG and time-slicing can expose a different
+  resource count than the DCGM device count.
+- **Time-slicing:** multiple pods sharing one device report equal sample
+  timestamps, so the freshness guard keeps all of them counted. The per-device
+  allocation shape sums the sharers and can therefore exceed the physical
+  device count. That is intentional: each sharer holds its own allocation.
+- **Other accelerator vendors:** the rules consume the canonical `DCGM_FI_*`
+  names and require `odh_dcgm_source="verified"`, which only the isolated
+  built-in receiver can stamp. A vendor integration is an extension point only
+  if it (1) collects through an operator-controlled receiver that stamps the
+  provenance marker, (2) emits the same device and workload label contract,
+  (3) cannot be reached by tenant-exposed or OTLP-supplied series, and (4)
+  adds its record names to the reserved-name drop list. Untrusted exporter
+  labels such as `exported_namespace` and `exported_pod` must never be promoted
+  to tenant identity.
+
+## Recording-rule name reservation
+
+Every record name in the accelerator recording-rule templates is reserved. The
+data-science collector ServiceMonitor drops any workload-exposed or
+OTLP-supplied series with exactly one of those names, so a tenant cannot seed a
+series that aggregations or tenant queries would sum alongside rule output.
+Recording rules evaluate inside Prometheus and never traverse that scrape, and
+the trusted DCGM receiver admits only `DCGM_FI_*` names, so no legitimate
+series is dropped. Unrelated `accelerator_*` names from workload exposition
+remain accepted. A contract test compares the drop list with both rule
+templates in both directions, so adding or removing a record requires updating
+the list.
+
 ## NVIDIA GPU Operator prerequisite
 
 The NVIDIA GPU Operator is an installation prerequisite for this catalog.
@@ -989,6 +1167,33 @@ max by (node, gpu, UUID) (accelerator_gpu_ecc_dbe_volatile_total)
 ```promql
 # High temperature
 max by (node, gpu, UUID) (accelerator_temperature_celsius > 80)
+```
+
+### How much GPU time does each namespace, owner, queue, or device consume?
+
+These shapes are recorded in the Data Science MonitoringStack, so they need no
+OpenShift datasource or cross-datasource join. Supply the authorized `namespace`
+query parameter on the RHOAI endpoint; the PromQL keeps a `namespace` matcher
+so the same query is meaningful in a dashboard too.
+
+```promql
+# GPU-hours per controller owner over 24h
+sum_over_time(accelerator_gpu_hours_allocated_by_owner{namespace="team"}[24h]) * 15 / 3600
+```
+
+```promql
+# GPU-hours per Kueue cluster queue over 24h (queueless pods have no queue label)
+sum_over_time(accelerator_gpu_hours_allocated_by_namespace_queue{namespace="team"}[24h]) * 15 / 3600
+```
+
+```promql
+# GPU-hours per GPU family over 24h
+sum_over_time(accelerator_gpu_hours_allocated_by_model{namespace="team"}[24h]) * 15 / 3600
+```
+
+```promql
+# GPU-hours per device over 24h
+sum_over_time(accelerator_gpu_hours_allocated_by_device{namespace="team"}[24h]) * 15 / 3600
 ```
 
 ### Which workload is using each GPU, and is its namespace quota sufficient?

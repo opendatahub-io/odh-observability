@@ -55,6 +55,15 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 		"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
 		"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS",
 		"DCGM_FI_DEV_CLOCKS_EVENT_REASONS",
+		"DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+		"DCGM_FI_DEV_GPU_UTIL_RATIO",
+		"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO",
+		"DCGM_FI_DEV_MEMORY_UTIL_RATIO",
+		"DCGM_FI_DEV_FB_USED_BYTES",
+		"DCGM_FI_DEV_FB_FREE_BYTES",
+		"DCGM_FI_DEV_BOARD_POWER_WATTS",
+		"DCGM_FI_DEV_SM_CLOCK_HERTZ",
+		"DCGM_FI_DEV_MEMORY_CLOCK_HERTZ",
 	}
 
 	for _, metric := range dcgmMetrics {
@@ -539,27 +548,58 @@ func TestOpenTelemetryCollectorTemplateRendersValidGPUConfig(t *testing.T) {
 		t.Fatalf("GPU metric transform processor must be present: found=%t, error=%v", found, err)
 	}
 	metricStatements, ok := transform["metric_statements"].([]any)
-	if !ok || len(metricStatements) != 1 {
-		t.Fatalf("GPU metric transform must contain one metric statement block, got %v", transform["metric_statements"])
+	if !ok || len(metricStatements) != 2 {
+		t.Fatalf("GPU metric transform must contain datapoint and metric statement blocks, got %v", transform["metric_statements"])
 	}
-	statementBlock, ok := metricStatements[0].(map[string]any)
-	if !ok {
-		t.Fatalf("GPU metric statement block has unexpected type: %T", metricStatements[0])
+	expectedBlocks := []struct {
+		context    string
+		statements []string
+	}{
+		{
+			context: "datapoint",
+			statements: []string{
+				`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"`,
+				`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"`,
+				`set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"`,
+				`set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"`,
+				`set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"`,
+				`set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"`,
+			},
+		},
+		{
+			context: "metric",
+			statements: []string{
+				`set(metric.name, "DCGM_FI_DEV_GPU_UTIL") where metric.name == "DCGM_FI_DEV_GPU_UTIL_RATIO"`,
+				`set(metric.name, "DCGM_FI_PROF_GR_ENGINE_ACTIVE") where metric.name == "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"`,
+				`set(metric.name, "DCGM_FI_DEV_MEM_COPY_UTIL") where metric.name == "DCGM_FI_DEV_MEMORY_UTIL_RATIO"`,
+				`set(metric.name, "DCGM_FI_DEV_GPU_TEMP") where metric.name == "DCGM_FI_DEV_GPU_TEMP_CELSIUS"`,
+				`set(metric.name, "DCGM_FI_DEV_FB_USED") where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"`,
+				`set(metric.name, "DCGM_FI_DEV_FB_FREE") where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"`,
+				`set(metric.name, "DCGM_FI_DEV_POWER_USAGE") where metric.name == "DCGM_FI_DEV_BOARD_POWER_WATTS"`,
+				`set(metric.name, "DCGM_FI_DEV_SM_CLOCK") where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"`,
+				`set(metric.name, "DCGM_FI_DEV_MEM_CLOCK") where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"`,
+			},
+		},
 	}
-	statements, ok := statementBlock["statements"].([]any)
-	if !ok {
-		t.Fatalf("GPU metric transform statements have unexpected type: %T", statementBlock["statements"])
-	}
-	expectedStatements := []string{
-		`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"`,
-		`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"`,
-	}
-	if len(statements) != len(expectedStatements) {
-		t.Fatalf("expected %d GPU scaling statements, got %d", len(expectedStatements), len(statements))
-	}
-	for index, expected := range expectedStatements {
-		if statements[index] != expected {
-			t.Errorf("GPU metric statement %d: got %v, want %s", index, statements[index], expected)
+	for blockIndex, expected := range expectedBlocks {
+		statementBlock, ok := metricStatements[blockIndex].(map[string]any)
+		if !ok {
+			t.Fatalf("GPU metric statement block %d has unexpected type: %T", blockIndex, metricStatements[blockIndex])
+		}
+		if statementBlock["context"] != expected.context {
+			t.Errorf("GPU metric statement block %d context: got %v, want %s", blockIndex, statementBlock["context"], expected.context)
+		}
+		statements, ok := statementBlock["statements"].([]any)
+		if !ok {
+			t.Fatalf("GPU metric transform statements have unexpected type: %T", statementBlock["statements"])
+		}
+		if len(statements) != len(expected.statements) {
+			t.Fatalf("expected %d GPU statements in block %d, got %d", len(expected.statements), blockIndex, len(statements))
+		}
+		for index, want := range expected.statements {
+			if statements[index] != want {
+				t.Errorf("GPU metric statement block %d index %d: got %v, want %s", blockIndex, index, statements[index], want)
+			}
 		}
 	}
 
