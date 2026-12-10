@@ -354,6 +354,8 @@ Perses metrics access model (four lanes — pick by **where the series live**, n
 
 **BREAKING (default datasource):** `data-science-prometheus-datasource` is now `default: true` and requires `namespace=` on every query (enforced by the proxy). Panels that omit an explicit datasource name and previously hit cluster Prometheus will now hit the DS proxy and fail without `namespace=`. Product Observe dashboards must pin explicitly (`cluster-prometheus-datasource` / `cluster-prometheus-tenancy-datasource`). Custom/ Perses dashboards that relied on the old default must either pin a datasource or pass `namespace=`.
 
+**Default demotion before promote (upgrade safety):** before rendering the DS default, the operator demotes operator-managed legacy Prometheus defaults and withholds the datasource templates until Perses has processed each change (see the pending-state sync gate in `internal/controller/actions.go`). A tracked datasource that changes plugin kind (e.g. a reserved name recreated as `TempoDatasource`) is awaited the same way — Perses may still serve the old Prometheus default until it processes that generation — and a same-name replacement is detected by UID so stale timestamps cannot satisfy the wait.
+
 The [MaaS legacy usage dashboard](https://github.com/opendatahub-io/models-as-a-service/blob/main/deployment/components/observability/observability/dashboards/usage-dashboard.yaml) explicitly uses the DS datasource but has no `namespace` variable. It needs a compatible namespace selection and authorization design before this change can be rolled out; the Observe dashboard companion alone does not update it.
 
 **Metric ownership / dashboard pins (hard rule):** one PromQL query runs against **one** datasource. You cannot join DS Thanos series with OpenShift series in a single query. Observe dashboards (Dashboard repo) must pin explicitly after the DS default flip:
@@ -544,6 +546,8 @@ This handles scenarios like:
 - A feature being deconfigured (e.g. removing `spec.traces` removes all Tempo resources)
 - Template changes that rename or remove resources across upgrades
 - The `Removed` management state, which triggers `deleteAllOwned()` to remove everything
+
+**Withheld resources are shielded, not collected.** While the Perses default demotion/promotion wait withholds the datasource templates (see Perses above), the live datasources are absent from the desired set through no fault of their own. All four Prometheus datasource templates carry `platform.opendatahub.io/component: perses-prometheus`, which shields them via the component-withheld check; CRs created before that label existed are covered by a name-based fallback scoped to `PersesDatasource` kinds (both API versions). Without the shield, GC deletes `data-science-cluster-prometheus-datasource` mid-wait and the GPU dashboard fleet panels lose their datasource until the conflict clears.
 
 ## Namespace-Scoped Metrics
 

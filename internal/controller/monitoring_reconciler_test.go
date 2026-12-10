@@ -2489,6 +2489,126 @@ func TestStorageConflictShieldsLokiFromGarbageCollection(t *testing.T) {
 	}
 }
 
+// The Perses demotion/promotion withhold shields datasources created before
+// componentLabel existed by name — but only PersesDatasources. An owned
+// resource of any other kind that happens to share one of those names must
+// still be collected, or the shield would strand an unrelated stale resource
+// for as long as the withhold lasts.
+func TestPersesWithholdingShieldsOnlyDatasourcesFromGarbageCollection(t *testing.T) {
+	t.Parallel()
+
+	monitoring := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	monitoring.Spec.Namespace = "opendatahub"
+
+	desired := map[resourceKey]struct{}{}
+	ns := monitoring.Spec.Namespace
+	withheld := map[string]struct{}{componentPersesPrometheus: {}}
+
+	for _, name := range []string{
+		persesDataSciencePrometheusDatasourceName,
+		persesClusterPrometheusDatasourceName,
+		persesClusterPrometheusTenancyDatasourceName,
+		persesDataScienceClusterPrometheusDatasourceName,
+	} {
+		// Unlabelled PersesDatasource from before componentLabel existed: the
+		// name-based fallback is its only shield.
+		datasource := ownedGarbageCollectionTestObject(controllergvk.PersesDatasource, ns, name, monitoring.UID)
+		if shouldCollectOwnedResource(monitoring, datasource, desired, ns, withheld) {
+			t.Errorf("PersesDatasource %s would be deleted while demotion/promotion is withheld", name)
+		}
+		// Both API versions the operator supports must be covered: the fallback
+		// matches group+kind, not a full GVK.
+		legacyVersion := ownedGarbageCollectionTestObject(controllergvk.PersesDatasourceV1Alpha1, ns, name, monitoring.UID)
+		if shouldCollectOwnedResource(monitoring, legacyVersion, desired, ns, withheld) {
+			t.Errorf("perses.dev/v1alpha1 PersesDatasource %s must be shielded like v1alpha2", name)
+		}
+		// Same name, different kind: not the resource the shield exists for.
+		for _, otherKind := range []schema.GroupVersionKind{
+			{Version: "v1", Kind: "ConfigMap"},
+			controllergvk.NetworkPolicy,
+		} {
+			other := ownedGarbageCollectionTestObject(otherKind, ns, name, monitoring.UID)
+			if !shouldCollectOwnedResource(monitoring, other, desired, ns, withheld) {
+				t.Errorf("%s %s must still be collected: the name-based fallback only covers PersesDatasources",
+					otherKind.Kind, name)
+			}
+		}
+	}
+
+	// Without the withhold the name-based shield lifts entirely.
+	datasource := ownedGarbageCollectionTestObject(
+		controllergvk.PersesDatasource, ns, persesClusterPrometheusDatasourceName, monitoring.UID)
+	if !shouldCollectOwnedResource(monitoring, datasource, desired, ns, nil) {
+		t.Error("datasource absent from the desired set must be collected when nothing is withheld")
+	}
+}
+
+// TestReconcile_PersesDemotionStateUnreadableConditionPersists pins the
+// operability contract of the fail-closed unreadable-state path end to end:
+// the bespoke Perses condition is not only marked on the in-memory object
+// (what the deploy-level test proves) but survives Reconcile's status patch,
+// so an operator watching the Monitoring CR — not the controller logs — sees
+// which annotation to fix. This has to drive Reconcile, not reconcile:
+// patchStatus lives only in the exported entry point.
+func TestReconcile_PersesDemotionStateUnreadableConditionPersists(t *testing.T) {
+	ctx := context.Background()
+	s := newTestScheme(t)
+	registerOperatorConditionTypes(s)
+	registerClusterServiceVersionTypes(s)
+	registerCRDs(s, controllergvk.Perses, controllergvk.PersesDatasource)
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.UID = "monitoring-test-uid"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+	m.SetAnnotations(map[string]string{persesDemotionPendingAnnotation: "{not json"})
+
+	caConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: prometheusWebTLSCAConfigMapName, Namespace: m.Spec.Namespace},
+		Data:       map[string]string{serviceCACertificateKey: "test-ca"},
+	}
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: prometheusWebTLSCAConfigMapName, Namespace: m.Spec.Namespace},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{serviceCACertificateKey: []byte("test-ca")},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		m,
+		newOperatorCondition("opentelemetry-operator.v0.158.0-1"),
+		newOperatorCondition("cluster-observability-operator.v1.4.0"),
+		newOperatorCondition("cert-manager-operator.v1.20.1"),
+		newClusterServiceVersion("cluster-observability-operator.v1.5.2", "Succeeded"),
+		kubernetesAPIServerEndpointSlice(),
+		caConfigMap,
+		caSecret,
+	).WithStatusSubresource(m).WithInterceptorFuncs(selfSubjectRulesReviewInterceptor(nil)).Build()
+	r := newTestReconciler(t, s, cli)
+
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)}); err == nil {
+		t.Fatal("expected the round to fail and retry")
+	}
+	// The demotion error is held like the storage gate's, so the round
+	// continues past it — on the fake client Deploy then fails (server-side
+	// apply across mixed typed/unstructured objects is unsupported), which
+	// is itself the proof that the Perses error did not abort the round. On
+	// a real cluster the held error is what Reconcile returns.
+
+	// Re-fetch from the client: the condition must be on the persisted object,
+	// not only on the one Reconcile mutated in memory.
+	got := &v1alpha1.Monitoring{}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(m), got); err != nil {
+		t.Fatalf("re-fetching Monitoring: %v", err)
+	}
+	c := mustFindCondition(t, got, conditions.ConditionPersesPrometheusDataSourceAvailable)
+	if c.Status != metav1.ConditionFalse || c.Reason != persesDemotionStateUnreadableReason {
+		t.Fatalf("expected persisted False/%s, got %s/%s",
+			persesDemotionStateUnreadableReason, c.Status, c.Reason)
+	}
+	if !strings.Contains(c.Message, persesDemotionPendingAnnotation) {
+		t.Fatalf("persisted message must name the annotation so an operator can fix it, got %q", c.Message)
+	}
+}
+
 // lokiReconcileFixture builds the smallest cluster in which reconcile reaches
 // the Loki section: both stacks configured, the three operators their
 // preconditions demand installed, and the LokiStack kind registered so CRD
