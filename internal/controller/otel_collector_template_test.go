@@ -87,6 +87,29 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 	}
 }
 
+func TestFederationPipelineMarksScrapeHealthMetrics(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	processors := renderedProcessors(t, collector)
+	transform, found, err := unstructured.NestedMap(processors, "transform/mark_federation_health")
+	if err != nil || !found {
+		t.Fatalf("federation health marker transform must be present: found=%t error=%v", found, err)
+	}
+	metricStatements, ok := transform["metric_statements"].([]any)
+	if !ok || len(metricStatements) != 1 {
+		t.Fatalf("federation health marker must contain one metric statement block: %v", transform["metric_statements"])
+	}
+	blocks := statementBlocksByContext(t, metricStatements)
+	requireStatements(t, "federation health marker", blocks["datapoint"], []string{
+		`set(datapoint.attributes["odh_federation_source"], "model-resources") where metric.name == "up"`,
+		`set(datapoint.attributes["odh_federation_source"], "model-resources") where IsMatch(metric.name, "^scrape_")`,
+	})
+
+	pipeline := metricsPipelines(t, collector)["metrics/federation"]
+	if !containsString(pipeline["processors"], "transform/mark_federation_health") {
+		t.Errorf("metrics/federation pipeline must mark scrape health metrics: %v", pipeline["processors"])
+	}
+}
+
 func TestDCGMMetricRelabelingNormalizesHostname(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	config, found, err := unstructured.NestedMap(collector.Object, "spec", "config")

@@ -62,9 +62,9 @@ accounting:
 
 - `kube_resourcequota{type="used"}` is the quota controller's accounting of
   requests or limits. It is not measured runtime consumption.
-- The `cpu` and `requests.cpu` resource values are both preserved because they
-  are distinct source label values even though Kubernetes treats them as
-  aliases.
+- The `cpu` and `requests.cpu` resource values, and the `memory` and
+  `requests.memory` values, are preserved because they are distinct source
+  label values even though Kubernetes treats each pair as aliases.
 - Container requests and limits do not represent pod-level effective
   resources or init-container semantics. The federation does not synthesize
   pod totals or init-container values.
@@ -135,8 +135,8 @@ query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_
 query_prometheus 'count by (__name__,namespace,pod,container) ({__name__=~"kube_pod_container_resource_(requests|limits)",resource="memory",unit="byte",namespace=~".+",pod=~".+",container=""})'
 query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace="",resourcequota=~".+"})'
 query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=""})'
-query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=~".+",resource=""})'
-query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory",type=~"hard|used",namespace=~".+",resourcequota=~".+",resource=~".+",type=""})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",type=~"hard|used",namespace=~".+",resourcequota=~".+",resource=""})'
+query_prometheus 'count by (__name__,namespace,resourcequota,resource,type) ({__name__="kube_resourcequota",namespace=~".+",resourcequota=~".+",resource=~".+",type=""})'
 ```
 
 The response must contain the expected family, units, and non-empty workload

@@ -356,6 +356,17 @@ spec:
             statements:
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"
+      # The Prometheus receiver creates up and scrape_* report metrics after
+      # metric relabeling, so they do not receive the federation marker from
+      # the scrape config. Stamp those trusted source-health metrics here so
+      # the resource-only ServiceMonitor retains them with the federated data.
+      transform/mark_federation_health:
+        error_mode: propagate
+        metric_statements:
+          - context: datapoint
+            statements:
+              - set(datapoint.attributes["odh_federation_source"], "model-resources") where metric.name == "up"
+              - set(datapoint.attributes["odh_federation_source"], "model-resources") where IsMatch(metric.name, "^scrape_")
       # Source markers are internal trust-boundary labels. Remove any marker
       # supplied by workload scrapes or OTLP clients before export. Match
       # alternate spellings too: the Prometheus exporter normalizes characters
@@ -558,7 +569,7 @@ spec:
       {{- if .MetricsStorage }}
         metrics/federation:
           receivers: [prometheus/cluster_resources]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, transform/mark_federation_health, batch]
           # Every replica federates; only the ordinal-0 MonitoringStack scrape
           # deduplicates these samples. Do not send them to custom exporters.
           exporters: [prometheus/federation]
