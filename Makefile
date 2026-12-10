@@ -49,13 +49,13 @@ E2E_DCGM_FIXTURE_GUARD := ^TestDCGM.*Exposition$$
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
 # tests and the cluster-free DCGM fixture guards that share their package.
 # Resolve packages in recipes so discovery failures stop the target.
-test: manifests generate fmt vet logs-query-test ## Run tests with coverage (full pipeline).
+test: manifests generate fmt vet logs-query-test billing-csv-test ## Run tests with coverage (full pipeline).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: unit-test
-unit-test: logs-query-test ## Run unit tests (no codegen prerequisites).
+unit-test: logs-query-test billing-csv-test ## Run unit tests (no codegen prerequisites).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
@@ -77,6 +77,10 @@ logs-query-test: ## Run the observability Python skill tests.
 		echo "Running tests in $$test_dir"; \
 		python3 -m unittest discover -s "$$test_dir" -v || exit 1; \
 	done
+
+.PHONY: billing-csv-test
+billing-csv-test: ## Run the billing CSV converter tests.
+	python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint against code.

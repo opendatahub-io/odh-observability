@@ -7,6 +7,12 @@ can expose.
 
 **Traceability:** [RHAI-50385](https://issues.redhat.com/browse/RHAI-50385).
 
+The GPU-attribution recording-rule catalog and Thanos export workflow are
+documented in
+[METRIC_CATALOG_AND_EXPORT.md](METRIC_CATALOG_AND_EXPORT.md). This document
+remains the source of truth for the collected DCGM families and their raw
+label/value semantics.
+
 The collector keeps the DCGM metric names unchanged. It does not publish the
 old `nvidia_gpu_*` aliases or the old
 `cluster:usage:consumption:rhods:gpu:*` recording rules.
