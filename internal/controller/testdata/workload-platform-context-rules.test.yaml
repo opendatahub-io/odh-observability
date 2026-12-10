@@ -9,6 +9,10 @@ tests:
         values: '1x11'
       - series: 'kube_pod_info{namespace="team",pod="uid-model",uid="uid-network",node="worker-1",odh_federation_source="model-resources"}'
         values: '1x11'
+      # OpenShift 4.22 cAdvisor network counters may omit uid. The rule must
+      # attach the one verified pod-generation UID from kube_pod_info.
+      - series: 'kube_pod_info{namespace="team",pod="legacy-network",uid="uid-legacy-network",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
       # Conflicting node identities fail closed while a stale placement sample
       # drains from the federation receiver.
       - series: 'kube_pod_info{namespace="team",pod="ambiguous",uid="uid-ambiguous",node="worker-1",odh_federation_source="model-resources"}'
@@ -54,6 +58,18 @@ tests:
         values: '3 6 9 12 15 18 21 24 27 30 33'
       - series: 'container_network_transmit_errors_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
         values: '4 8 12 16 20 24 28 32 36 40 44'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 220 280 340 400 460 520 580 640 700'
+      - series: 'container_network_transmit_bytes_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '200 260 320 380 440 500 560 620 680 740 800'
+      - series: 'container_network_receive_packets_dropped_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '1 4 7 10 13 16 19 22 25 28 31'
+      - series: 'container_network_transmit_packets_dropped_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '2 6 10 14 18 22 26 30 34 38 42'
+      - series: 'container_network_receive_errors_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '3 6 9 12 15 18 21 24 27 30 33'
+      - series: 'container_network_transmit_errors_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '4 8 12 16 20 24 28 32 36 40 44'
       # A workload-controlled marker cannot enter the rule input contract.
       - series: 'kube_pod_info{namespace="team",pod="forged",uid="uid-forged",node="worker-9",odh_federation_source="forged"}'
         values: '1x11'
@@ -62,9 +78,11 @@ tests:
       # Node-only network data is not a tenant signal.
       - series: 'container_network_receive_bytes_total{node="worker-1",interface="eth0",odh_federation_source="model-resources"}'
         values: '100 200 300 400 500 600 700 800 900 1000 1100'
-      # Pod-name reuse with a higher initial counter is not safe without a
-      # counter UID, even though the pod generation itself is verified.
+      # Pod-name reuse is not safe when a UID-less counter could belong to
+      # either generation, even though both pod generations are verified.
       - series: 'kube_pod_info{namespace="team",pod="reused",uid="uid-reused",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="reused",uid="uid-reused-old",node="worker-1",odh_federation_source="model-resources"}'
         values: '1x11'
       - series: 'container_network_receive_bytes_total{namespace="team",pod="reused",interface="eth0",odh_federation_source="model-resources"}'
         values: '1000 1060 1120 1180 1240 1300 1360 1420 1480 1540 1600'
@@ -84,6 +102,10 @@ tests:
             value: 1
           - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="uid-model",uid="uid-network"}'
             value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="reused",uid="uid-reused-old"}'
+            value: 1
       - expr: workload_pod_evicted
         eval_time: 5m
         exp_samples:
@@ -96,30 +118,42 @@ tests:
             value: 2
           - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="uid-model",uid="uid-network"}'
             value: 2
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 2
       - expr: workload_pod_network_transmit_bytes_per_second
         eval_time: 5m
         exp_samples:
           - labels: 'workload_pod_network_transmit_bytes_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 2
+          - labels: 'workload_pod_network_transmit_bytes_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
             value: 2
       - expr: workload_pod_network_receive_drops_per_second
         eval_time: 5m
         exp_samples:
           - labels: 'workload_pod_network_receive_drops_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
             value: 0.1
+          - labels: 'workload_pod_network_receive_drops_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 0.1
       - expr: workload_pod_network_transmit_drops_per_second
         eval_time: 5m
         exp_samples:
           - labels: 'workload_pod_network_transmit_drops_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 0.13333333333333333
+          - labels: 'workload_pod_network_transmit_drops_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
             value: 0.13333333333333333
       - expr: workload_pod_network_receive_errors_per_second
         eval_time: 5m
         exp_samples:
           - labels: 'workload_pod_network_receive_errors_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
             value: 0.1
+          - labels: 'workload_pod_network_receive_errors_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 0.1
       - expr: workload_pod_network_transmit_errors_per_second
         eval_time: 5m
         exp_samples:
           - labels: 'workload_pod_network_transmit_errors_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 0.13333333333333333
+          - labels: 'workload_pod_network_transmit_errors_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
             value: 0.13333333333333333
       - expr: workload_pod_node{pod="forged"}
         eval_time: 5m

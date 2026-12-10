@@ -35,7 +35,7 @@ Consumers must use the recorded families rather than depending on raw names.
 | --- | --- | --- | --- |
 | Pod placement | `workload_pod_node` | DS namespace proxy | **RHOAI-queryable** when `namespace`, `pod`, and `node` are present |
 | Eviction | `workload_pod_evicted` | DS namespace proxy | **RHOAI-queryable** for the active `Evicted` reason |
-| Network receive/transmit bytes | `workload_pod_network_{receive,transmit}_bytes_per_second` | DS namespace proxy | **RHOAI-queryable** when stable `namespace`, `pod`, `interface`, and verified `uid` labels exist |
+| Network receive/transmit bytes | `workload_pod_network_{receive,transmit}_bytes_per_second` | DS namespace proxy | **RHOAI-queryable** when stable `namespace`, `pod`, and `interface` labels resolve to one verified pod generation |
 | Network receive/transmit errors | `workload_pod_network_{receive,transmit}_errors_per_second` | DS namespace proxy | **RHOAI-queryable** under the same label contract |
 | Network receive/transmit drops | `workload_pod_network_{receive,transmit}_drops_per_second` | DS namespace proxy | **RHOAI-queryable** under the same label contract |
 | Readiness, phase, restarts, and unschedulable state | Existing `workload_pod_*` and `workload_container_*` families | DS namespace proxy | **RHOAI-queryable** through workload-lifecycle rules |
@@ -112,23 +112,32 @@ sum by (namespace, pod) (
 
 Rules use a five-minute `rate()` window and evaluate every 30 seconds. The
 rate is emitted only while the newest sample delivered to the tenant
-Prometheus is within 90 seconds of rule evaluation, the counter carries a UID
-matching a current verified `kube_pod_info` generation, and the window contains
-no counter reset. This is a delivery-freshness bound, not a source-collection
-freshness guarantee: if federation continues to return an upstream stale
+Prometheus is within 90 seconds of rule evaluation, the counter is associated
+with one current verified `kube_pod_info` generation, and the window contains
+no counter reset. When a runtime supplies a counter `uid`, it must match that
+verified generation. When the runtime omits `uid`, the rule joins by
+`namespace`/`pod` only when exactly one verified generation and node exist, and
+adds that generation's UID to the output. This preserves generation identity
+without attributing an ambiguous pod-name reuse.
+
+This is a delivery-freshness bound, not a source-collection freshness
+guarantee: if federation continues to return an upstream stale
 series, each successful tenant scrape can refresh its delivery timestamp and
 the rate can remain published. If delivery stops, the 90-second guard, plus up
 to one 30-second rule-evaluation interval, suppresses the rate within roughly
 120 seconds of the last successful delivery. A rate also requires enough
-counter samples; a newly created, stopped, stale, reset, reused-without-UID,
-or unsupported source can therefore produce no series. A fresh zero rate is a
+counter samples; a newly created, stopped, stale, reset,
+ambiguous-generation, or unsupported source can therefore produce no
+series. A fresh zero rate is a
 real “no observed errors/drops/traffic” value. Missing data remains unknown.
 
-The source contract requires stable `namespace`, `pod`, `interface`, and
-verified pod-generation `uid` labels. Container-runtime variants that use
-different labels are not normalized by guessing label names. Until a tested
-adapter exists, those variants are unavailable rather than tenant-visible
-under a misleading identity.
+The source contract requires stable `namespace`, `pod`, and `interface`
+labels. The counter `uid` label is optional for runtimes that do not expose
+it; the federation source must still provide `kube_pod_info` with a non-empty
+verified UID and node for the join. Container-runtime variants that use
+different identity labels are not normalized by guessing label names. Until a
+tested adapter exists, those variants are unavailable rather than
+tenant-visible under a misleading identity.
 
 ## Federated input allowlist
 
@@ -201,8 +210,9 @@ The namespace-linked design is approved for this implementation because:
 - the placement input is `kube_pod_info`, reduced to namespace, pod, UID, and
   node rather than broad pod metadata;
 - the receiver overwrites, and rules require, a trusted federation marker;
-- network outputs retain only namespace, pod, interface, and verified UID
-  identity;
+- network outputs retain only namespace, pod, interface, and a verified
+  current-generation UID identity, whether the counter supplied that UID or
+  the rule attached it from the unique pod-info join;
 - no raw node-only, cluster-capacity, kubelet, scheduler, or other-tenant
   series is federated;
 - no cluster-wide aggregation is published through the namespace proxy;
