@@ -36,12 +36,17 @@ spec:
         # jitter cannot empty it, while staying far below the ~5m lookback
         # that would keep released GPUs counted. max (not sum) deduplicates
         # duplicate collector views during TargetAllocator failover.
-        # The timestamp freshness guard prevents double-counting across a
-        # reassignment: while the previous pod's samples are still inside the
-        # 45s window, only the assignment(s) carrying the device's newest
-        # sample timestamp are kept, so a handoff takes effect at the first
-        # scrape of the new pod. Simultaneous time-sliced sharers have equal
-        # timestamps and stay counted.
+        # The timestamp freshness guard drops a superseded assignment only
+        # when the exporter supplies distinct sample timestamps: of the
+        # assignments inside the 45s window, it keeps those carrying the
+        # device's newest timestamp. The built-in collector's Prometheus
+        # exporter does not send timestamps (send_timestamps defaults to
+        # false), so Prometheus stamps the old cached series and the new
+        # assignment at the same scrape time; both can be counted for up to
+        # metric_expiration (90s) after a reassignment. That bounded window is
+        # documented in docs/ACCELERATOR_METRICS.md; the guard remains
+        # effective for timestamp-preserving exporter configurations, and
+        # time-sliced sharers with equal timestamps stay counted.
         # The workload-label matchers exclude unattributed devices: DCGM
         # exports hardware series for every physical GPU, free or not, and
         # only workloads carry namespace/pod labels. The trusted receiver
@@ -72,8 +77,8 @@ spec:
         # occupancy (not rescaled by transform/gpu_metrics, unlike
         # DCGM_FI_DEV_GPU_UTIL), so the instantaneous value is already the
         # utilization fraction. avg_over_time applies the same 45s staleness
-        # bound, the same timestamp freshness guard drops superseded
-        # assignments after a reassignment, and the same workload-label
+        # bound, the same timestamp freshness guard applies (with the same
+        # bounded handoff window described above), and the same workload-label
         # matchers exclude unattributed devices. Requires the DCGM profiling
         # module on the exporter.
         - record: accelerator_gpu_hours_utilized
@@ -574,9 +579,12 @@ spec:
 {{- if .ClusterName }}
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
-        # Shape 6: GPU-hours per GPU family (modelName).
+        # Shape 6: GPU-hours per GPU family (modelName). Keep namespace:
+        # the RHOAI namespace proxy requires a namespace label on every
+        # tenant-visible series, so a namespace-less model shape would be
+        # invisible to authorized workload queries.
         - record: accelerator_gpu_hours_allocated_by_model
-          expr: sum by (modelName) (accelerator_gpu_hours_allocated)
+          expr: sum by (namespace, modelName) (accelerator_gpu_hours_allocated)
           labels:
             vendor: nvidia
 {{- if .ClusterName }}
@@ -593,6 +601,25 @@ spec:
         # Kueue slice of Shape 2; non-Kueue pods appear as the queueless series.
         - record: accelerator_gpu_hours_allocated_by_namespace_queue
           expr: sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 8: GPU-hours per workload owner. accelerator_pod_owner keeps
+        # only the controller owner, so this join is unambiguous. Pods without
+        # owner metadata (or without the federated kube_pod_owner series) keep
+        # their base allocation and appear as a per-namespace residual with no
+        # owner_kind/owner_name labels; no owner is invented for them, and the
+        # namespace totals above still include them.
+        - record: accelerator_gpu_hours_allocated_by_owner
+          expr: >-
+            sum by (namespace, owner_kind, owner_name)
+            ((accelerator_gpu_hours_allocated
+            * on (namespace, pod) group_left (owner_kind, owner_name)
+            accelerator_pod_owner)
+            or (accelerator_gpu_hours_allocated
+            unless on (namespace, pod) accelerator_pod_owner))
           labels:
             vendor: nvidia
 {{- if .ClusterName }}

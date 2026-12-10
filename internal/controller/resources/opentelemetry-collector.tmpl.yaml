@@ -182,8 +182,12 @@ spec:
                   # Keep both the legacy and current DCGM field names for XID
                   # and clock-event reasons. DCGM treats the legacy names as
                   # aliases, but exporter versions expose one spelling or the
-                  # other depending on their metric configuration.
-                  regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS)'
+                  # other depending on their metric configuration. Also admit
+                  # the typed field names newer exporters emit (unit suffix:
+                  # _RATIO, _BYTES, _CELSIUS, _WATTS, _HERTZ); transform/
+                  # gpu_metrics converts and renames them to the canonical
+                  # legacy names the recording rules consume.
+                  regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS|DCGM_FI_DEV_GPU_TEMP_CELSIUS|DCGM_FI_DEV_GPU_UTIL_RATIO|DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO|DCGM_FI_DEV_MEMORY_UTIL_RATIO|DCGM_FI_DEV_FB_USED_BYTES|DCGM_FI_DEV_FB_FREE_BYTES|DCGM_FI_DEV_BOARD_POWER_WATTS|DCGM_FI_DEV_SM_CLOCK_HERTZ|DCGM_FI_DEV_MEMORY_CLOCK_HERTZ)'
                   action: keep
                 # DCGM Exporter has emitted both Hostname and hostname over
                 # time. Normalize the legacy spelling before recording rules
@@ -349,6 +353,12 @@ spec:
               - from: connection
       resourcedetection:
         detectors: [openshift]
+      # Normalize both DCGM Exporter naming schemes to the canonical legacy
+      # field names the accelerator recording rules consume. Legacy fields are
+      # DCGM percentages, MiB, and MHz; typed fields are ratios, bytes, and
+      # hertz. Convert typed values to the legacy units, then rename. The
+      # datapoint statements run before the metric renames in this list, so a
+      # typed ratio is never divided again by the legacy percentage scaler.
       transform/gpu_metrics:
         error_mode: propagate
         metric_statements:
@@ -356,6 +366,21 @@ spec:
             statements:
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"
+              - set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"
+              - set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"
+              - set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"
+              - set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"
+          - context: metric
+            statements:
+              - set(metric.name, "DCGM_FI_DEV_GPU_UTIL") where metric.name == "DCGM_FI_DEV_GPU_UTIL_RATIO"
+              - set(metric.name, "DCGM_FI_PROF_GR_ENGINE_ACTIVE") where metric.name == "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"
+              - set(metric.name, "DCGM_FI_DEV_MEM_COPY_UTIL") where metric.name == "DCGM_FI_DEV_MEMORY_UTIL_RATIO"
+              - set(metric.name, "DCGM_FI_DEV_GPU_TEMP") where metric.name == "DCGM_FI_DEV_GPU_TEMP_CELSIUS"
+              - set(metric.name, "DCGM_FI_DEV_FB_USED") where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"
+              - set(metric.name, "DCGM_FI_DEV_FB_FREE") where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"
+              - set(metric.name, "DCGM_FI_DEV_POWER_USAGE") where metric.name == "DCGM_FI_DEV_BOARD_POWER_WATTS"
+              - set(metric.name, "DCGM_FI_DEV_SM_CLOCK") where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"
+              - set(metric.name, "DCGM_FI_DEV_MEM_CLOCK") where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"
       # The Prometheus receiver creates up and scrape_* report metrics after
       # metric relabeling, so they do not receive the federation marker from
       # the scrape config. Stamp those trusted source-health metrics here so
