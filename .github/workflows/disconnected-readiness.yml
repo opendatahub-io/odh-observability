@@ -8,6 +8,6 @@ jobs:
   check:
     permissions:
       contents: read
-    uses: opendatahub-io/disconnected-readiness-scorer/.github/workflows/disconnected-readiness-check.yml@8519c471ebcc5bffdb66d86e88eb8e36b08e7cc4 # v1
+    uses: opendatahub-io/disconnected-readiness-scorer/.github/workflows/disconnected-readiness-check.yml@0fd12fca345b65192e56b8ee4d8105455deb3d37 # v1
     with:
       rules: ""
