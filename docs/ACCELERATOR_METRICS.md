@@ -423,6 +423,8 @@ These are Prometheus recording rules, not additional scrape inputs:
 - `accelerator_gpu_utilization_inference`
 - `accelerator_gpu_hours_allocated`
 - `accelerator_gpu_hours_utilized`
+- `accelerator_gpu_hours_allocated_by_application`
+- `accelerator_gpu_hours_allocated_by_served_model`
 - `accelerator_gpu_memory_allocated_bytes`
 - `accelerator_gpu_memory_used_bytes`
 - `accelerator_gpu_power_usage_watts`
@@ -463,6 +465,109 @@ explicit grouping. The attribution and billing outputs do not retain raw
 `group_left` join also retains the source GPU series provenance labels,
 including `odh_dcgm_source`, `odh_dcgm_workload_namespace`, and
 `odh_dcgm_workload_pod`.
+
+## P2 GPU-hours attribution shapes
+
+The P2 billing shapes evaluate every 15 seconds. Their values are
+instantaneous GPU-hour rates: a value of `1` represents one allocated GPU for
+one hour of wall-clock time. Integrate a recording rule over a range with:
+
+```promql
+sum_over_time(<recording_rule>[1h]) * 15 / 3600
+```
+
+The 15-second factor is the recording-rule evaluation interval, not the
+30-second DCGM scrape interval.
+
+### Shape 4: GPU-hours per application
+
+`accelerator_gpu_hours_allocated_by_application` keeps `namespace` and emits
+the normalized `application` label. It joins trusted GPU-to-Pod attribution
+with federated `kube_pod_labels`:
+
+1. `rhoai.opendatahub.io/application` is preferred when present.
+2. `app.kubernetes.io/name` is used as a fallback when the RHOAI application
+   label is absent.
+3. Pods without either label are omitted from this shape; they remain present
+   in the namespace, cluster, and other applicable shapes.
+4. When federation briefly exposes more than one UID for a reused Pod name,
+   only labels for the newest `kube_pod_status_scheduled_time` UID are joined.
+   Scheduled time is used instead of `kube_pod_start_time` so a replacement
+   cannot inherit the old application during the interval before its
+   start-time series arrives. This uses the stable pod-status family already
+   included in the OpenShift federation contract; `kube_pod_created` is not
+   required.
+
+Example:
+
+```promql
+sum_over_time(
+  accelerator_gpu_hours_allocated_by_application{
+    namespace="team-a",
+    application="fraud-detector",
+  }[1h]
+) * 15 / 3600
+```
+
+The platform Prometheus federation receiver selects
+`kube_pod_labels` series carrying any of these four keys:
+`app.kubernetes.io/name`,
+`rhoai.opendatahub.io/application`,
+`serving.kserve.io/inferenceservice`, and
+`serving.kserve.io/llminferenceservice`. Shape 4 consumes the first two
+application keys; Shape 5 consumes the latter two serving-model keys. The
+kube-state-metrics label allowlist and workload submitter conventions must
+propagate the selected labels to serving Pods; these rules cannot infer an
+application or served model from a Deployment, owner, or namespace. The
+`odh_federation_source="model-resources"` marker authenticates the federation
+path and prevents workload metrics from injecting arbitrary metadata series,
+but it does not attest the values of Pod labels. These labels are
+workload-supplied reporting dimensions unless platform admission policy
+controls them, and must not be treated as an authorization boundary for
+chargeback.
+
+### Shape 5: GPU-hours per served model
+
+`accelerator_gpu_hours_allocated_by_served_model` keeps `namespace` and emits
+the normalized `served_model` label. It joins the allocation series only to
+Pods with a non-empty KServe serving label:
+
+1. `serving.kserve.io/inferenceservice` is preferred and becomes
+   `served_model`.
+2. `serving.kserve.io/llminferenceservice` is used as a fallback for
+   LLMInferenceService workloads.
+3. Pods without either serving label are omitted from this shape.
+
+The labels are normalized by kube-state-metrics as
+`label_serving_kserve_io_inferenceservice` and
+`label_serving_kserve_io_llminferenceservice`. This prevents unlabeled generic
+GPU workloads from being reported as served-model usage, but the label values
+remain workload-supplied unless platform admission policy makes them
+authoritative.
+
+Example:
+
+```promql
+sum_over_time(
+  accelerator_gpu_hours_allocated_by_served_model{
+    namespace="team-a",
+    served_model="fraud-detector",
+  }[1h]
+) * 15 / 3600
+```
+
+The output intentionally drops Pod, UUID, GPU index, host, `modelName`, and raw
+provenance labels. Multiple served models using the same GPU product remain
+separate because `served_model`, not DCGM `modelName`, is the billing
+dimension. If a serving Pod is missing DCGM pod mapping, it never enters
+`accelerator_gpu_hours_allocated` and is therefore absent from the namespace,
+device, GPU-family (`by_model`), and served-model shapes. If it has DCGM
+mapping but is missing both KServe labels or `modelName`, it is absent only
+from the served-model shape while remaining in the namespace, device, and
+GPU-family shapes. A Pod with multiple distinct values for its preferred
+serving label is also omitted from the served-model shape rather than assigned
+arbitrarily. GPU product accounting remains available through
+`accelerator_gpu_hours_allocated_by_model`.
 
 ## Kueue attribution enrichment
 
