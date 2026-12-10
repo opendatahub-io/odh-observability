@@ -1155,6 +1155,7 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 		t.Run("Test ThanosQuerier deployment with metrics", tc.ValidateThanosQuerierDeployment)
 		t.Run("Test ThanosQuerier route authorization boundary", tc.ValidateThanosQuerierRouteAuthorizationBoundary)
 		t.Run("Test ThanosQuerier route namespace isolation", tc.ValidateThanosQuerierRouteNamespaceIsolation)
+		t.Run("Test federated data delivery through the Thanos namespace proxy", tc.ValidateFederatedDataDelivery)
 		t.Run("Test Prometheus NetworkPolicy allows Thanos Querier on gRPC port", tc.ValidatePrometheusNetworkPolicyAllowsThanosQuerier)
 
 		t.Run("Component Isolation — Thanos", func(t *testing.T) {
