@@ -869,6 +869,60 @@ Service on port `10902`.
 - Use TLS verification. Do not use `curl -k`, bypass the proxy, or send a
   bearer token to a redirected endpoint.
 
+RBAC authorization and network reachability for `8444` are separate controls.
+The generated `data-science-thanos-querier-proxy-ingress` NetworkPolicy permits
+the cluster-wide port only from Perses pods with both
+`instance=data-science-perses` and `app.kubernetes.io/name=data-science-perses`.
+The Route publishes the proxy's `8443` Service port; it does not publish
+`8444`. Therefore, a non-Perses workload cannot use `8444` merely by receiving
+`cluster-monitoring-view`.
+
+For a non-Perses workload that must perform an all-tenant or cluster-wide
+export, a platform administrator must add a separate, additive NetworkPolicy
+in the Monitoring namespace. It should select the proxy pods, allow only the
+specific caller namespace and pod labels on TCP/8444, and be managed separately
+from the operator-generated policy. The `namespaceSelector` and `podSelector`
+below are in the same peer, so both restrictions apply:
+
+```bash
+export CLUSTER_EXPORT_NAMESPACE="billing"
+export CLUSTER_EXPORT_POD_LABEL="billing-exporter"
+export CLUSTER_EXPORT_NETWORK_POLICY="billing-thanos-querier-8444"
+
+cat <<EOF | oc -n "$MONITORING_NAMESPACE" apply -f -
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ${CLUSTER_EXPORT_NETWORK_POLICY}
+  namespace: ${MONITORING_NAMESPACE}
+spec:
+  podSelector:
+    matchLabels:
+      app: data-science-thanos-querier-proxy
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ${CLUSTER_EXPORT_NAMESPACE}
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: ${CLUSTER_EXPORT_POD_LABEL}
+    ports:
+    - protocol: TCP
+      port: 8444
+EOF
+```
+
+Keep this policy narrow and review it under the cluster's network-security
+process. Do not edit the generated policy or allow all namespaces. After the
+policy admits the workload, bind the exact caller service account to
+`cluster-monitoring-view`, use the in-cluster Service on `8444`, and verify
+connectivity and the service-CA certificate from that workload. If the
+policy is temporary, remove it after validation; if it is permanent, manage
+it as platform-owned configuration.
+
 Discover an admitted Route host. Do not use `.spec.host` when the Route has no
 admitted ingress:
 
@@ -927,19 +981,22 @@ export RHOAI_METRICS_BEARER_TOKEN="$(
 )"
 ```
 
-For an all-tenant or cluster-wide export, use a separate service account and
-bind it to `cluster-monitoring-view` under the cluster's approval policy. Do
-not elevate the tenant service account:
+For an all-tenant or cluster-wide export, use a separate service account in
+the caller workload's namespace and bind that exact identity to
+`cluster-monitoring-view` under the cluster's approval policy. For a
+non-Perses workload, this is the same namespace used in the additive
+`8444` NetworkPolicy above. Do not elevate the tenant service account:
 
 ```bash
+export CLUSTER_EXPORT_NAMESPACE="${CLUSTER_EXPORT_NAMESPACE:-$MONITORING_NAMESPACE}"
 export CLUSTER_BILLING_SERVICE_ACCOUNT="billing-cluster-metrics-reader"
-oc -n "$MONITORING_NAMESPACE" create serviceaccount \
+oc -n "$CLUSTER_EXPORT_NAMESPACE" create serviceaccount \
   "$CLUSTER_BILLING_SERVICE_ACCOUNT"
 oc create clusterrolebinding billing-metrics-cluster-reader \
   --clusterrole=cluster-monitoring-view \
-  --serviceaccount="${MONITORING_NAMESPACE}:${CLUSTER_BILLING_SERVICE_ACCOUNT}"
+  --serviceaccount="${CLUSTER_EXPORT_NAMESPACE}:${CLUSTER_BILLING_SERVICE_ACCOUNT}"
 export CLUSTER_METRICS_BEARER_TOKEN="$(
-  oc -n "$MONITORING_NAMESPACE" create token "$CLUSTER_BILLING_SERVICE_ACCOUNT"
+  oc -n "$CLUSTER_EXPORT_NAMESPACE" create token "$CLUSTER_BILLING_SERVICE_ACCOUNT"
 )"
 ```
 
@@ -954,7 +1011,8 @@ oc -n "$TENANT_NAMESPACE" delete rolebinding "$BILLING_SERVICE_ACCOUNT"
 oc -n "$TENANT_NAMESPACE" delete role "$BILLING_SERVICE_ACCOUNT"
 oc -n "$MONITORING_NAMESPACE" delete serviceaccount "$BILLING_SERVICE_ACCOUNT"
 oc delete clusterrolebinding billing-metrics-cluster-reader
-oc -n "$MONITORING_NAMESPACE" delete serviceaccount "$CLUSTER_BILLING_SERVICE_ACCOUNT"
+oc -n "$CLUSTER_EXPORT_NAMESPACE" delete serviceaccount "$CLUSTER_BILLING_SERVICE_ACCOUNT"
+oc -n "$MONITORING_NAMESPACE" delete networkpolicy "$CLUSTER_EXPORT_NETWORK_POLICY"
 ```
 
 ### Instant query
@@ -979,8 +1037,9 @@ curl --fail-with-body --silent --show-error --get \
 jq -e '.status == "success"' tenant-gpu-hours.json
 ```
 
-For a cluster-wide query from a workload that can reach the in-cluster
-Service, use the `8444` lane and omit `namespace`:
+For a cluster-wide query from a non-Perses workload, first complete the
+additive `8444` NetworkPolicy and RBAC setup above. From a workload that can
+then reach the in-cluster Service, use the `8444` lane and omit `namespace`:
 
 ```bash
 export CLUSTER_THANOS_BASE="https://data-science-thanos-querier-proxy.${MONITORING_NAMESPACE}.svc.cluster.local:8444"
@@ -1248,10 +1307,12 @@ deployed:
 4. Run one query for every expression in the export set above. An empty
    result is valid for a shape with no matching workload, but the API response
    must still be successful.
-5. Run the cluster-wide Shape 3 and Shape 6 queries through the `8444` lane
-   using a `cluster-monitoring-view` identity. Query Shapes 9–11 through
-   `8443` for a tenant, or use `8444` only for an all-tenant export or direct
-   validation of their cluster-scoped Kueue inputs.
+5. For a non-Perses cluster-wide exporter, confirm that an additive
+   NetworkPolicy admits its exact namespace and pod labels to TCP/8444 before
+   testing authorization. Then run the cluster-wide Shape 3 and Shape 6
+   queries through the `8444` lane using a `cluster-monitoring-view` identity.
+   Query Shapes 9–11 through `8443` for a tenant, or use `8444` only for an
+   all-tenant export or direct validation of their cluster-scoped Kueue inputs.
 6. Save the JSON responses and run the CSV converter. Verify that tenant,
    metric units, converted totals, GPU model, `gpu_tier`, and Cohort columns
    are present; verify that shape-specific labels are preserved and empty
