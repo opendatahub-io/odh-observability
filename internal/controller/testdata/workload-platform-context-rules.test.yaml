@@ -13,6 +13,10 @@ tests:
       # attach the one verified pod-generation UID from kube_pod_info.
       - series: 'kube_pod_info{namespace="team",pod="legacy-network",uid="uid-legacy-network",node="worker-1",odh_federation_source="model-resources"}'
         values: '1x11'
+      # A reset in an old UID-bearing series must not suppress the fresh
+      # replacement series. The replacement's own reset guard still applies.
+      - series: 'kube_pod_info{namespace="team",pod="reset-replaced",uid="uid-reset-new",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
       # Conflicting node identities fail closed while a stale placement sample
       # drains from the federation receiver.
       - series: 'kube_pod_info{namespace="team",pod="ambiguous",uid="uid-ambiguous",node="worker-1",odh_federation_source="model-resources"}'
@@ -70,6 +74,10 @@ tests:
         values: '3 6 9 12 15 18 21 24 27 30 33'
       - series: 'container_network_transmit_errors_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
         values: '4 8 12 16 20 24 28 32 36 40 44'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reset-replaced",uid="uid-reset-new",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 220 280 340 400 460 520 580 640 700'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reset-replaced",uid="uid-reset-old",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 20 80 140 200 260 320 380 440 500'
       # A workload-controlled marker cannot enter the rule input contract.
       - series: 'kube_pod_info{namespace="team",pod="forged",uid="uid-forged",node="worker-9",odh_federation_source="forged"}'
         values: '1x11'
@@ -104,6 +112,8 @@ tests:
             value: 1
           - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="legacy-network",uid="uid-legacy-network"}'
             value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="reset-replaced",uid="uid-reset-new"}'
+            value: 1
           - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="reused",uid="uid-reused-old"}'
             value: 1
       - expr: workload_pod_evicted
@@ -119,6 +129,8 @@ tests:
           - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="uid-model",uid="uid-network"}'
             value: 2
           - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 2
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="reset-replaced",uid="uid-reset-new"}'
             value: 2
       - expr: workload_pod_network_transmit_bytes_per_second
         eval_time: 5m
@@ -183,3 +195,26 @@ tests:
       - expr: workload_pod_network_receive_bytes_per_second{pod="reused"}
         eval_time: 5m
         exp_samples: []
+  - interval: 30s
+    input_series:
+      # The old generation is replaced while the UID-less network series
+      # continues. The new UID must not receive a rate until its full window
+      # is independently verified.
+      - series: 'kube_pod_info{namespace="team",pod="replacement",uid="uid-old",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 1 1 1 1 stale _ _ _ _ _ _ _ _ _ _ _ _'
+      - series: 'kube_pod_info{namespace="team",pod="replacement",uid="uid-new",node="worker-1",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="replacement",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600 660 720 780 840 900 960 1020 1080 1140 1200'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="replacement"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="replacement"}
+        eval_time: 8m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="replacement"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="replacement",uid="uid-new"}'
+            value: 2
