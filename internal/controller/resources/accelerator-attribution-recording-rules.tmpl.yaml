@@ -142,16 +142,14 @@ spec:
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
     # Tier 2: attribution enrichment from kube-state-metrics, federated from
-    # platform Prometheus into the metrics/federation pipeline. Both metadata
+    # platform Prometheus into the metrics/federation pipeline. All metadata
     # selectors require the odh_federation_source provenance marker: only the
-    # trusted federation receiver stamps it, the resource-only ServiceMonitor
-    # keeps only marked series, and every other pipeline strips it, so a
-    # workload-exposed kube_pod_labels/kube_pod_owner cannot redirect queue
-    # attribution, suppress the queueless fallback, or duplicate the join
-    # right-hand side (which would fail rule evaluation). The or/unless
-    # left-join keeps non-Kueue pods counted with the queue labels absent
-    # (not zeroed, not dropped); if KSM data is missing entirely the rules
-    # degrade to Tier 1 passthrough.
+    # configured federation receiver stamps it, the resource-only ServiceMonitor
+    # keeps only marked series, and every other pipeline strips it. This blocks
+    # workload metrics from injecting metadata into these joins, but does not
+    # make individual Pod label values authoritative. Application and served
+    # model labels are workload-supplied reporting dimensions unless the
+    # platform's admission policy controls them.
     - name: rhoai.accelerator.attribution_enrichment
       interval: 15s
       rules:
@@ -328,6 +326,249 @@ spec:
         # Shape 3: GPU-hours per cluster.
         - record: accelerator_gpu_hours_allocated_by_cluster
           expr: sum(accelerator_gpu_hours_allocated)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 4: GPU-hours per application. Prefer the RHOAI application
+        # label when both conventions are present; fall back to the standard
+        # Kubernetes application name. Pods without either label are omitted
+        # from this shape rather than assigned to an arbitrary bucket. If a
+        # selected convention has multiple distinct values for one Pod, omit
+        # that Pod until the stale value expires. kube_pod_labels includes the
+        # Pod UID, so keep only labels for the newest Pod generation. Use the
+        # scheduled timestamp rather than kube_pod_start_time because it is
+        # available before a replacement can receive GPU allocation. This
+        # prevents a same-name replacement from inheriting stale metadata
+        # while the old label series remains active.
+        - record: accelerator_gpu_hours_allocated_by_application
+          expr: >-
+            sum by (namespace, application)
+            (
+              accelerator_gpu_hours_allocated
+              * on (namespace, pod) group_left (application)
+              (
+                (
+                  max by (namespace, pod, application)
+                  (
+                    label_replace(
+                      (
+                        kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                        and on (namespace, pod, uid)
+                        (
+                          kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                          == on (namespace, pod) group_left
+                          max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                        )
+                      ),
+                      "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
+                    )
+                  )
+                  and on (namespace, pod)
+                  (
+                    count by (namespace, pod)
+                    (
+                      max by (namespace, pod, application)
+                      (
+                        label_replace(
+                          (
+                            kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                            and on (namespace, pod, uid)
+                            (
+                              kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                              == on (namespace, pod) group_left
+                              max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                            )
+                          ),
+                          "application", "$1", "label_rhoai_opendatahub_io_application", "(.+)"
+                        )
+                      )
+                    ) == 1
+                  )
+                )
+                or
+                (
+                  max by (namespace, pod, application)
+                  (
+                    label_replace(
+                      (
+                        (
+                          kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                          and on (namespace, pod, uid)
+                          (
+                            kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                            == on (namespace, pod) group_left
+                            max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                          )
+                        )
+                        unless on (namespace, pod)
+                        (
+                          kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                          and on (namespace, pod, uid)
+                          (
+                            kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                            == on (namespace, pod) group_left
+                            max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                          )
+                        )
+                      ),
+                      "application", "$1", "label_app_kubernetes_io_name", "(.+)"
+                    )
+                  )
+                  and on (namespace, pod)
+                  (
+                    count by (namespace, pod)
+                    (
+                      max by (namespace, pod, application)
+                      (
+                        label_replace(
+                          (
+                            (
+                              kube_pod_labels{odh_federation_source="model-resources", label_app_kubernetes_io_name=~".+"}
+                              and on (namespace, pod, uid)
+                              (
+                                kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                                == on (namespace, pod) group_left
+                                max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                              )
+                            )
+                            unless on (namespace, pod)
+                            (
+                              kube_pod_labels{odh_federation_source="model-resources", label_rhoai_opendatahub_io_application=~".+"}
+                              and on (namespace, pod, uid)
+                              (
+                                kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                                == on (namespace, pod) group_left
+                                max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                              )
+                            )
+                          ),
+                          "application", "$1", "label_app_kubernetes_io_name", "(.+)"
+                        )
+                      )
+                    ) == 1
+                  )
+                )
+              )
+            )
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 5: GPU-hours per served model. Normalize the standard KServe
+        # InferenceService label, with the LLMInferenceService label as a
+        # fallback, into the served_model billing dimension. The DCGM
+        # modelName label is deliberately not used as the served-model
+        # identity: it is the GPU product/model name. If the selected KServe
+        # label has multiple distinct values for one Pod, omit that Pod rather
+        # than choose an arbitrary billing identity. Without a KServe label
+        # the device remains in the generic tenant and GPU-family shapes only.
+        # Restrict metadata to the newest Pod UID by scheduled time so a
+        # same-name replacement cannot inherit stale model metadata from
+        # federation while its start-time series is still arriving.
+        - record: accelerator_gpu_hours_allocated_by_served_model
+          expr: >-
+            sum by (namespace, served_model)
+            (
+              accelerator_gpu_hours_allocated{modelName=~".+"}
+              * on (namespace, pod) group_left (served_model)
+              (
+                (
+                  max by (namespace, pod, served_model)
+                  (
+                    label_replace(
+                      (
+                        kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                        and on (namespace, pod, uid)
+                        (
+                          kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                          == on (namespace, pod) group_left
+                          max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                        )
+                      ),
+                      "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
+                    )
+                  )
+                  and on (namespace, pod)
+                  (
+                    count by (namespace, pod)
+                    (
+                      max by (namespace, pod, served_model)
+                      (
+                        label_replace(
+                          (
+                            kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                            and on (namespace, pod, uid)
+                            (
+                              kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                              == on (namespace, pod) group_left
+                              max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                            )
+                          ),
+                          "served_model", "$1", "label_serving_kserve_io_inferenceservice", "(.+)"
+                        )
+                      )
+                    ) == 1
+                  )
+                )
+                or
+                (
+                  (
+                    max by (namespace, pod, served_model)
+                    (
+                      label_replace(
+                        (
+                          kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"}
+                          and on (namespace, pod, uid)
+                          (
+                            kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                            == on (namespace, pod) group_left
+                            max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                          )
+                        ),
+                        "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
+                      )
+                    )
+                    and on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, served_model)
+                        (
+                          label_replace(
+                            (
+                              kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_llminferenceservice=~".+"}
+                              and on (namespace, pod, uid)
+                              (
+                                kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                                == on (namespace, pod) group_left
+                                max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                              )
+                            ),
+                            "served_model", "$1", "label_serving_kserve_io_llminferenceservice", "(.+)"
+                          )
+                        )
+                      ) == 1
+                    )
+                  )
+                  unless on (namespace, pod)
+                  max by (namespace, pod)
+                  (
+                    (
+                      kube_pod_labels{odh_federation_source="model-resources", label_serving_kserve_io_inferenceservice=~".+"}
+                      and on (namespace, pod, uid)
+                      (
+                        kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+                        == on (namespace, pod) group_left
+                        max by (namespace, pod) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+                      )
+                    )
+                  )
+                )
+              )
+            )
           labels:
             vendor: nvidia
 {{- if .ClusterName }}

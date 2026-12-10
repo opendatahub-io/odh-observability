@@ -265,6 +265,10 @@ spec:
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}'
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}'
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_app_kubernetes_io_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application=~".+"}'
+                  - '{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice=~".+"}'
+                  - '{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice=~".+"}'
                   # KubeRay worker Pods are owned by a RayCluster. This
                   # optional operator metric identifies RayClusters created
                   # by a RayJob so the workload-type rule can follow that

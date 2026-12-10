@@ -63,12 +63,27 @@ tests:
       # kube-state-metrics, federated from platform Prometheus: only the
       # trusted federation receiver stamps odh_federation_source, so the
       # legitimate series carry the marker the Tier 2 selectors require.
-      - series: 'kube_pod_labels{namespace="team",pod="model",label_kueue_x_k8s_io_local_queue_name="lq-a",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_labels{namespace="team",pod="model",uid="uid-model",label_app_kubernetes_io_name="generic-model",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a",label_rhoai_opendatahub_io_application="serving-application",label_serving_kserve_io_inferenceservice="llama",label_serving_kserve_io_llminferenceservice="fallback-that-must-not-win",odh_federation_source="model-resources"}'
         values: '1 1x20'
       - series: 'kube_pod_labels{namespace="team",pod="queue-model",label_kueue_x_k8s_io_queue_name="lq-a",odh_federation_source="model-resources"}'
         values: '1 1x20'
-      - series: 'kube_pod_labels{namespace="other",pod="plain",label_app="x",odh_federation_source="model-resources"}'
+      - series: 'kube_pod_labels{namespace="other",pod="plain",uid="uid-plain",label_app="x",label_rhoai_opendatahub_io_application="batch-application",label_serving_kserve_io_llminferenceservice="llama-llm",odh_federation_source="model-resources"}'
         values: '1 1x20'
+      # This pod exercises the app.kubernetes.io/name fallback.
+      - series: 'kube_pod_labels{namespace="team",pod="stopped",uid="uid-stopped",label_app_kubernetes_io_name="batch-application",label_serving_kserve_io_inferenceservice="chat",odh_federation_source="model-resources"}'
+        values: '1 1x20'
+      - series: 'kube_pod_start_time{namespace="team",pod="model",uid="uid-model",odh_federation_source="model-resources"}'
+        values: '100 100x20'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="model",uid="uid-model",odh_federation_source="model-resources"}'
+        values: '50 50x20'
+      - series: 'kube_pod_start_time{namespace="other",pod="plain",uid="uid-plain",odh_federation_source="model-resources"}'
+        values: '100 100x20'
+      - series: 'kube_pod_status_scheduled_time{namespace="other",pod="plain",uid="uid-plain",odh_federation_source="model-resources"}'
+        values: '50 50x20'
+      - series: 'kube_pod_start_time{namespace="team",pod="stopped",uid="uid-stopped",odh_federation_source="model-resources"}'
+        values: '100 100x20'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="stopped",uid="uid-stopped",odh_federation_source="model-resources"}'
+        values: '50 50x20'
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
         values: '1 1x20'
       - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-a",namespace="team",cluster_queue="cq-a",odh_federation_source="model-resources"}'
@@ -93,6 +108,10 @@ tests:
       # for team/model to the forged queue, and must not duplicate the
       # join right-hand side (which would fail rule evaluation).
       - series: 'kube_pod_labels{namespace="team",pod="model",label_kueue_x_k8s_io_cluster_queue_name="forged-cq",label_kueue_x_k8s_io_local_queue_name="forged-lq"}'
+        values: '1 1x20'
+      # Forged application and served-model metadata without the federation
+      # provenance marker must not enter either billing join.
+      - series: 'kube_pod_labels{namespace="team",pod="model",label_rhoai_opendatahub_io_application="forged-application",label_serving_kserve_io_inferenceservice="forged-model"}'
         values: '1 1x20'
       # Forged owner for a GPU-attributed pod: must not enter the owner map.
       - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="evil-job"}'
@@ -227,6 +246,28 @@ tests:
           - labels: 'accelerator_gpu_hours_allocated_by_namespace{namespace="team",vendor="nvidia"}'
             value: 2
           - labels: 'accelerator_gpu_hours_allocated_by_namespace{namespace="other",vendor="nvidia"}'
+            value: 1
+      # Shape 4: RHOAI application labels take precedence over the standard
+      # Kubernetes application label; the fallback handles stopped as well.
+      - expr: accelerator_gpu_hours_allocated_by_application
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="serving-application",namespace="team",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="batch-application",namespace="team",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="batch-application",namespace="other",vendor="nvidia"}'
+            value: 1
+      # Shape 5: standard KServe and LLMInferenceService labels normalize to
+      # separate served-model dimensions.
+      - expr: accelerator_gpu_hours_allocated_by_served_model
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_served_model{namespace="other",served_model="llama-llm",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_served_model{namespace="team",served_model="chat",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_hours_allocated_by_served_model{namespace="team",served_model="llama",vendor="nvidia"}'
             value: 1
       # Tier 3: Shape 3 — cluster total: allocated devices only, so the free
       # device does not inflate it to the cluster's GPU capacity.
@@ -449,6 +490,55 @@ tests:
             value: 1
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_workload_type{namespace="typed",vendor="nvidia",workload_type="ray.io/v1/RayJob"}'
             value: 2
+  # Ambiguous application metadata is fail-closed for both application-label
+  # conventions. Do not choose arbitrarily while an old label series remains.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous-rhoai",pod="model",odh_dcgm_workload_namespace="ambiguous-rhoai",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-app-rhoai",gpu="0",hostname="gpu-node-5",node="gpu-node-5",odh_dcgm_source="verified"}'
+        values: '0 0 0'
+      - series: 'kube_pod_start_time{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",odh_federation_source="model-resources"}'
+        values: '100 100 100'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",odh_federation_source="model-resources"}'
+        values: '50 50 50'
+      - series: 'kube_pod_labels{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",label_rhoai_opendatahub_io_application="first",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous-rhoai",pod="model",uid="uid-rhoai",label_rhoai_opendatahub_io_application="second",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous-fallback",pod="model",odh_dcgm_workload_namespace="ambiguous-fallback",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-app-fallback",gpu="0",hostname="gpu-node-6",node="gpu-node-6",odh_dcgm_source="verified"}'
+        values: '0 0 0'
+      - series: 'kube_pod_start_time{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",odh_federation_source="model-resources"}'
+        values: '100 100 100'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",odh_federation_source="model-resources"}'
+        values: '50 50 50'
+      - series: 'kube_pod_labels{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",label_app_kubernetes_io_name="first",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous-fallback",pod="model",uid="uid-fallback",label_app_kubernetes_io_name="second",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_application
+        eval_time: 60s
+        exp_samples: []
+  # Ambiguous metadata is fail-closed. A standard KServe label takes
+  # precedence over an LLM label, but multiple standard values are not
+  # resolved arbitrarily.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="ambiguous",pod="model",odh_dcgm_workload_namespace="ambiguous",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-ambiguous",gpu="0",hostname="gpu-node-4",node="gpu-node-4",odh_dcgm_source="verified"}'
+        values: '0 0 0'
+      - series: 'kube_pod_start_time{namespace="ambiguous",pod="model",uid="uid-served",odh_federation_source="model-resources"}'
+        values: '100 100 100'
+      - series: 'kube_pod_status_scheduled_time{namespace="ambiguous",pod="model",uid="uid-served",odh_federation_source="model-resources"}'
+        values: '50 50 50'
+      - series: 'kube_pod_labels{namespace="ambiguous",pod="model",uid="uid-served",label_serving_kserve_io_inferenceservice="first",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous",pod="model",uid="uid-served",label_serving_kserve_io_inferenceservice="second",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+      - series: 'kube_pod_labels{namespace="ambiguous",pod="model",uid="uid-served",label_serving_kserve_io_llminferenceservice="llm-fallback",odh_federation_source="model-resources"}'
+        values: '1 1 1'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_served_model
+        eval_time: 60s
+        exp_samples: []
   # Release-and-reassignment at the timing boundary: while the previous pod's
   # samples are still inside the 45s presence window, the timestamp freshness
   # guard must keep only the assignment carrying the device's newest sample,
@@ -592,6 +682,60 @@ tests:
             value: 0.5
           - labels: 'accelerator_gpu_hours_utilized{namespace="team",pod="model",UUID="GPU-mapped-2",gpu="0",node="node-c",hostname="node-c",vendor="nvidia"}'
             value: 0.5
+
+  # A replacement Pod can reuse the old Pod's namespace/name while the
+  # federation pipeline still exposes the old kube_pod_labels series. The
+  # replacement's GPU and application label arrive before its
+  # kube_pod_start_time; kube_pod_status_scheduled_time must select the new UID during that
+  # transition rather than briefly attributing the GPU to the old application.
+  - name: recreated pod switches attribution before start time arrives
+    interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="recreated-before-start",pod="model",odh_dcgm_workload_namespace="recreated-before-start",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-old",gpu="0",hostname="gpu-node-8",node="gpu-node-8",odh_dcgm_source="verified"}'
+        values: '0 0'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="recreated-before-start",pod="model",odh_dcgm_workload_namespace="recreated-before-start",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-new",gpu="0",hostname="gpu-node-8",node="gpu-node-8",odh_dcgm_source="verified"}'
+        values: '_ _ 0 0 0'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated-before-start",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '50 50 50 50 50'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated-before-start",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '_ 200 200 200 200'
+      - series: 'kube_pod_start_time{namespace="recreated-before-start",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '100 100 100 100 100'
+      - series: 'kube_pod_start_time{namespace="recreated-before-start",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ 300'
+      - series: 'kube_pod_labels{namespace="recreated-before-start",pod="model",uid="old-uid",label_rhoai_opendatahub_io_application="old-application",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1'
+      - series: 'kube_pod_labels{namespace="recreated-before-start",pod="model",uid="new-uid",label_rhoai_opendatahub_io_application="new-application",odh_federation_source="model-resources"}'
+        values: '_ _ 1 1 1'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_application
+        eval_time: 90s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_application{application="new-application",namespace="recreated-before-start",vendor="nvidia"}'
+            value: 1
+  # A replacement Pod can reuse the old Pod's namespace/name while the
+  # federation pipeline still exposes the old kube_pod_labels series. The
+  # replacement here has no application label, so the old label must not be
+  # used for application attribution.
+  - name: recreated pod does not inherit stale application metadata
+    interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="recreated",pod="model",odh_dcgm_workload_namespace="recreated",odh_dcgm_workload_pod="model",modelName="A100-SXM4-40GB",UUID="GPU-recreated",gpu="0",hostname="gpu-node-7",node="gpu-node-7",odh_dcgm_source="verified"}'
+        values: '0 0 0 0'
+      - series: 'kube_pod_start_time{namespace="recreated",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '100 100 100 100'
+      - series: 'kube_pod_start_time{namespace="recreated",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '_ _ 200 200'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated",pod="model",uid="old-uid",odh_federation_source="model-resources"}'
+        values: '50 50 50 50'
+      - series: 'kube_pod_status_scheduled_time{namespace="recreated",pod="model",uid="new-uid",odh_federation_source="model-resources"}'
+        values: '_ _ 150 150'
+      - series: 'kube_pod_labels{namespace="recreated",pod="model",uid="old-uid",label_rhoai_opendatahub_io_application="old-application",odh_federation_source="model-resources"}'
+        values: '1 1 1 1'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_application
+        eval_time: 90s
+        exp_samples: []
   # Shape 11 acceptance case: one tenant owns seven GPUs in a ClusterQueue.
   # The A100 flavor is over quota (6 - 4 = 2), while the H100 flavor is under
   # quota (1 - 3 < 0); only the positive per-flavor excess must contribute.

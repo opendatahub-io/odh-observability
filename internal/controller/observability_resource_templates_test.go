@@ -170,11 +170,12 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 }
 
 type attributionRuleSpec struct {
-	record   string
-	expr     string
-	contains []string
-	labels   map[string]string
-	noLabel  bool
+	record      string
+	expr        string
+	contains    []string
+	notContains []string
+	labels      map[string]string
+	noLabel     bool
 }
 
 type attributionGroupSpec struct {
@@ -308,6 +309,40 @@ func wantAttributionGroups() []attributionGroupSpec {
 				{
 					record: "accelerator_gpu_hours_allocated_by_cluster",
 					expr:   `sum(accelerator_gpu_hours_allocated)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_application",
+					contains: []string{
+						`sum by (namespace, application)`,
+						`max by (namespace, pod, application)`,
+						`group_left (application)`,
+						`label_rhoai_opendatahub_io_application=~".+"`,
+						`label_app_kubernetes_io_name=~".+"`,
+						`kube_pod_status_scheduled_time{odh_federation_source="model-resources"}`,
+						`unless on (namespace, pod)`,
+					},
+					notContains: []string{`kube_pod_created`},
+					labels:      map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_served_model",
+					contains: []string{
+						`sum by (namespace, served_model)`,
+						`group_left (served_model)`,
+						`label_serving_kserve_io_inferenceservice=~".+"`,
+						`label_serving_kserve_io_llminferenceservice=~".+"`,
+						`max by (namespace, pod, served_model)`,
+						`count by (namespace, pod)`,
+						`== 1`,
+						`accelerator_gpu_hours_allocated`,
+						`kube_pod_status_scheduled_time{odh_federation_source="model-resources"}`,
+					},
+					notContains: []string{
+						`sum by (namespace, modelName)`,
+						`group_left ()`,
+						`kube_pod_created`,
+					},
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
@@ -511,18 +546,7 @@ func assertAttributionRuleGroups(t *testing.T, resources []unstructured.Unstruct
 				t.Errorf("group %q: recording rule %q is missing", wantGroup.name, want.record)
 				continue
 			}
-			if want.expr != "" && rule["expr"] != want.expr {
-				t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
-			}
-			expr, ok := rule["expr"].(string)
-			if !ok {
-				t.Errorf("recording rule %q has non-string expression %#v", want.record, rule["expr"])
-			}
-			for _, fragment := range want.contains {
-				if !strings.Contains(expr, fragment) {
-					t.Errorf("recording rule %q expression must contain %q, got %q", want.record, fragment, expr)
-				}
-			}
+			assertAttributionRuleExpression(t, want, rule)
 			wantLabels := want.expectedLabels(clusterName)
 			rawLabels, hasLabels := rule["labels"]
 			if wantLabels == nil {
@@ -535,6 +559,28 @@ func assertAttributionRuleGroups(t *testing.T, resources []unstructured.Unstruct
 			if !ok || !reflect.DeepEqual(labels, stringMap(wantLabels)) {
 				t.Errorf("recording rule %q: want labels=%#v, got %#v", want.record, wantLabels, rawLabels)
 			}
+		}
+	}
+}
+
+func assertAttributionRuleExpression(t *testing.T, want attributionRuleSpec, rule map[string]any) {
+	t.Helper()
+	if want.expr != "" && rule["expr"] != want.expr {
+		t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
+	}
+	expr, ok := rule["expr"].(string)
+	if !ok {
+		t.Errorf("recording rule %q has non-string expression %#v", want.record, rule["expr"])
+		return
+	}
+	for _, fragment := range want.contains {
+		if !strings.Contains(expr, fragment) {
+			t.Errorf("recording rule %q expression must contain %q, got %q", want.record, fragment, expr)
+		}
+	}
+	for _, fragment := range want.notContains {
+		if strings.Contains(expr, fragment) {
+			t.Errorf("recording rule %q expression must not contain %q, got %q", want.record, fragment, expr)
 		}
 	}
 }
