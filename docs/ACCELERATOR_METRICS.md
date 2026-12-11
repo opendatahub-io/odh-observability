@@ -587,7 +587,9 @@ seconds and uses only federated series carrying the
    mapping source. If a LocalQueue temporarily reports more than one
    ClusterQueue, the mapping is treated as ambiguous and omitted until it
    becomes unique; this prevents a many-to-many attribution join during
-   LocalQueue recreation.
+   LocalQueue recreation. If neither mapping metric is available, a
+   queue-name-only Pod remains unassigned to a ClusterQueue; the rules do not
+   infer that relationship from ResourceFlavor usage.
 3. ClusterQueue resource metrics add `cohort` and `flavor` dimensions:
    `kueue_cluster_queue_resource_usage` is selected for
    `resource="nvidia.com/gpu"`. These resource-level metrics are optional in
@@ -614,6 +616,16 @@ kueue_local_queue_admission_fair_sharing_usage
 kueue_local_queue_resource_usage
 kueue_local_queue_unadmitted_workloads
 ```
+
+The federation receiver normalizes the namespace on LocalQueue-scoped Kueue
+metrics before the attribution rules join them to tenant GPU metrics. With
+the default Kueue ServiceMonitor, the scrape target namespace can occupy
+`namespace` while the LocalQueue's actual namespace is preserved as
+`exported_namespace`. For the trusted LocalQueue metric families,
+`exported_namespace` is promoted back to `namespace`; metrics that already
+carry the canonical LocalQueue namespace are left unchanged. This
+normalization applies to LocalQueue resource usage and to the
+LocalQueue-to-ClusterQueue admission mapping.
 
 The kube-state-metrics Pod metric must be configured with a label allowlist
 that includes the Kueue Pod labels, for example
