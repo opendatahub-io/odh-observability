@@ -172,8 +172,8 @@ func TestPrometheusScrapeConfigContainsDCGMAndModelResourceJobs(t *testing.T) {
 		t.Fatalf("expected one DCGM scrape job in the TargetAllocator receiver; job count=%d, jobs=%v", len(jobs), jobs)
 	}
 	resourceJobs := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")
-	if len(resourceJobs) != 1 || resourceJobs["cluster-prometheus-model-resources"] == nil {
-		t.Fatalf("expected one model-resource scrape job in the static receiver; job count=%d, jobs=%v", len(resourceJobs), resourceJobs)
+	if len(resourceJobs) != 2 || resourceJobs["cluster-prometheus-model-resources"] == nil || resourceJobs["cluster-prometheus-workload-platform-context"] == nil {
+		t.Fatalf("expected model-resource and workload platform-context scrape jobs in the static receiver; job count=%d, jobs=%v", len(resourceJobs), resourceJobs)
 	}
 }
 
@@ -283,6 +283,47 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	}
 }
 
+func TestPlatformContextFederationScrapeIsSanitizedAndAuthenticated(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-workload-platform-context"]
+	if job == nil {
+		t.Fatal("workload platform-context federation scrape job must be present")
+	}
+	assertAuthenticatedModelResourceFederationJob(t, job)
+
+	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
+	if err != nil || !found || len(params) != 3 {
+		t.Fatalf("platform-context federation job must have exactly three metric matchers: found=%t params=%v error=%v", found, params, err)
+	}
+	for _, want := range []string{
+		`{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}`,
+		`{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}`,
+		`{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}`,
+	} {
+		if !slices.Contains(params, want) {
+			t.Errorf("platform-context federation job is missing matcher %q: %v", want, params)
+		}
+	}
+
+	metricRelabelConfigs, found, err := unstructured.NestedSlice(job, "metric_relabel_configs")
+	if err != nil || !found || len(metricRelabelConfigs) != 3 {
+		t.Fatalf("platform-context federation job must mark, deduplicate, and sanitize samples: found=%t configs=%v error=%v", found, metricRelabelConfigs, err)
+	}
+	markerRule, ok := metricRelabelConfigs[0].(map[string]any)
+	if !ok || markerRule["action"] != "replace" || markerRule["target_label"] != "odh_federation_source" || markerRule["replacement"] != "model-resources" {
+		t.Errorf("platform-context federation job must mark its source: %v", metricRelabelConfigs[0])
+	}
+	replicaRule, ok := metricRelabelConfigs[1].(map[string]any)
+	if !ok || replicaRule["action"] != "labeldrop" || replicaRule["regex"] != "prometheus(_replica)?" {
+		t.Errorf("platform-context federation job must drop Prometheus replica identity labels: %v", metricRelabelConfigs[1])
+	}
+	labelKeepRule, ok := metricRelabelConfigs[2].(map[string]any)
+	if !ok || labelKeepRule["action"] != "labelkeep" ||
+		labelKeepRule["regex"] != "__name__|namespace|pod|uid|node|interface|reason|odh_federation_source" {
+		t.Errorf("platform-context federation job must retain only rule-input identity labels: %v", metricRelabelConfigs[2])
+	}
+}
+
 func assertAuthenticatedModelResourceFederationJob(t *testing.T, job map[string]any) {
 	t.Helper()
 
@@ -347,10 +388,10 @@ func TestModelResourceFederationIsOmittedWithoutMetricsStorage(t *testing.T) {
 // re-scrape stamps the zombie series fresh — so GPU-hours allocation keeps
 // being recorded for up to 5m after release. 90s is 3x the 30s scrape
 // interval: it survives two missed scrapes with margin while bounding the
-// release tail to ~90s. send_timestamps must stay unset on the workload
-// exporter: it also serves tenant OTLP pushes, and exporter timestamps from
-// skewed tenant clocks would be rejected as out-of-order, dropping tenant
-// metrics.
+// release tail to ~90s. Only the isolated federation exporter may send
+// timestamps: the workload exporter also serves tenant OTLP pushes, and
+// exporter timestamps from skewed tenant clocks would be rejected as
+// out-of-order, dropping tenant metrics.
 func TestPrometheusExportersExpireStaleSeries(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	for _, name := range []string{"prometheus", "prometheus/federation"} {
@@ -361,8 +402,27 @@ func TestPrometheusExportersExpireStaleSeries(t *testing.T) {
 		if exporter["metric_expiration"] != "90s" {
 			t.Errorf("exporter %q must expire stale series at 90s (3x the 30s scrape interval), got %v", name, exporter["metric_expiration"])
 		}
-		if _, found := exporter["send_timestamps"]; found {
+		sendTimestamps, found := exporter["send_timestamps"]
+		if name == "prometheus/federation" {
+			if !found || sendTimestamps != true {
+				t.Errorf("federation exporter must preserve source timestamps, got found=%t value=%v", found, sendTimestamps)
+			}
+		} else if found {
 			t.Errorf("exporter %q must not set send_timestamps: it serves tenant OTLP pushes whose skewed clocks would make samples out-of-order", name)
+		}
+	}
+}
+
+func TestFederationScrapesHonorSourceTimestamps(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	jobs := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")
+	for _, name := range []string{"cluster-prometheus-model-resources", "cluster-prometheus-workload-platform-context"} {
+		job := jobs[name]
+		if job == nil {
+			t.Fatalf("federation job %q must be present", name)
+		}
+		if honorTimestamps, found := job["honor_timestamps"]; !found || honorTimestamps != true {
+			t.Errorf("federation job %q must preserve upstream sample timestamps, got found=%t value=%v", name, found, honorTimestamps)
 		}
 	}
 }

@@ -51,6 +51,15 @@ var recordingRulePromtoolTests = []promtoolRuleTestSpec{
 		},
 		fixture: "testdata/workload-lifecycle-rules.test.yaml",
 	},
+	{
+		name:     "workload platform context rules",
+		template: WorkloadPlatformContextRulesTemplate,
+		renderData: map[string]any{
+			"ClusterName": "",
+			"Namespace":   testMonitoringNamespace,
+		},
+		fixture: "testdata/workload-platform-context-rules.test.yaml",
+	},
 }
 
 func TestPromtoolExpressionCoverageRequiresDirectSelector(t *testing.T) {
