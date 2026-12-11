@@ -100,18 +100,9 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_gpu_xid_errors", expr: `DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR`},
 			{record: "accelerator_gpu_ecc_sbe_volatile_total", expr: `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL`},
 			{record: "accelerator_gpu_ecc_dbe_volatile_total", expr: `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL`},
-			{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS or DCGM_FI_DEV_CLOCKS_EVENT_REASONS`},
-			{record: "accelerator_gpu_clock_throttle_reason", expr: strings.Join([]string{
-				`label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 16) % 2) > 0, "reason", "sync_boost", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 32) % 2) > 0, "reason", "sw_thermal", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 64) % 2) > 0, "reason", "hw_thermal", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")`,
-			}, " ")},
+			{record: "accelerator_gpu_clock_event_observations", expr: `DCGM_EXP_CLOCK_EVENTS_COUNT`},
+			{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`},
+			{record: "accelerator_gpu_clock_throttle_reason"},
 			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
 			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
 			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
@@ -147,7 +138,29 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 				t.Errorf("recording rule %q is missing", want.record)
 				continue
 			}
-			if rule["expr"] != want.expr {
+			if want.record == "accelerator_gpu_clock_throttle_reason" {
+				expr, ok := rule["expr"].(string)
+				if !ok {
+					t.Errorf("recording rule %q expression has unexpected type %T", want.record, rule["expr"])
+					continue
+				}
+				for _, fragment := range []string{
+					`accelerator_gpu_clock_event_observations{clock_event=~"gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks"}`,
+					`accelerator_gpu_clock_event_observations{clock_event="power_cap"}`,
+					`"reason", "$1", "clock_event"`,
+					`"reason", "sw_power_cap", "clock_event", "power_cap"`,
+					`"clock_event", "", "clock_event", ".+"`,
+					`"window_size_in_ms", "", "window_size_in_ms", ".+"`,
+					`accelerator_gpu_clock_throttle_reasons`,
+				} {
+					if !strings.Contains(expr, fragment) {
+						t.Errorf("recording rule %q expression must contain %q", want.record, fragment)
+					}
+				}
+				if strings.Contains(expr, "DCGM_EXP_CLOCK_EVENTS_COUNT") || strings.Contains(expr, "floor(accelerator_gpu_clock_event_observations") {
+					t.Errorf("recording rule %q must normalize the recorded window counts without applying raw bitmask operations", want.record)
+				}
+			} else if rule["expr"] != want.expr {
 				t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
 			}
 			labels, ok := rule["labels"].(map[string]any)

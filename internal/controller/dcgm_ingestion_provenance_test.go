@@ -20,7 +20,7 @@ func TestCollectorServiceMonitorRejectsUnverifiedDCGM(t *testing.T) {
 	names := []string{
 		"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_total", "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL_total",
 		"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL", "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
-		"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_XID_ERROR", "DCGM_FI_DEV_CLOCKS_EVENT_REASONS",
+		"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_XID_ERROR", "DCGM_EXP_CLOCK_EVENTS_COUNT",
 	}
 	for _, name := range names {
 		for _, source := range []string{"", "forged", "verified"} {
@@ -43,7 +43,7 @@ func TestCollectorServiceMonitorRejectsUnverifiedDCGM(t *testing.T) {
 			})
 		}
 	}
-	for _, name := range []string{"workload_requests_total", "external_DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_total"} {
+	for _, name := range []string{"workload_requests_total", "external_DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_total", "external_DCGM_EXP_CLOCK_EVENTS_COUNT"} {
 		workload := map[string]string{"__name__": name, "k8s_namespace_name": "tenant", "k8s_pod_name": "model"}
 		if !applyCollectorMetricRelabelings(t, workload, rules) || workload["__name__"] != name || workload["namespace"] != "tenant" || workload["pod"] != "model" {
 			t.Fatalf("nonreserved workload metric was changed: %v", workload)

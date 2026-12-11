@@ -47,18 +47,51 @@ spec:
           expr: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
           labels:
             vendor: nvidia
-        # DCGM reports clock events as a bitmask. Normalize the legacy and
-        # current field spellings before decoding individual reasons.
+        # Preserve the legacy bitmask only for exporters that still emit it.
+        # Current exporters expose clock events as labeled windowed counts;
+        # those are recorded separately below and never decoded as a bitmask.
         - record: accelerator_gpu_clock_throttle_reasons
-          expr: DCGM_FI_DEV_CLOCK_THROTTLE_REASONS or DCGM_FI_DEV_CLOCKS_EVENT_REASONS
+          expr: DCGM_FI_DEV_CLOCK_THROTTLE_REASONS
           labels:
             vendor: nvidia
-        # Bit values come from DCGM_CLOCKS_EVENT_REASON_* in dcgm_fields.h.
-        # Emit one value-1 series for each active reason rather than a dense
-        # zero-valued series for every possible reason.
+        # The exporter-owned metric is a gauge counting observations in its
+        # configured window. Retain its clock_event and window labels here so
+        # consumers can distinguish counts from the normalized active-reason
+        # signal below.
+        - record: accelerator_gpu_clock_event_observations
+          expr: DCGM_EXP_CLOCK_EVENTS_COUNT
+          labels:
+            vendor: nvidia
+        # Convert positive window counts to value 1 and normalize NVIDIA's
+        # `power_cap` label to the established `sw_power_cap` vocabulary.
+        # Drop source-only labels so the normalized series has the same label
+        # contract as the legacy bitmask decoder. Unknown event labels are
+        # deliberately ignored.
         - record: accelerator_gpu_clock_throttle_reason
           expr: >-
-            label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")
+            label_replace(
+              label_replace(
+                label_replace(
+                  ((accelerator_gpu_clock_event_observations{clock_event=~"gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks"} > bool 0)
+                    and (accelerator_gpu_clock_event_observations{clock_event=~"gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks"} > 0)),
+                  "reason", "$1", "clock_event", "(gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks)"
+                ),
+                "clock_event", "", "clock_event", ".+"
+              ),
+              "window_size_in_ms", "", "window_size_in_ms", ".+"
+            )
+            or label_replace(
+              label_replace(
+                label_replace(
+                  ((accelerator_gpu_clock_event_observations{clock_event="power_cap"} > bool 0)
+                    and (accelerator_gpu_clock_event_observations{clock_event="power_cap"} > 0)),
+                  "reason", "sw_power_cap", "clock_event", "power_cap"
+                ),
+                "clock_event", "", "clock_event", ".+"
+              ),
+              "window_size_in_ms", "", "window_size_in_ms", ".+"
+            )
+            or label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")
             or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")
             or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")
             or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")

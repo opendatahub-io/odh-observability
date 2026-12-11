@@ -3,7 +3,6 @@ package controller
 import (
 	"fmt"
 	"regexp"
-	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -18,7 +17,7 @@ func TestAcceleratorRulesUseCollectedDCGMMetrics(t *testing.T) {
 	if err != nil || !found || len(filters) == 0 {
 		t.Fatalf("missing trusted DCGM metric filters: %v", err)
 	}
-	metricNames := regexp.MustCompile(`\bDCGM_FI_[A-Za-z0-9_]+\b`)
+	metricNames := regexp.MustCompile(`\bDCGM_(?:FI|EXP)_[A-Za-z0-9_]+\b`)
 	for _, template := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate} {
 		t.Run(template, func(t *testing.T) {
 			resources := renderObservabilityTemplate(t, template, map[string]any{
@@ -70,6 +69,9 @@ func TestAcceleratorRulesUseCollectedDCGMMetrics(t *testing.T) {
 	if err := dcgmMetricSurvivesFilters("DCGM_FI_DEV_NOT_COLLECTED", filters); err == nil {
 		t.Fatal("consistency check accepted a metric outside the rendered keep list")
 	}
+	if err := dcgmMetricSurvivesFilters("DCGM_EXP_CLOCK_EVENTS_TOTAL", filters); err == nil {
+		t.Fatal("consistency check accepted an uncollected exporter-owned metric")
+	}
 	// A later drop must also be honored even when the keep list admits the metric.
 	filters = append(filters, map[string]any{"action": "drop", "source_labels": []any{"__name__"}, "regex": "DCGM_FI_DEV_GPU_UTIL"})
 	if err := dcgmMetricSurvivesFilters("DCGM_FI_DEV_GPU_UTIL", filters); err == nil {
@@ -119,10 +121,11 @@ func dcgmMetricSurvivesFilters(metric string, filters []any) error {
 }
 
 func TestDCGMMetricFilterMatchingIsAnchored(t *testing.T) {
-	filters := []any{map[string]any{"action": "keep", "source_labels": []any{"__name__"}, "regex": "DCGM_FI_DEV_GPU_UTIL"}}
-	for _, metric := range []string{"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_UTIL_EXTRA"} {
+	filters := []any{map[string]any{"action": "keep", "source_labels": []any{"__name__"}, "regex": "DCGM_(FI|EXP)_DEV_GPU_UTIL"}}
+	for _, metric := range []string{"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_UTIL_EXTRA", "DCGM_EXP_DEV_GPU_UTIL"} {
 		err := dcgmMetricSurvivesFilters(metric, filters)
-		if (err == nil) != !strings.HasSuffix(metric, "_EXTRA") {
+		wantKept := metric == "DCGM_FI_DEV_GPU_UTIL" || metric == "DCGM_EXP_DEV_GPU_UTIL"
+		if (err == nil) != wantKept {
 			t.Errorf("unexpected filter result for %s: %v", metric, err)
 		}
 	}
