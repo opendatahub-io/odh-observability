@@ -49,22 +49,26 @@ E2E_DCGM_FIXTURE_GUARD := ^TestDCGM.*Exposition$$
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
 # tests and the cluster-free DCGM fixture guards that share their package.
 # Resolve packages in recipes so discovery failures stop the target.
-test: manifests generate fmt vet logs-query-test billing-csv-test ## Run tests with coverage (full pipeline).
+test: manifests generate fmt vet logs-query-test billing-csv-test ai-grid-flags-test ## Run tests with coverage (full pipeline).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
-		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
+		go test $$packages ./tests/e2e/aigrid/... -coverprofile cover.out; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: unit-test
-unit-test: logs-query-test billing-csv-test ## Run unit tests (no codegen prerequisites).
+unit-test: logs-query-test billing-csv-test ai-grid-flags-test ## Run unit tests (no codegen prerequisites).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
-		go test $$packages ./tests/e2e/aigrid; \
+		go test $$packages ./tests/e2e/aigrid/...; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: test-verbose
-test-verbose: logs-query-test ## Run unit tests with verbose output.
+test-verbose: logs-query-test ai-grid-flags-test ## Run unit tests with verbose output.
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
-		go test -v $$packages ./tests/e2e/aigrid; \
+		go test -v $$packages ./tests/e2e/aigrid/...; \
 		go test -v ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
+
+.PHONY: ai-grid-flags-test
+ai-grid-flags-test: ## Check AI Grid opt-in flags offline, without selecting live suites.
+	go test ./tests/e2e/ -count=1 -run '^TestAIGrid(Access)?OptIn' -ai-grid-enabled=false -ai-grid-access-enabled=false
 
 .PHONY: logs-query-test
 logs-query-test: ## Run the observability Python skill tests.
@@ -101,6 +105,10 @@ e2e-test-coo-compatibility: ## Run COO 1.5 / RHOAI 3.6 compatibility release-gat
 .PHONY: e2e-test-ai-grid
 e2e-test-ai-grid: ## Run the opt-in AI Grid OATS suite against a prepared hub and two spokes.
 	go test ./tests/e2e/ -v -timeout 90m -count=1 $(E2E_TEST_FLAGS) -run '^TestAIGridObservability$$' -ai-grid-enabled=true
+
+.PHONY: e2e-test-ai-grid-access
+e2e-test-ai-grid-access: ## Run the six AI Grid persona access cases with automatic identity/data preparation and cleanup.
+	go test ./tests/e2e/ -v -timeout 60m -count=1 $(E2E_TEST_FLAGS) -run '^TestAIGridAccess$$' -ai-grid-access-enabled=true -install-operators=false
 
 .PHONY: e2e-test-olm-upgrade-survivability
 e2e-test-olm-upgrade-survivability: ## Run in-place COO/Tempo OLM upgrade survivability test (set E2E_TEST_* env vars; requires target channels).

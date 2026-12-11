@@ -1,0 +1,41 @@
+# Configuration for the six AI Grid persona access scenarios and their preparation.
+# Keep installation-specific endpoints in a private copy of this file.
+hubContext: hub
+providerURL: https://provider-console.apps.hub.example.test
+# Existing protected Perses project and fleet datasource (shown defaults).
+providerProject: redhat-ods-monitoring
+providerDatasource: cluster-prometheus-datasource
+# providerCAFile: credentials/provider-ca.pem
+keycloak:
+  url: https://keycloak.apps.hub.example.test
+  realm: saas
+  secretNamespace: maas-db
+  secretName: keycloak-secrets
+  # Must exactly match a registered callback of the deployed confidential client.
+  # The callback is intercepted during login; it is not contacted by preparation.
+  redirectURI: https://maas.apps.spoke1.example.test/oauth2/callback
+  # caFile: credentials/keycloak-ca.pem
+# Bounds all preparation, including identity setup and central log ingestion.
+timeout: 15m
+pollInterval: 5s
+spokes:
+  - context: spoke1
+    # Include the /maas-api prefix. A temporary proxy URL must still route through
+    # this spoke's original Gateway, as described in the certificate workaround.
+    apiURL: https://gateway-proxy.apps.spoke1.example.test/maas-api
+    namespace: models-as-a-service
+    modelRef: served-model
+    modelNamespace: models-as-a-service
+    # Request model identifier and full chat-completions URL through the Gateway.
+    model: served-model
+    inferenceURL: https://gateway-proxy.apps.spoke1.example.test/v1/chat/completions
+    # The same CA file applies to apiURL and inferenceURL.
+    # caFile: credentials/spoke1-ca.pem
+  - context: spoke2
+    apiURL: https://gateway-proxy.apps.spoke2.example.test/maas-api
+    namespace: models-as-a-service
+    modelRef: served-model
+    modelNamespace: models-as-a-service
+    model: served-model
+    inferenceURL: https://gateway-proxy.apps.spoke2.example.test/v1/chat/completions
+    # caFile: credentials/spoke2-ca.pem

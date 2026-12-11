@@ -95,6 +95,8 @@ Pass test flags through `E2E_TEST_FLAGS` for local Make targets. The container r
 | `-upgrade-report` | _(empty)_ | Optional JSON report path under `ARTIFACTS` / `E2E_ARTIFACTS` / `e2e-artifacts` (always logged when the test finishes) |
 | `-ai-grid-enabled` | `false` | Enable `TestAIGridObservability` (`E2E_TEST_AI_GRID_ENABLED`); the AI Grid Make target sets this to `true` |
 | `-ai-grid-config` | _(empty)_ | Three-cluster YAML configuration path (`E2E_TEST_AI_GRID_CONFIG`), required when AI Grid is enabled |
+| `-ai-grid-access-enabled` | `false` | Enable `TestAIGridAccess` (`E2E_TEST_AI_GRID_ACCESS_ENABLED`); the dedicated access target enables it |
+| `-ai-grid-access-config` | _(empty)_ | Persona access preparation YAML path (`E2E_TEST_AI_GRID_ACCESS_CONFIG`), required when access tests are enabled |
 
 `TestCOOVersionCompatibility` always requires COO CSV prefix `cluster-observability-operator.v1.5`, RHOAI CSV prefix `rhods-operator.3.6`, the RHOAI-pinned Perses image digest, and Perses plus Prometheus dashboard proxy checks. Those requirements are not configurable.
 
@@ -125,6 +127,34 @@ three-cluster suite.
 - [Created resources and automatic cleanup](oats/ai-grid/README.md#resources-and-lifecycle)
 - [MaaS certificate troubleshooting and temporary HTTPS proxy workaround](oats/ai-grid/README.md#troubleshooting)
 - [Recovery after failure or an interrupted runner](oats/ai-grid/README.md#cleanup-after-failure-or-interruption)
+
+### AI Grid persona access coverage
+
+The AI Grid persona access suite verifies that provider administrators can access
+provider dashboards and fleet metrics, organization administrators can read their
+organization's usage logs, and regular users can read only their own logs. It
+also checks that organization credentials cannot access provider resources and
+that log queries enforce organization and user boundaries. The
+[access contracts](ai-grid-access/architecture.md) describe the six scenarios,
+credentials, endpoints and preparation requirements.
+`make e2e-test-ai-grid-access` runs the six opt-in persona cases
+with automatic preparation: it creates two organizations/four identities and
+six owned MaaS subscriptions/keys, sends six inference requests, waits for
+four organization data-availability controls, runs the access assertions, then
+cleans up.
+
+Set `E2E_TEST_AI_GRID_ACCESS_CONFIG` to a private copy of
+[config.example.yaml](ai-grid-access/config.example.yaml). Outside the dedicated
+target, enable with `-ai-grid-access-enabled=true` or
+`E2E_TEST_AI_GRID_ACCESS_ENABLED=true`; a configuration path alone does not opt
+in. [Run and cleanup instructions](ai-grid-access/README.md#opt-in-and-run)
+cover the expected environment and recovery artifacts. The helpers in
+[aigrid/access/](aigrid/access/) have isolated regressions included in the normal
+unit-test targets, alongside the offline `make ai-grid-flags-test` opt-in checks.
+The [copyable temporary proxy setup](ai-grid-access/README.md#temporary-gateway-proxy)
+includes verified Gateway health and namespace cleanup commands for the current
+MaaS certificate workaround. `make e2e-test-ai-grid` runs the existing OATS suite
+separately; ordinary CI does not run either live three-cluster suite automatically.
 
 ### Inference test namespaces
 

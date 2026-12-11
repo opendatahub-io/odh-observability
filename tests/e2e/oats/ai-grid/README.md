@@ -1,4 +1,4 @@
-# AI Grid metrics and usage logs (RHAI-13673)
+# AI Grid metrics and usage logs
 
 `TestAIGridObservability` sends controlled inference traffic through two spoke
 MaaS gateways and checks organization-attributed metrics in ACM Thanos and usage
@@ -334,6 +334,12 @@ runner -> HTTPS Route (router certificate) -> proxy -> HTTP MaaS Gateway Service
 
 Prepare this outside the suite with permission to create a Namespace, ConfigMap,
 Pod, Service and Route on each spoke:
+
+The access suite provides a [checked-in proxy template and copyable setup and
+cleanup commands](../../ai-grid-access/README.md#temporary-gateway-proxy) for this
+same Gateway-preserving workaround. When using it for this OATS suite, update
+the nested `spokes[].maas.apiURL` field as shown below; the access suite uses the
+flatter `spokes[].apiURL` schema.
 
 1. Create a dedicated temporary namespace containing the proxy configuration,
    a proxy Pod and its Service. Use an approved image that runs under the

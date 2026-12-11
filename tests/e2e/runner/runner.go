@@ -55,6 +55,8 @@ const (
 	envTestUpgradeReport            = "E2E_TEST_UPGRADE_REPORT"
 	envTestAIGridEnabled            = "E2E_TEST_AI_GRID_ENABLED"
 	envTestAIGridConfig             = "E2E_TEST_AI_GRID_CONFIG"
+	envTestAIGridAccessEnabled      = "E2E_TEST_AI_GRID_ACCESS_ENABLED"
+	envTestAIGridAccessConfig       = "E2E_TEST_AI_GRID_ACCESS_CONFIG"
 )
 
 // TestPackages is set at build time via -ldflags.
@@ -276,6 +278,8 @@ func EnvTestFlags() []string {
 		envTestUpgradeReport:            "-upgrade-report",
 		envTestAIGridEnabled:            "-ai-grid-enabled",
 		envTestAIGridConfig:             "-ai-grid-config",
+		envTestAIGridAccessEnabled:      "-ai-grid-access-enabled",
+		envTestAIGridAccessConfig:       "-ai-grid-access-config",
 	}
 
 	var flags []string

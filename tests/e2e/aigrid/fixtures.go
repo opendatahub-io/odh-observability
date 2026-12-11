@@ -88,6 +88,7 @@ type Fixture struct {
 	objects       []*unstructured.Unstructured
 	keyID         string
 	mintAttempted bool
+	keysRevoked   bool
 }
 
 func NewFixture(c client.Client, api MaaSClient, spoke Spoke) *Fixture {
@@ -144,7 +145,7 @@ func (f *Fixture) Prepare(ctx context.Context, interval, timeout time.Duration) 
 		Subscription string `json:"subscription"`
 		Ephemeral    bool   `json:"ephemeral"`
 	}
-	f.mintAttempted = true
+	f.mintAttempted, f.keysRevoked = true, false
 	err = f.MaaS.request(ctx, http.MethodPost, keyPath, map[string]any{
 		nameField: f.Name, subscriptionField: f.Name, "expiresIn": "1h", ephemeralField: true,
 	}, &minted)
@@ -227,10 +228,13 @@ func (f *Fixture) meteringReady(ctx context.Context, subscription *unstructured.
 // prevent deletion of existing resources, including replacement objects.
 func (f *Fixture) Cleanup(ctx context.Context) error {
 	var errs []error
-	if f.mintAttempted {
+	if f.mintAttempted && !f.keysRevoked {
 		if err := f.revoke(ctx); err != nil {
-			errs = append(errs, err)
+			// Preserve the subscription and its owner credentials until revocation
+			// succeeds, so cleanup can safely retry an ambiguous or failed mint.
+			return err
 		}
+		f.keysRevoked = true
 	}
 	for _, obj := range slices.Backward(f.objects) {
 		if err := f.deleteOwned(ctx, obj); err != nil {
@@ -288,6 +292,9 @@ func (f *Fixture) revoke(ctx context.Context) error {
 		}
 		if result.HasMore {
 			return errors.New("unexpected paginated keys for a fresh subscription; cleanup cannot confirm revocation")
+		}
+		if result.Data == nil {
+			return errors.New("key search did not return a valid key collection; cleanup cannot confirm revocation")
 		}
 		ids = nil
 		for _, key := range result.Data {
