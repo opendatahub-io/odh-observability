@@ -582,7 +582,12 @@ an instance tuple.
   cluster-scoped Kueue resource metrics during recording-rule evaluation. Its
   precomputed result retains `namespace`, so a tenant-scoped result query can
   use `8443`; use `8444` only when exporting all namespaces or validating the
-  cluster-scoped inputs.
+  cluster-scoped inputs. The federation receiver supports the default Kueue
+  ServiceMonitor label shape: when a LocalQueue resource metric uses the
+  operator namespace as `namespace` and the tenant namespace as
+  `exported_namespace`, the tenant label is normalized before the
+  LocalQueue-to-GPU join. The same normalization is applied to the
+  LocalQueue-to-ClusterQueue mapping used by queue-name-only Pod labels.
 - **Point query:**
 
   ```promql
