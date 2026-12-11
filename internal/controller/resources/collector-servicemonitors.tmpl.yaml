@@ -159,6 +159,11 @@ spec:
       # namespace/pod labels. Keep those trusted labels when scraping the
       # resource-only Service, after filtering to marked federation samples.
       honorLabels: true
+      # The federation exporter preserves source timestamps. Track when those
+      # explicitly timestamped series disappear so Prometheus writes stale
+      # markers instead of retaining placement and lifecycle metrics for its
+      # five-minute lookback window.
+      trackTimestampsStaleness: true
       metricRelabelings:
         - sourceLabels: [odh_federation_source]
           regex: model-resources
