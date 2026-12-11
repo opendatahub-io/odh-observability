@@ -55,8 +55,24 @@ tests:
         values: '5 5'
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a"}'
         values: '38 38'
-      - series: 'DCGM_FI_DEV_CLOCKS_EVENT_REASONS{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b"}'
-        values: '511 511'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="gpu_idle",window_size_in_ms="300000"}'
+        values: '1 1'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="clocks_setting",window_size_in_ms="300000"}'
+        values: '2 2'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="power_cap",window_size_in_ms="300000"}'
+        values: '3 3'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="hw_slowdown",window_size_in_ms="300000"}'
+        values: '4 4'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="sync_boost",window_size_in_ms="300000"}'
+        values: '5 5'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="sw_thermal",window_size_in_ms="300000"}'
+        values: '6 6'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="hw_thermal",window_size_in_ms="300000"}'
+        values: '7 7'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="hw_power_brake",window_size_in_ms="300000"}'
+        values: '8 8'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",clock_event="display_clocks",window_size_in_ms="300000"}'
+        values: '9 9'
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="gpu-zero",gpu="0",hostname="node-zero",node="node-zero"}'
         values: '0 0'
       - series: 'vllm:request_success_total{namespace="team",pod="model",llm_isvc_name="llama"}'
@@ -181,10 +197,34 @@ tests:
         exp_samples:
           - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-a",gpu="0",hostname="node-a",node="node-a",vendor="nvidia"}'
             value: 38
-          - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-b",gpu="0",hostname="node-b",node="node-b",vendor="nvidia"}'
-            value: 511
           - labels: 'accelerator_gpu_clock_throttle_reasons{UUID="gpu-zero",gpu="0",hostname="node-zero",node="node-zero",vendor="nvidia"}'
             value: 0
+      - expr: sum by (clock_event) (accelerator_gpu_clock_event_observations{UUID="gpu-b"})
+        eval_time: 30s
+        exp_samples:
+          - labels: '{clock_event="clocks_setting"}'
+            value: 2
+          - labels: '{clock_event="display_clocks"}'
+            value: 9
+          - labels: '{clock_event="gpu_idle"}'
+            value: 1
+          - labels: '{clock_event="hw_power_brake"}'
+            value: 8
+          - labels: '{clock_event="hw_slowdown"}'
+            value: 4
+          - labels: '{clock_event="hw_thermal"}'
+            value: 7
+          - labels: '{clock_event="power_cap"}'
+            value: 3
+          - labels: '{clock_event="sw_thermal"}'
+            value: 6
+          - labels: '{clock_event="sync_boost"}'
+            value: 5
+      - expr: accelerator_gpu_clock_event_observations{UUID="gpu-b",clock_event="power_cap"}
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_event_observations{UUID="gpu-b",clock_event="power_cap",gpu="0",hostname="node-b",node="node-b",vendor="nvidia",window_size_in_ms="300000"}'
+            value: 3
       - expr: accelerator_gpu_clock_throttle_reason
         eval_time: 30s
         exp_samples:
@@ -445,9 +485,70 @@ tests:
           - labels: 'accelerator_gpu_ecc_dbe_errors_per_second{UUID="GPU-reset",gpu="0",node="node-a",vendor="nvidia"}'
             value: 0.4
 
-  # Each one-hot mask must map to its own NVIDIA-defined reason, independently
-  # of the combined-mask fixtures. Also exercise both aliases for one device.
-  - name: individual throttle bits and duplicate aliases
+  # The exporter-owned metric is a gauge of samples in a moving window. Counts
+  # may fall or reach zero; only positive, recognized reasons produce the
+  # normalized value-1 signal. A zero sample without clock_event and an absent
+  # source must not synthesize a reason.
+  - name: exporter clock-event window counts normalize to active reasons
+    interval: 30s
+    input_series:
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="GPU-window",gpu="0",node="node-window",clock_event="gpu_idle",window_size_in_ms="300000"}'
+        values: '5 2 0 3'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="GPU-window",gpu="0",node="node-window",clock_event="power_cap",window_size_in_ms="300000"}'
+        values: '2 1 0 0'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="GPU-zero-event",gpu="1",node="node-window",clock_event="sw_thermal",window_size_in_ms="300000"}'
+        values: '0 0 0 0'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="GPU-no-event",gpu="2",node="node-window",window_size_in_ms="300000"}'
+        values: '0 0 0 0'
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="GPU-unknown",gpu="3",node="node-window",clock_event="future_reason",window_size_in_ms="300000"}'
+        values: '4 4 4 4'
+    promql_expr_test:
+      - expr: accelerator_gpu_clock_event_observations{UUID="GPU-window",clock_event="gpu_idle"}
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_event_observations{UUID="GPU-window",clock_event="gpu_idle",gpu="0",node="node-window",vendor="nvidia",window_size_in_ms="300000"}'
+            value: 2
+      - expr: accelerator_gpu_clock_event_observations{UUID="GPU-no-event"}
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_event_observations{UUID="GPU-no-event",gpu="2",node="node-window",vendor="nvidia",window_size_in_ms="300000"}'
+            value: 0
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-window"}
+        eval_time: 30s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="GPU-window",gpu="0",node="node-window",reason="gpu_idle",vendor="nvidia"}'
+            value: 1
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="GPU-window",gpu="0",node="node-window",reason="sw_power_cap",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_clock_event_observations{UUID="GPU-window",clock_event="gpu_idle"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_event_observations{UUID="GPU-window",clock_event="gpu_idle",gpu="0",node="node-window",vendor="nvidia",window_size_in_ms="300000"}'
+            value: 0
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-window"}
+        eval_time: 60s
+        exp_samples: []
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-window"}
+        eval_time: 90s
+        exp_samples:
+          - labels: 'accelerator_gpu_clock_throttle_reason{UUID="GPU-window",gpu="0",node="node-window",reason="gpu_idle",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-zero-event"}
+        eval_time: 30s
+        exp_samples: []
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-no-event"}
+        eval_time: 30s
+        exp_samples: []
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-unknown"}
+        eval_time: 30s
+        exp_samples: []
+      - expr: accelerator_gpu_clock_throttle_reason{UUID="GPU-missing"}
+        eval_time: 30s
+        exp_samples: []
+
+  # Each one-hot legacy bit must map to its own reason. Also exercise both XID
+  # aliases while using only the legacy clock bitmask spelling.
+  - name: individual legacy throttle bits and XID aliases
     interval: 30s
     input_series:
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="GPU-bit-0",gpu="0"}'
@@ -456,6 +557,10 @@ tests:
         values: '2 2'
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="GPU-bit-2",gpu="2"}'
         values: '4 4'
+      # When both exporters' supported clock-event forms overlap, the
+      # normalized recording rule must emit one identical reason series.
+      - series: 'DCGM_EXP_CLOCK_EVENTS_COUNT{UUID="GPU-bit-2",gpu="2",clock_event="power_cap",window_size_in_ms="300000"}'
+        values: '7 7'
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="GPU-bit-3",gpu="3"}'
         values: '8 8'
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="GPU-bit-4",gpu="4"}'
@@ -474,8 +579,6 @@ tests:
         values: '48 48'
       - series: 'DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{UUID="GPU-alias"}'
         values: '4 4'
-      - series: 'DCGM_FI_DEV_CLOCKS_EVENT_REASONS{UUID="GPU-alias"}'
-        values: '32 32'
     promql_expr_test:
       - expr: accelerator_gpu_clock_throttle_reason
         eval_time: 30s
