@@ -388,10 +388,10 @@ func TestModelResourceFederationIsOmittedWithoutMetricsStorage(t *testing.T) {
 // re-scrape stamps the zombie series fresh — so GPU-hours allocation keeps
 // being recorded for up to 5m after release. 90s is 3x the 30s scrape
 // interval: it survives two missed scrapes with margin while bounding the
-// release tail to ~90s. send_timestamps must stay unset on the workload
-// exporter: it also serves tenant OTLP pushes, and exporter timestamps from
-// skewed tenant clocks would be rejected as out-of-order, dropping tenant
-// metrics.
+// release tail to ~90s. Only the isolated federation exporter may send
+// timestamps: the workload exporter also serves tenant OTLP pushes, and
+// exporter timestamps from skewed tenant clocks would be rejected as
+// out-of-order, dropping tenant metrics.
 func TestPrometheusExportersExpireStaleSeries(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	for _, name := range []string{"prometheus", "prometheus/federation"} {
@@ -402,8 +402,27 @@ func TestPrometheusExportersExpireStaleSeries(t *testing.T) {
 		if exporter["metric_expiration"] != "90s" {
 			t.Errorf("exporter %q must expire stale series at 90s (3x the 30s scrape interval), got %v", name, exporter["metric_expiration"])
 		}
-		if _, found := exporter["send_timestamps"]; found {
+		sendTimestamps, found := exporter["send_timestamps"]
+		if name == "prometheus/federation" {
+			if !found || sendTimestamps != true {
+				t.Errorf("federation exporter must preserve source timestamps, got found=%t value=%v", found, sendTimestamps)
+			}
+		} else if found {
 			t.Errorf("exporter %q must not set send_timestamps: it serves tenant OTLP pushes whose skewed clocks would make samples out-of-order", name)
+		}
+	}
+}
+
+func TestFederationScrapesHonorSourceTimestamps(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	jobs := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")
+	for _, name := range []string{"cluster-prometheus-model-resources", "cluster-prometheus-workload-platform-context"} {
+		job := jobs[name]
+		if job == nil {
+			t.Fatalf("federation job %q must be present", name)
+		}
+		if honorTimestamps, found := job["honor_timestamps"]; !found || honorTimestamps != true {
+			t.Errorf("federation job %q must preserve upstream sample timestamps, got found=%t value=%v", name, found, honorTimestamps)
 		}
 	}
 }

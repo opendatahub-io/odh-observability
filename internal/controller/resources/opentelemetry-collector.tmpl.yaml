@@ -228,6 +228,9 @@ spec:
               scrape_timeout: 10s
               scheme: https
               metrics_path: /federate
+              # Preserve upstream sample timestamps so a stale source series
+              # returned by federation cannot be refreshed as new data.
+              honor_timestamps: true
               params:
                 'match[]':
                   # Per-container CPU usage in cores, calculated by the
@@ -321,6 +324,9 @@ spec:
               scrape_timeout: 10s
               scheme: https
               metrics_path: /federate
+              # Preserve upstream sample timestamps so a stale source series
+              # returned by federation cannot be refreshed as new data.
+              honor_timestamps: true
               params:
                 'match[]':
                   - '{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}'
@@ -539,6 +545,12 @@ spec:
         # here for the default 5m after the platform Prometheus stops
         # supplying them.
         metric_expiration: 90s
+        # This endpoint contains only trusted federated samples. Preserve
+        # their source timestamps so recording rules can distinguish an old
+        # UID-less counter returned by federation's lookback window from a
+        # sample collected from the replacement pod. The shared workload
+        # exporter above deliberately does not enable this.
+        send_timestamps: true
       {{- end }}
       {{- if .MetricsExporterNames }}
       {{- range .MetricsExporterNames }}

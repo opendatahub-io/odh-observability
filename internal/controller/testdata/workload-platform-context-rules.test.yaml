@@ -298,3 +298,17 @@ tests:
         exp_samples:
           - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="reset-aged-out",uid="uid-reset-aged-out"}'
             value: 0
+  - interval: 30s
+    input_series:
+      # A missed counter scrape must preserve Prometheus rate() extrapolation;
+      # resampling the counter through a 30-second subquery changes this value.
+      - series: 'kube_pod_info{namespace="team",pod="missed-counter-scrape",uid="uid-missed-counter-scrape",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="missed-counter-scrape",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 37.5 75 112.5 150 187.5 225 262.5 300 337.5 _'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="missed-counter-scrape"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="missed-counter-scrape",uid="uid-missed-counter-scrape"}'
+            value: 1.25

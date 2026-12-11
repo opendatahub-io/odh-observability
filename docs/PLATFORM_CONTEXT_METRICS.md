@@ -111,31 +111,33 @@ sum by (namespace, pod) (
 ```
 
 Rules use a five-minute `rate()` window and evaluate every 30 seconds. The
-rate is emitted only while the newest sample delivered to the tenant
-Prometheus is within 90 seconds of rule evaluation, the counter is associated
-with one current verified `kube_pod_info` generation, and the window contains
-no counter reset. When a runtime supplies a counter `uid`, it must match that
-verified generation. When the runtime omits `uid`, the rule joins by
-`namespace`/`pod` inside the five-minute range before calculating the rate. It
-requires exactly one verified generation and node at every 30-second evaluation,
-with placement evidence fresh within 90 seconds. This tolerates scrape and
-evaluation skew while rejecting prolonged gaps and conflicting placement. The
-verified generation UID is added to the output. Counter rates also require at
-least two raw observations, so a single flat sample remains absent instead of
-being reported as a measured zero. This preserves generation identity without
-attributing an ambiguous pod-name reuse, while delaying recovery until a
-complete new-generation window is available.
+rate is emitted only while the newest source sample is within 90 seconds of
+rule evaluation, the counter is associated with one current verified
+`kube_pod_info` generation, and the window contains no counter reset. When a
+runtime supplies a counter `uid`, it must match that verified generation. When
+the runtime omits `uid`, the rule calculates `rate()` on the raw counter and
+then joins the result by `namespace`/`pod`; it does not resample the counter
+through a subquery, so missed scrapes retain Prometheus's native rate
+extrapolation. The federation scrape honors upstream timestamps and the
+isolated federation exporter sends them to the tenant Prometheus. Therefore an
+old UID-less counter returned during the upstream five-minute lookback remains
+old for the 90-second freshness check instead of being refreshed and
+attributed to a replacement UID.
 
-This is a delivery-freshness bound, not a source-collection freshness
-guarantee: if federation continues to return an upstream stale
-series, each successful tenant scrape can refresh its delivery timestamp and
-the rate can remain published. If delivery stops, the 90-second guard, plus up
-to one 30-second rule-evaluation interval, suppresses the rate within roughly
-120 seconds of the last successful delivery. A rate also requires enough
-counter samples; a newly created, stopped, stale, reset,
-ambiguous-generation, or unsupported source can therefore produce no
-series. A fresh zero rate is a
-real “no observed errors/drops/traffic” value. Missing data remains unknown.
+The rule requires exactly one verified generation and node at every 30-second
+evaluation, with placement evidence fresh within 90 seconds. This tolerates
+scrape and evaluation skew while rejecting prolonged gaps and conflicting
+placement. The verified generation UID is added to the output. Counter rates
+also require at least two raw observations, so a single flat sample remains
+absent instead of being reported as a measured zero. This preserves generation
+identity without attributing an ambiguous pod-name reuse, while delaying
+recovery until a complete new-generation window is available. If source
+delivery stops, the 90-second guard, plus up to one 30-second rule-evaluation
+interval, suppresses the rate within roughly 120 seconds; collector expiry
+also removes the federated series after 90 seconds. A newly created, stopped,
+stale, reset, ambiguous-generation, or unsupported source can therefore
+produce no series. A fresh zero rate is a real “no observed errors/drops/traffic”
+value. Missing data remains unknown.
 
 The source contract requires stable `namespace`, `pod`, and `interface`
 labels. The counter `uid` label is optional for runtimes that do not expose
