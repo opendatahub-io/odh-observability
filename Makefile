@@ -178,6 +178,21 @@ PROMETHEUS_RULES_DIR = ./internal/controller
 PROMETHEUS_RULE_TEMPLATES = $(shell find $(PROMETHEUS_RULES_DIR) -name "*-prometheusrules.tmpl.yaml" 2>/dev/null)
 PROMETHEUS_ALERT_TESTS = $(shell find $(PROMETHEUS_RULES_DIR) -name "*-alerting.unit-tests.yaml" 2>/dev/null)
 PROMETHEUS_ALERT_RULES := $(PROMETHEUS_ALERT_TESTS:.unit-tests.yaml=.rules.yaml)
+PROMTOOL ?= promtool
+override PROMTOOL_VERSION := 3.16.0
+
+.PHONY: check-promtool
+check-promtool:
+	@promtool="$(PROMTOOL)"; \
+		command -v "$$promtool" >/dev/null || { \
+			echo "promtool is required; install Prometheus $(PROMTOOL_VERSION) or set PROMTOOL"; \
+			exit 1; \
+		}; \
+		actual_version="$$( "$$promtool" --version | awk '/^promtool, version / { print $$3; exit }' )"; \
+		if [ "$$actual_version" != "$(PROMTOOL_VERSION)" ]; then \
+			echo "promtool $(PROMTOOL_VERSION) is required, found $${actual_version:-unknown}"; \
+			exit 1; \
+		fi
 
 %.rules.yaml: %.unit-tests.yaml $(YQ)
 	@RULE_FILE=$$(dirname $<)/$$(basename $< -alerting.unit-tests.yaml)-prometheusrules.tmpl.yaml; \
@@ -192,14 +207,14 @@ PROMETHEUS_ALERT_RULES := $(PROMETHEUS_ALERT_TESTS:.unit-tests.yaml=.rules.yaml)
 		$(YQ) eval '{"groups": .}' - > $@
 
 .PHONY: validate-prometheus-rules
-validate-prometheus-rules: $(YQ) ## Validate PrometheusRule template syntax.
+validate-prometheus-rules: check-promtool $(YQ) ## Validate PrometheusRule template syntax.
 	@echo "Validating PrometheusRule templates syntax..."
 	@for tmpl_file in $(PROMETHEUS_RULE_TEMPLATES); do \
 		echo "  Checking $$tmpl_file..."; \
 		sed 's/{{\.Namespace}}/redhat-ods-monitoring/g; s/{{ \.OperatorNamespace }}/redhat-ods-operator/g; s/{{ \.OperatorPodPrefix }}/odh-observability/g; s/{{`{{`}}/{{/g; s/{{`}}`}}/}}/g' "$$tmpl_file" | \
 			$(YQ) eval '.spec.groups' - | \
 			$(YQ) eval '{"groups": .}' - | \
-			promtool check rules --lint=none /dev/stdin > /dev/null || exit 1; \
+			$(PROMTOOL) check rules --lint=none /dev/stdin > /dev/null || exit 1; \
 	done
 	@echo "All PrometheusRule templates are syntactically valid"
 
@@ -208,19 +223,15 @@ test-alerts: validate-prometheus-rules $(PROMETHEUS_ALERT_RULES) ## Run Promethe
 	@echo "Running Prometheus alert unit tests..."
 	@for test_file in $(PROMETHEUS_ALERT_TESTS); do \
 		echo "  Testing $$test_file..."; \
-		promtool test rules $$test_file || exit 1; \
+		$(PROMTOOL) test rules $$test_file || exit 1; \
 	done
 	@echo "All Prometheus alert tests passed!"
 
 CLEANFILES += $(PROMETHEUS_ALERT_RULES)
 
 .PHONY: test-promtool
-test-promtool: ## Run rendered recording-rule promtool tests and fixture coverage checks.
-	@promtool="$${PROMTOOL:-promtool}"; \
-		command -v "$$promtool" >/dev/null || { \
-			echo "promtool is required for test-promtool; install Prometheus or set PROMTOOL"; \
-			exit 1; \
-		}; \
+test-promtool: check-promtool ## Run rendered recording-rule promtool tests and fixture coverage checks.
+	@promtool="$(PROMTOOL)"; \
 		promtool_path="$$(command -v "$$promtool")"; \
 		if [[ "$$promtool_path" != /* ]]; then \
 			promtool_path="$$(cd "$$(dirname "$$promtool_path")" && pwd)/$$(basename "$$promtool_path")"; \

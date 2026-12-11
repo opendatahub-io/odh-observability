@@ -117,12 +117,14 @@ with one current verified `kube_pod_info` generation, and the window contains
 no counter reset. When a runtime supplies a counter `uid`, it must match that
 verified generation. When the runtime omits `uid`, the rule joins by
 `namespace`/`pod` inside the five-minute range before calculating the rate. It
-requires exactly one verified generation and node at every 30-second step in
-the window, and adds that generation's UID to the output. Counter rates also
-require at least two raw observations, so a single flat sample remains absent
-instead of being reported as a measured zero. This preserves generation
-identity without attributing an ambiguous pod-name reuse, while delaying
-recovery until a complete new-generation window is available.
+requires exactly one verified generation and node at every 30-second evaluation,
+with placement evidence fresh within 90 seconds. This tolerates scrape and
+evaluation skew while rejecting prolonged gaps and conflicting placement. The
+verified generation UID is added to the output. Counter rates also require at
+least two raw observations, so a single flat sample remains absent instead of
+being reported as a measured zero. This preserves generation identity without
+attributing an ambiguous pod-name reuse, while delaying recovery until a
+complete new-generation window is available.
 
 This is a delivery-freshness bound, not a source-collection freshness
 guarantee: if federation continues to return an upstream stale

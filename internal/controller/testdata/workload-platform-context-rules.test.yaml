@@ -220,11 +220,17 @@ tests:
             value: 2
   - interval: 30s
     input_series:
-      # A placement gap inside an otherwise current generation invalidates
-      # the whole rate window.
+      # A single missed placement scrape remains usable within the freshness
+      # bound.
       - series: 'kube_pod_info{namespace="team",pod="placement-gap",uid="uid-gap",node="worker-1",odh_federation_source="model-resources"}'
         values: '1 1 1 1 1 _ 1 1 1 1 1'
       - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-gap",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600'
+      # A prolonged placement gap inside an otherwise current generation
+      # invalidates the whole rate window.
+      - series: 'kube_pod_info{namespace="team",pod="placement-prolonged-gap",uid="uid-prolonged-gap",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 _ _ _ _ 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-prolonged-gap",interface="eth0",odh_federation_source="model-resources"}'
         values: '0 60 120 180 240 300 360 420 480 540 600'
       # A transient second node identity also invalidates the whole window.
       - series: 'kube_pod_info{namespace="team",pod="placement-ambiguous",uid="uid-ambiguous-window",node="worker-1",odh_federation_source="model-resources"}'
@@ -235,6 +241,11 @@ tests:
         values: '0 60 120 180 240 300 360 420 480 540 600'
     promql_expr_test:
       - expr: workload_pod_network_receive_bytes_per_second{pod="placement-gap"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="placement-gap",uid="uid-gap"}'
+            value: 2
+      - expr: workload_pod_network_receive_bytes_per_second{pod="placement-prolonged-gap"}
         eval_time: 5m
         exp_samples: []
       - expr: workload_pod_network_receive_bytes_per_second{pod="placement-ambiguous"}
@@ -270,3 +281,20 @@ tests:
       - expr: workload_pod_network_receive_bytes_per_second{pod="one-sample-zero"}
         eval_time: 5m
         exp_samples: []
+  - interval: 30s
+    input_series:
+      # A UID-less counter reset is rejected while it is in the window, but a
+      # later flat value is a valid measured zero after the reset ages out.
+      - series: 'kube_pod_info{namespace="team",pod="reset-aged-out",uid="uid-reset-aged-out",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x21'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reset-aged-out",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="reset-aged-out"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="reset-aged-out"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="reset-aged-out",uid="uid-reset-aged-out"}'
+            value: 0
