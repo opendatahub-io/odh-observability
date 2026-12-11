@@ -218,3 +218,55 @@ tests:
         exp_samples:
           - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="replacement",uid="uid-new"}'
             value: 2
+  - interval: 30s
+    input_series:
+      # A placement gap inside an otherwise current generation invalidates
+      # the whole rate window.
+      - series: 'kube_pod_info{namespace="team",pod="placement-gap",uid="uid-gap",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 _ 1 1 1 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-gap",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600'
+      # A transient second node identity also invalidates the whole window.
+      - series: 'kube_pod_info{namespace="team",pod="placement-ambiguous",uid="uid-ambiguous-window",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="placement-ambiguous",uid="uid-ambiguous-window",node="worker-2",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ 1 _ _ _ _ _'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-ambiguous",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="placement-gap"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="placement-ambiguous"}
+        eval_time: 5m
+        exp_samples: []
+  - interval: 30s
+    input_series:
+      # The replacement counter starts later at a larger value and remains
+      # flat. It is a measured zero only after a complete verified window.
+      - series: 'kube_pod_info{namespace="team",pod="delayed-replacement",uid="uid-delayed-old",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 1 1 1 1 stale _ _ _ _ _ _ _ _ _ _ _'
+      - series: 'kube_pod_info{namespace="team",pod="delayed-replacement",uid="uid-delayed-new",node="worker-1",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="delayed-replacement",interface="eth0",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="delayed-replacement"}
+        eval_time: 8m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="delayed-replacement"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="delayed-replacement",uid="uid-delayed-new"}'
+            value: 0
+  - interval: 30s
+    input_series:
+      # A single fresh counter sample is not a measured zero.
+      - series: 'kube_pod_info{namespace="team",pod="one-sample-zero",uid="uid-one-sample",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="one-sample-zero",interface="eth0",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ _ _ 1000'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="one-sample-zero"}
+        eval_time: 5m
+        exp_samples: []

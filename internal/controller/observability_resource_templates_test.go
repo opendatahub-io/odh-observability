@@ -819,7 +819,11 @@ func TestWorkloadPlatformContextRulesTemplateContract(t *testing.T) {
 					t.Errorf("network rule %v must normalize counters to a per-second rate: %q", recordName, expr)
 				}
 				if strings.Contains(recordName, "network_") {
-					for _, fragment := range []string{"timestamp(", "resets(", "uid", `uid!=""`, `uid=""`, "group_left (uid)", "[5m:]", "offset 5m", "kube_pod_info"} {
+					for _, fragment := range []string{
+						"timestamp(", "resets(", "uid", `uid!=""`, `uid=""`,
+						"group_left (uid)", "[5m:30s]", "offset 5m", "kube_pod_info",
+						"present_over_time(", "[30s]", "count_over_time(", ">= 2", "== 10",
+					} {
 						if !strings.Contains(expr, fragment) {
 							t.Errorf("network rule %v must guard stale/reset-contaminated generations with %q: %q", recordName, fragment, expr)
 						}

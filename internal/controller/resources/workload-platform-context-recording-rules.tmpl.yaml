@@ -50,12 +50,14 @@ spec:
     # and a verified pod UID before they are converted to rates. A source UID
     # must match kube_pod_info; when the runtime omits UID, the rate is joined
     # to kube_pod_info inside the five-minute range before rate calculation.
-    # The generation must be unique and verified at both ends of that window,
-    # so recovery after a replacement waits for a complete new-generation
-    # window. The interface label prevents an aggregate source and
+    # The generation must be unique and verified at every 30-second step in
+    # that window, so recovery after a replacement waits for a complete
+    # new-generation window. The interface label prevents an aggregate source and
     # per-interface source from being added together; consumers can sum by
     # (namespace, pod) when a workload total is needed. A source without
-    # stable namespace, pod, or interface labels remains unavailable. Ambiguous
+    # stable namespace, pod, or interface labels remains unavailable. Each
+    # 30-second placement step must contain one unambiguous verified UID, and
+    # each counter window must contain at least two raw observations. Ambiguous
     # generations, stale samples, and counter resets fail closed.
     - name: rhoai.workload.network
       interval: 30s
@@ -66,19 +68,23 @@ spec:
             (
               (
                 (
-                  rate(container_network_receive_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m])
-                  and on (namespace, pod, uid)
-                  (
-                    max by (namespace, pod, uid)
-                    (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
-                    unless on (namespace, pod)
+                  rate(
                     (
-                      count by (namespace, pod)
+                      container_network_receive_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}
+                      and on (namespace, pod, uid)
                       (
-                        max by (namespace, pod, uid, node)
+                        max by (namespace, pod, uid)
                         (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
-                      ) > 1
-                    )
+                        unless on (namespace, pod)
+                        (
+                          count by (namespace, pod)
+                          (
+                            max by (namespace, pod, uid, node)
+                            (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                          ) > 1
+                        )
+                      )
+                    )[5m:30s]
                   )
                   and on (namespace, pod, interface, uid)
                   (
@@ -111,7 +117,7 @@ spec:
                           ) > 1
                         )
                       )
-                    )[5m:]
+                    )[5m:30s]
                   )
                   and on (namespace, pod, uid)
                   (
@@ -153,19 +159,17 @@ spec:
                   )
                 )
               )
-            )
-{{- if .ClusterName }}
-          labels:
-            cluster: {{ printf "%q" .ClusterName }}
-{{- end }}
-        - record: workload_pod_network_transmit_bytes_per_second
-          expr: >-
-            sum by (namespace, pod, interface, uid)
-            (
+              and on (namespace, pod, interface, uid)
               (
                 (
-                  rate(container_network_transmit_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m])
-                  and on (namespace, pod, uid)
+                  count_over_time(container_network_receive_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m]) >= 2
+                )
+                or
+                (
+                  (
+                    count_over_time(container_network_receive_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid=""}[5m]) >= 2
+                  )
+                  * on (namespace, pod) group_left (uid)
                   (
                     max by (namespace, pod, uid)
                     (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
@@ -177,6 +181,54 @@ spec:
                         (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
                       ) > 1
                     )
+                  )
+                )
+              )
+              and on (namespace, pod, uid)
+              (
+                count_over_time(
+                  (
+                    max by (namespace, pod, uid, node)
+                    (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                      ) > 1
+                    )
+                  )[5m:30s]
+                ) == 10
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_network_transmit_bytes_per_second
+          expr: >-
+            sum by (namespace, pod, interface, uid)
+            (
+              (
+                (
+                  rate(
+                    (
+                      container_network_transmit_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}
+                      and on (namespace, pod, uid)
+                      (
+                        max by (namespace, pod, uid)
+                        (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                        unless on (namespace, pod)
+                        (
+                          count by (namespace, pod)
+                          (
+                            max by (namespace, pod, uid, node)
+                            (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                          ) > 1
+                        )
+                      )
+                    )[5m:30s]
                   )
                   and on (namespace, pod, interface, uid)
                   (
@@ -209,7 +261,7 @@ spec:
                           ) > 1
                         )
                       )
-                    )[5m:]
+                    )[5m:30s]
                   )
                   and on (namespace, pod, uid)
                   (
@@ -251,19 +303,17 @@ spec:
                   )
                 )
               )
-            )
-{{- if .ClusterName }}
-          labels:
-            cluster: {{ printf "%q" .ClusterName }}
-{{- end }}
-        - record: workload_pod_network_receive_errors_per_second
-          expr: >-
-            sum by (namespace, pod, interface, uid)
-            (
+              and on (namespace, pod, interface, uid)
               (
                 (
-                  rate(container_network_receive_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m])
-                  and on (namespace, pod, uid)
+                  count_over_time(container_network_transmit_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m]) >= 2
+                )
+                or
+                (
+                  (
+                    count_over_time(container_network_transmit_bytes_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid=""}[5m]) >= 2
+                  )
+                  * on (namespace, pod) group_left (uid)
                   (
                     max by (namespace, pod, uid)
                     (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
@@ -275,6 +325,54 @@ spec:
                         (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
                       ) > 1
                     )
+                  )
+                )
+              )
+              and on (namespace, pod, uid)
+              (
+                count_over_time(
+                  (
+                    max by (namespace, pod, uid, node)
+                    (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                      ) > 1
+                    )
+                  )[5m:30s]
+                ) == 10
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_network_receive_errors_per_second
+          expr: >-
+            sum by (namespace, pod, interface, uid)
+            (
+              (
+                (
+                  rate(
+                    (
+                      container_network_receive_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}
+                      and on (namespace, pod, uid)
+                      (
+                        max by (namespace, pod, uid)
+                        (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                        unless on (namespace, pod)
+                        (
+                          count by (namespace, pod)
+                          (
+                            max by (namespace, pod, uid, node)
+                            (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                          ) > 1
+                        )
+                      )
+                    )[5m:30s]
                   )
                   and on (namespace, pod, interface, uid)
                   (
@@ -307,7 +405,7 @@ spec:
                           ) > 1
                         )
                       )
-                    )[5m:]
+                    )[5m:30s]
                   )
                   and on (namespace, pod, uid)
                   (
@@ -349,19 +447,17 @@ spec:
                   )
                 )
               )
-            )
-{{- if .ClusterName }}
-          labels:
-            cluster: {{ printf "%q" .ClusterName }}
-{{- end }}
-        - record: workload_pod_network_transmit_errors_per_second
-          expr: >-
-            sum by (namespace, pod, interface, uid)
-            (
+              and on (namespace, pod, interface, uid)
               (
                 (
-                  rate(container_network_transmit_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m])
-                  and on (namespace, pod, uid)
+                  count_over_time(container_network_receive_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m]) >= 2
+                )
+                or
+                (
+                  (
+                    count_over_time(container_network_receive_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid=""}[5m]) >= 2
+                  )
+                  * on (namespace, pod) group_left (uid)
                   (
                     max by (namespace, pod, uid)
                     (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
@@ -373,6 +469,54 @@ spec:
                         (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
                       ) > 1
                     )
+                  )
+                )
+              )
+              and on (namespace, pod, uid)
+              (
+                count_over_time(
+                  (
+                    max by (namespace, pod, uid, node)
+                    (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                      ) > 1
+                    )
+                  )[5m:30s]
+                ) == 10
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_network_transmit_errors_per_second
+          expr: >-
+            sum by (namespace, pod, interface, uid)
+            (
+              (
+                (
+                  rate(
+                    (
+                      container_network_transmit_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}
+                      and on (namespace, pod, uid)
+                      (
+                        max by (namespace, pod, uid)
+                        (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                        unless on (namespace, pod)
+                        (
+                          count by (namespace, pod)
+                          (
+                            max by (namespace, pod, uid, node)
+                            (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                          ) > 1
+                        )
+                      )
+                    )[5m:30s]
                   )
                   and on (namespace, pod, interface, uid)
                   (
@@ -405,7 +549,7 @@ spec:
                           ) > 1
                         )
                       )
-                    )[5m:]
+                    )[5m:30s]
                   )
                   and on (namespace, pod, uid)
                   (
@@ -447,19 +591,17 @@ spec:
                   )
                 )
               )
-            )
-{{- if .ClusterName }}
-          labels:
-            cluster: {{ printf "%q" .ClusterName }}
-{{- end }}
-        - record: workload_pod_network_receive_drops_per_second
-          expr: >-
-            sum by (namespace, pod, interface, uid)
-            (
+              and on (namespace, pod, interface, uid)
               (
                 (
-                  rate(container_network_receive_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m])
-                  and on (namespace, pod, uid)
+                  count_over_time(container_network_transmit_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m]) >= 2
+                )
+                or
+                (
+                  (
+                    count_over_time(container_network_transmit_errors_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid=""}[5m]) >= 2
+                  )
+                  * on (namespace, pod) group_left (uid)
                   (
                     max by (namespace, pod, uid)
                     (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
@@ -471,6 +613,54 @@ spec:
                         (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
                       ) > 1
                     )
+                  )
+                )
+              )
+              and on (namespace, pod, uid)
+              (
+                count_over_time(
+                  (
+                    max by (namespace, pod, uid, node)
+                    (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                      ) > 1
+                    )
+                  )[5m:30s]
+                ) == 10
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_network_receive_drops_per_second
+          expr: >-
+            sum by (namespace, pod, interface, uid)
+            (
+              (
+                (
+                  rate(
+                    (
+                      container_network_receive_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}
+                      and on (namespace, pod, uid)
+                      (
+                        max by (namespace, pod, uid)
+                        (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                        unless on (namespace, pod)
+                        (
+                          count by (namespace, pod)
+                          (
+                            max by (namespace, pod, uid, node)
+                            (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                          ) > 1
+                        )
+                      )
+                    )[5m:30s]
                   )
                   and on (namespace, pod, interface, uid)
                   (
@@ -503,7 +693,7 @@ spec:
                           ) > 1
                         )
                       )
-                    )[5m:]
+                    )[5m:30s]
                   )
                   and on (namespace, pod, uid)
                   (
@@ -545,19 +735,17 @@ spec:
                   )
                 )
               )
-            )
-{{- if .ClusterName }}
-          labels:
-            cluster: {{ printf "%q" .ClusterName }}
-{{- end }}
-        - record: workload_pod_network_transmit_drops_per_second
-          expr: >-
-            sum by (namespace, pod, interface, uid)
-            (
+              and on (namespace, pod, interface, uid)
               (
                 (
-                  rate(container_network_transmit_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m])
-                  and on (namespace, pod, uid)
+                  count_over_time(container_network_receive_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m]) >= 2
+                )
+                or
+                (
+                  (
+                    count_over_time(container_network_receive_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid=""}[5m]) >= 2
+                  )
+                  * on (namespace, pod) group_left (uid)
                   (
                     max by (namespace, pod, uid)
                     (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
@@ -569,6 +757,54 @@ spec:
                         (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
                       ) > 1
                     )
+                  )
+                )
+              )
+              and on (namespace, pod, uid)
+              (
+                count_over_time(
+                  (
+                    max by (namespace, pod, uid, node)
+                    (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                      ) > 1
+                    )
+                  )[5m:30s]
+                ) == 10
+              )
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_network_transmit_drops_per_second
+          expr: >-
+            sum by (namespace, pod, interface, uid)
+            (
+              (
+                (
+                  rate(
+                    (
+                      container_network_transmit_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}
+                      and on (namespace, pod, uid)
+                      (
+                        max by (namespace, pod, uid)
+                        (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                        unless on (namespace, pod)
+                        (
+                          count by (namespace, pod)
+                          (
+                            max by (namespace, pod, uid, node)
+                            (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                          ) > 1
+                        )
+                      )
+                    )[5m:30s]
                   )
                   and on (namespace, pod, interface, uid)
                   (
@@ -601,7 +837,7 @@ spec:
                           ) > 1
                         )
                       )
-                    )[5m:]
+                    )[5m:30s]
                   )
                   and on (namespace, pod, uid)
                   (
@@ -642,6 +878,48 @@ spec:
                     == 0
                   )
                 )
+              )
+              and on (namespace, pod, interface, uid)
+              (
+                (
+                  count_over_time(container_network_transmit_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid!=""}[5m]) >= 2
+                )
+                or
+                (
+                  (
+                    count_over_time(container_network_transmit_packets_dropped_total{odh_federation_source="model-resources", namespace!="", pod!="", interface!="", uid=""}[5m]) >= 2
+                  )
+                  * on (namespace, pod) group_left (uid)
+                  (
+                    max by (namespace, pod, uid)
+                    (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""} == 1)
+                      ) > 1
+                    )
+                  )
+                )
+              )
+              and on (namespace, pod, uid)
+              (
+                count_over_time(
+                  (
+                    max by (namespace, pod, uid, node)
+                    (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                    unless on (namespace, pod)
+                    (
+                      count by (namespace, pod)
+                      (
+                        max by (namespace, pod, uid, node)
+                        (present_over_time(kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", uid!="", node!=""}[30s]))
+                      ) > 1
+                    )
+                  )[5m:30s]
+                ) == 10
               )
             )
 {{- if .ClusterName }}
