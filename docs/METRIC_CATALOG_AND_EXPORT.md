@@ -229,12 +229,18 @@ No shape is silently omitted. The implementation status is:
   canonical queue labels.
 - **Sources:** federated Kueue LocalQueue metrics carrying
   `odh_federation_source="model-resources"`.
+- **Prerequisites:** Kueue's `LocalQueueMetrics` gate must expose the
+  LocalQueue families. The preferred fair-sharing source requires Admission
+  Fair Sharing; the fallback requires `UnadmittedWorkloadsObservability`.
+  Missing or disabled mapping families leave queue-name-only Pods unmapped.
 - **Output labels:** `namespace`,
   `label_kueue_x_k8s_io_local_queue_name`, and
   `label_kueue_x_k8s_io_cluster_queue_name`, plus optional `cluster`.
 - **Accuracy and limitations:** a LocalQueue with more than one current
   ClusterQueue mapping is omitted to avoid a many-to-many join during queue
-  recreation. This record is metadata and is not a usage value.
+  recreation. `kueue_local_queue_resource_usage` is deliberately not used:
+  it has no `cluster_queue` label and cannot establish the relationship.
+  This record is metadata and is not a usage value.
 
 #### `accelerator_kueue_pod_queue`
 

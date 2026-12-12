@@ -635,10 +635,18 @@ that includes the Kueue Pod labels, for example
 `kube_pod_labels`. Separately, the Kueue ServiceMonitor must scrape the
 admission and resource metrics, and Kueue's `AssignQueueLabelsForPods`
 feature must be enabled for Kueue to write the admission labels onto Pods.
-The Distributed Workloads team should validate these settings in the target
-RHOAI release. If the admission metric is absent, direct Kueue Pod labels
-remain supported; if both paths are absent, the rules degrade to the core
-metric.
+The Kueue `LocalQueueMetrics` feature gate must also be enabled for the
+LocalQueue metric families to exist. The preferred
+`kueue_local_queue_admission_fair_sharing_usage` source additionally requires
+Admission Fair Sharing; the
+`kueue_local_queue_unadmitted_workloads` fallback requires
+`UnadmittedWorkloadsObservability`. These gates are enabled by default in the
+supported Kueue releases used by the Red Hat Kueue Operator, but an operator
+configuration can disable them. If the admission metric is absent, direct
+Kueue Pod labels remain supported; if both paths are absent, queue-name-only
+Pods remain unmapped and the rules degrade to the core metric. In particular,
+`kueue_local_queue_resource_usage` is not a mapping source because it has no
+`cluster_queue` label.
 
 ### Cohort and workload dimensions
 
