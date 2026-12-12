@@ -587,7 +587,9 @@ seconds and uses only federated series carrying the
    mapping source. If a LocalQueue temporarily reports more than one
    ClusterQueue, the mapping is treated as ambiguous and omitted until it
    becomes unique; this prevents a many-to-many attribution join during
-   LocalQueue recreation.
+   LocalQueue recreation. If neither mapping metric is available, a
+   queue-name-only Pod remains unassigned to a ClusterQueue; the rules do not
+   infer that relationship from ResourceFlavor usage.
 3. ClusterQueue resource metrics add `cohort` and `flavor` dimensions:
    `kueue_cluster_queue_resource_usage` is selected for
    `resource="nvidia.com/gpu"`. These resource-level metrics are optional in
@@ -615,6 +617,16 @@ kueue_local_queue_resource_usage
 kueue_local_queue_unadmitted_workloads
 ```
 
+The federation receiver normalizes the namespace on LocalQueue-scoped Kueue
+metrics before the attribution rules join them to tenant GPU metrics. With
+the default Kueue ServiceMonitor, the scrape target namespace can occupy
+`namespace` while the LocalQueue's actual namespace is preserved as
+`exported_namespace`. For the trusted LocalQueue metric families,
+`exported_namespace` is promoted back to `namespace`; metrics that already
+carry the canonical LocalQueue namespace are left unchanged. This
+normalization applies to LocalQueue resource usage and to the
+LocalQueue-to-ClusterQueue admission mapping.
+
 The kube-state-metrics Pod metric must be configured with a label allowlist
 that includes the Kueue Pod labels, for example
 `kueue.x-k8s.io/cluster-queue-name`,
@@ -623,10 +635,18 @@ that includes the Kueue Pod labels, for example
 `kube_pod_labels`. Separately, the Kueue ServiceMonitor must scrape the
 admission and resource metrics, and Kueue's `AssignQueueLabelsForPods`
 feature must be enabled for Kueue to write the admission labels onto Pods.
-The Distributed Workloads team should validate these settings in the target
-RHOAI release. If the admission metric is absent, direct Kueue Pod labels
-remain supported; if both paths are absent, the rules degrade to the core
-metric.
+The Kueue `LocalQueueMetrics` feature gate must also be enabled for the
+LocalQueue metric families to exist. The preferred
+`kueue_local_queue_admission_fair_sharing_usage` source additionally requires
+Admission Fair Sharing; the
+`kueue_local_queue_unadmitted_workloads` fallback requires
+`UnadmittedWorkloadsObservability`. These gates are enabled by default in the
+supported Kueue releases used by the Red Hat Kueue Operator, but an operator
+configuration can disable them. If the admission metric is absent, direct
+Kueue Pod labels remain supported; if both paths are absent, queue-name-only
+Pods remain unmapped and the rules degrade to the core metric. In particular,
+`kueue_local_queue_resource_usage` is not a mapping source because it has no
+`cluster_queue` label.
 
 ### Cohort and workload dimensions
 

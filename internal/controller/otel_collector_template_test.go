@@ -191,17 +191,10 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		t.Fatal("metrics/federation pipeline must include the model-resource federation receiver")
 	}
 	metricRelabelConfigs, found, err := unstructured.NestedSlice(job, "metric_relabel_configs")
-	if err != nil || !found || len(metricRelabelConfigs) != 2 {
-		t.Fatalf("federation job must have two metric relabel rules: found=%t configs=%v error=%v", found, metricRelabelConfigs, err)
+	if err != nil || !found {
+		t.Fatalf("federation job metric relabel configs must be present: found=%t error=%v", found, err)
 	}
-	markerRule, ok := metricRelabelConfigs[0].(map[string]any)
-	if !ok || markerRule["action"] != "replace" || markerRule["target_label"] != "odh_federation_source" || markerRule["replacement"] != "model-resources" {
-		t.Errorf("federation job must mark its source: %v", metricRelabelConfigs[0])
-	}
-	metricRelabelRule, ok := metricRelabelConfigs[1].(map[string]any)
-	if !ok || metricRelabelRule["action"] != "labeldrop" || metricRelabelRule["regex"] != "prometheus(_replica)?" {
-		t.Errorf("federation job must drop Prometheus replica identity labels: %v", metricRelabelConfigs[1])
-	}
+	assertModelResourceMetricRelabelConfigs(t, metricRelabelConfigs)
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
@@ -280,6 +273,43 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		if slices.Contains(disabledParams, absent) {
 			t.Errorf("federation job must not pull attribution series with attribution disabled: %v", disabledParams)
 		}
+	}
+}
+
+func assertModelResourceMetricRelabelConfigs(t *testing.T, configs []any) {
+	t.Helper()
+
+	if len(configs) != 3 {
+		t.Fatalf("federation job must have three metric relabel rules: configs=%v", configs)
+	}
+
+	markerRule, ok := configs[0].(map[string]any)
+	if !ok || markerRule["action"] != "replace" || markerRule["target_label"] != "odh_federation_source" || markerRule["replacement"] != "model-resources" {
+		t.Errorf("federation job must mark its source: %v", configs[0])
+	}
+
+	namespaceRule, ok := configs[1].(map[string]any)
+	if !ok {
+		t.Fatalf("federation job namespace normalization rule has unexpected type: %T", configs[1])
+	}
+	sourceLabels, found, err := unstructured.NestedStringSlice(namespaceRule, "source_labels")
+	if err != nil || !found || !slices.Equal(sourceLabels, []string{"__name__", "exported_namespace"}) {
+		t.Errorf("federation job must normalize only from metric name and exported namespace: found=%t labels=%v error=%v", found, sourceLabels, err)
+	}
+	for key, want := range map[string]any{
+		"action":       "replace",
+		"regex":        `^kueue_local_queue_(admission_fair_sharing_usage|resource_usage|unadmitted_workloads);(.+)$`,
+		"target_label": "namespace",
+		"replacement":  "$2",
+	} {
+		if namespaceRule[key] != want {
+			t.Errorf("federation job namespace normalization %q: got %v, want %v", key, namespaceRule[key], want)
+		}
+	}
+
+	metricRelabelRule, ok := configs[2].(map[string]any)
+	if !ok || metricRelabelRule["action"] != "labeldrop" || metricRelabelRule["regex"] != "prometheus(_replica)?" {
+		t.Errorf("federation job must drop Prometheus replica identity labels: %v", configs[2])
 	}
 }
 

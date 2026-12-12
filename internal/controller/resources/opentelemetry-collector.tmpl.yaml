@@ -304,6 +304,18 @@ spec:
                 - action: replace
                   target_label: odh_federation_source
                   replacement: model-resources
+                # OpenShift Monitoring uses the scrape target namespace for
+                # Kueue metrics and preserves the LocalQueue namespace as
+                # exported_namespace when those labels collide. Normalize
+                # only the trusted LocalQueue metric families before they
+                # reach the recording rules; the scoped matcher prevents
+                # unrelated exported_namespace labels from changing tenant
+                # identity.
+                - source_labels: [__name__, exported_namespace]
+                  regex: '^kueue_local_queue_(admission_fair_sharing_usage|resource_usage|unadmitted_workloads);(.+)$'
+                  target_label: namespace
+                  replacement: '$2'
+                  action: replace
                 # The service can load-balance between Prometheus replicas.
                 # Drop source replica identity so it does not become another
                 # aggregation dimension. Models dashboard queries also max

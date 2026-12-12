@@ -390,12 +390,18 @@ tests:
         values: '0 0x8'
       - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="cluster-only",pod="cluster-only",modelName="H100",UUID="GPU-queue-cluster-only",gpu="2",hostname="gpu-node-fallback",node="gpu-node-fallback",odh_dcgm_workload_namespace="cluster-only",odh_dcgm_workload_pod="cluster-only",odh_dcgm_source="verified"}'
         values: '0 0x8'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="queue-unmapped",pod="queue-only",modelName="H100",UUID="GPU-queue-unmapped",gpu="3",hostname="gpu-node-fallback",node="gpu-node-fallback",odh_dcgm_workload_namespace="queue-unmapped",odh_dcgm_workload_pod="queue-only",odh_dcgm_source="verified"}'
+        values: '0 0x8'
       - series: 'kube_pod_labels{namespace="fallback",pod="queue-only",label_kueue_x_k8s_io_queue_name="lq-fallback",odh_federation_source="model-resources"}'
         values: '1 1x8'
       - series: 'kube_pod_labels{namespace="direct",pod="direct",label_kueue_x_k8s_io_local_queue_name="lq-direct",label_kueue_x_k8s_io_cluster_queue_name="cq-direct",odh_federation_source="model-resources"}'
         values: '1 1x8'
       - series: 'kube_pod_labels{namespace="cluster-only",pod="cluster-only",label_kueue_x_k8s_io_cluster_queue_name="cq-cluster-only",odh_federation_source="model-resources"}'
         values: '1 1x8'
+      - series: 'kube_pod_labels{namespace="queue-unmapped",pod="queue-only",label_kueue_x_k8s_io_queue_name="lq-unmapped",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      # These are the canonical labels after the federation receiver's
+      # default-ServiceMonitor normalization.
       - series: 'kueue_local_queue_unadmitted_workloads{name="lq-fallback",namespace="fallback",cluster_queue="cq-fallback",reason="QuotaReserved",underlying_cause="",replica_role="leader",odh_federation_source="model-resources"}'
         values: '2 2x8'
       - series: 'kueue_local_queue_unadmitted_workloads{name="lq-fallback",namespace="fallback",cluster_queue="cq-follower",reason="QuotaReserved",underlying_cause="",replica_role="follower",odh_federation_source="model-resources"}'
@@ -404,6 +410,8 @@ tests:
         values: '1 1x8'
       - series: 'kueue_local_queue_unadmitted_workloads{name="lq-direct",namespace="direct",cluster_queue="cq-wrong",reason="QuotaReserved",underlying_cause="",replica_role="leader",odh_federation_source="model-resources"}'
         values: '100 100x8'
+      - series: 'kueue_local_queue_resource_usage{name="lq-fallback",namespace="fallback",flavor="nvidia-a100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
     promql_expr_test:
       - expr: accelerator_kueue_local_queue_cluster_queue{label_kueue_x_k8s_io_local_queue_name="lq-fallback"}
         eval_time: 120s
@@ -420,10 +428,15 @@ tests:
         exp_samples:
           - labels: 'accelerator_kueue_pod_queue{namespace="fallback",pod="queue-only",label_kueue_x_k8s_io_local_queue_name="lq-fallback",label_kueue_x_k8s_io_cluster_queue_name="cq-fallback"}'
             value: 1
-      - expr: accelerator_gpu_hours_allocated_kueue{pod="queue-only"}
+      - expr: accelerator_gpu_hours_allocated_kueue{pod="queue-only",namespace="fallback"}
         eval_time: 120s
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="fallback",pod="queue-only",modelName="H100",UUID="GPU-queue-fallback",gpu="0",hostname="gpu-node-fallback",node="gpu-node-fallback",label_kueue_x_k8s_io_cluster_queue_name="cq-fallback",label_kueue_x_k8s_io_local_queue_name="lq-fallback",vendor="nvidia"}'
+            value: 1
+      - expr: accelerator_gpu_hours_allocated_by_namespace_gpu_tier{namespace="fallback"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-a100-priority",namespace="fallback",vendor="nvidia"}'
             value: 1
       - expr: accelerator_kueue_pod_queue{pod="direct"}
         eval_time: 120s
@@ -439,6 +452,16 @@ tests:
         eval_time: 120s
         exp_samples:
           - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="cluster-only",pod="cluster-only",modelName="H100",UUID="GPU-queue-cluster-only",gpu="2",hostname="gpu-node-fallback",node="gpu-node-fallback",label_kueue_x_k8s_io_cluster_queue_name="cq-cluster-only",vendor="nvidia"}'
+            value: 1
+      # Without either LocalQueue mapping metric, queue-name-only Pods must
+      # remain in the core passthrough and must not receive a guessed queue.
+      - expr: accelerator_kueue_pod_queue{pod="queue-only",namespace="queue-unmapped"}
+        eval_time: 120s
+        exp_samples: []
+      - expr: accelerator_gpu_hours_allocated_kueue{pod="queue-only",namespace="queue-unmapped"}
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_kueue{namespace="queue-unmapped",pod="queue-only",modelName="H100",UUID="GPU-queue-unmapped",gpu="3",hostname="gpu-node-fallback",node="gpu-node-fallback",vendor="nvidia"}'
             value: 1
   # GVK workload attribution normalizes every supported controller kind. The
   # kube_pod_owner metric has no apiVersion, so the rule's canonical mapping
@@ -807,6 +830,44 @@ tests:
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-a100-priority",namespace="team-b",vendor="nvidia"}'
             value: 0.5
           - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-h100-priority",namespace="team-b",vendor="nvidia"}'
+            value: 0.5
+  # This multi-tenant case represents the canonical labels after the
+  # federation receiver normalizes the default Kueue ServiceMonitor shape.
+  # Without that receiver normalization, the LocalQueue branch would be
+  # empty because the ClusterQueue fallback is intentionally guarded off.
+  - interval: 30s
+    input_series:
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team-default-a",pod="job-a",UUID="GPU-default-a",gpu="0",hostname="gpu-node-default",node="gpu-node-default",odh_dcgm_workload_namespace="team-default-a",odh_dcgm_workload_pod="job-a",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'DCGM_FI_DEV_GPU_UTIL{namespace="team-default-b",pod="job-b",UUID="GPU-default-b",gpu="1",hostname="gpu-node-default",node="gpu-node-default",odh_dcgm_workload_namespace="team-default-b",odh_dcgm_workload_pod="job-b",odh_dcgm_source="verified"}'
+        values: '0 0x8'
+      - series: 'kube_pod_labels{namespace="team-default-a",pod="job-a",label_kueue_x_k8s_io_cluster_queue_name="cq-default-shared",label_kueue_x_k8s_io_local_queue_name="lq-default-a",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kube_pod_labels{namespace="team-default-b",pod="job-b",label_kueue_x_k8s_io_cluster_queue_name="cq-default-shared",label_kueue_x_k8s_io_local_queue_name="lq-default-b",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_local_queue_resource_usage{name="lq-default-a",namespace="team-default-a",flavor="nvidia-a100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_local_queue_resource_usage{name="lq-default-a",namespace="team-default-a",flavor="nvidia-h100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_local_queue_resource_usage{name="lq-default-b",namespace="team-default-b",flavor="nvidia-a100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_local_queue_resource_usage{name="lq-default-b",namespace="team-default-b",flavor="nvidia-h100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '1 1x8'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="default-cohort",cluster_queue="cq-default-shared",flavor="nvidia-a100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '2 2x8'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="default-cohort",cluster_queue="cq-default-shared",flavor="nvidia-h100-priority",resource="nvidia.com/gpu",odh_federation_source="model-resources"}'
+        values: '2 2x8'
+    promql_expr_test:
+      - expr: accelerator_gpu_hours_allocated_by_namespace_gpu_tier
+        eval_time: 120s
+        exp_samples:
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-a100-priority",namespace="team-default-a",vendor="nvidia"}'
+            value: 0.5
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-h100-priority",namespace="team-default-a",vendor="nvidia"}'
+            value: 0.5
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-a100-priority",namespace="team-default-b",vendor="nvidia"}'
+            value: 0.5
+          - labels: 'accelerator_gpu_hours_allocated_by_namespace_gpu_tier{gpu_tier="nvidia-h100-priority",namespace="team-default-b",vendor="nvidia"}'
             value: 0.5
   # Shape 10 partial LocalQueue coverage: the LocalQueue branch covers the
   # first allocation, while the ClusterQueue fallback must retain the
