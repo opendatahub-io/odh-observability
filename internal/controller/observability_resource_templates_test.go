@@ -42,119 +42,18 @@ const (
 	testMonitoringNamespace = "redhat-ods-monitoring"
 )
 
+type acceleratorRecordingRuleSpec struct {
+	record string
+	expr   string
+}
+
 func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 	t.Run("renders the shipped recording rules when metrics are enabled", func(t *testing.T) {
 		resources := renderObservabilityTemplate(t, AcceleratorRecordingRulesTemplate, map[string]any{
 			"AcceleratorMetrics": true,
 			"Namespace":          testMonitoringNamespace,
 		})
-
-		if len(resources) != 1 {
-			t.Fatalf("expected one PrometheusRule, got %d resources", len(resources))
-		}
-
-		rule := resources[0]
-		if rule.GetAPIVersion() != "monitoring.rhobs/v1" || rule.GetKind() != "PrometheusRule" {
-			t.Fatalf("unexpected resource identity: apiVersion=%q kind=%q", rule.GetAPIVersion(), rule.GetKind())
-		}
-		if rule.GetName() != "data-science-accelerator-recording-rules" || rule.GetNamespace() != testMonitoringNamespace {
-			t.Fatalf("unexpected PrometheusRule metadata: name=%q namespace=%q", rule.GetName(), rule.GetNamespace())
-		}
-		if labels := rule.GetLabels(); len(labels) != 1 || labels["platform.opendatahub.io/part-of"] != "monitoring" {
-			t.Fatalf("unexpected PrometheusRule labels: %#v", labels)
-		}
-
-		groups, found, err := unstructured.NestedSlice(rule.Object, "spec", "groups")
-		if err != nil || !found || len(groups) != 1 {
-			t.Fatalf("expected one PrometheusRule group: found=%t error=%v groups=%v", found, err, groups)
-		}
-		group, ok := groups[0].(map[string]any)
-		if !ok {
-			t.Fatalf("PrometheusRule group has unexpected type %T", groups[0])
-		}
-		if group["name"] != "rhoai.accelerator.metrics" || group["interval"] != "30s" {
-			t.Fatalf("unexpected PrometheusRule group: %#v", group)
-		}
-
-		rules, ok := group["rules"].([]any)
-		if !ok {
-			t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
-		}
-		wantInferenceExpr := strings.Join([]string{
-			`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}`,
-			`* on(namespace,pod) group_left(llm_isvc_name)`,
-			`(`,
-			`accelerator_vllm_inference_identity`,
-			`unless on(namespace,pod)`,
-			`(accelerator_vllm_inference_identity_count > 1)`,
-			`)`,
-		}, " ")
-		wantRules := []struct {
-			record string
-			expr   string
-		}{
-			{record: "accelerator_gpu_utilization", expr: `DCGM_FI_DEV_GPU_UTIL * 100`},
-			{record: "accelerator_memory_used_bytes", expr: `DCGM_FI_DEV_FB_USED * 1024 * 1024`},
-			{record: "accelerator_temperature_celsius", expr: `DCGM_FI_DEV_GPU_TEMP`},
-			{record: "accelerator_power_usage_watts", expr: `DCGM_FI_DEV_POWER_USAGE`},
-			{record: "accelerator_gpu_xid_errors", expr: `DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR`},
-			{record: "accelerator_gpu_ecc_sbe_volatile_total", expr: `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL`},
-			{record: "accelerator_gpu_ecc_dbe_volatile_total", expr: `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL`},
-			{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS or DCGM_FI_DEV_CLOCKS_EVENT_REASONS`},
-			{record: "accelerator_gpu_clock_throttle_reason", expr: strings.Join([]string{
-				`label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 16) % 2) > 0, "reason", "sync_boost", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 32) % 2) > 0, "reason", "sw_thermal", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 64) % 2) > 0, "reason", "hw_thermal", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")`,
-				`or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")`,
-			}, " ")},
-			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
-			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
-			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
-			{record: "accelerator_memory_used_bytes_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_memory_used_bytes", 1)},
-			{record: "accelerator_temperature_celsius_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_temperature_celsius", 1)},
-			{record: "accelerator_power_usage_watts_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_power_usage_watts", 1)},
-			{record: "accelerator_gpu_ecc_sbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])"},
-			{record: "accelerator_gpu_ecc_dbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])"},
-		}
-		if len(rules) != len(wantRules) {
-			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
-		}
-
-		actualRules := make(map[string]map[string]any, len(rules))
-		for _, rawRule := range rules {
-			rule, ok := rawRule.(map[string]any)
-			if !ok {
-				t.Fatalf("recording rule has unexpected type %T", rawRule)
-			}
-			record, ok := rule["record"].(string)
-			if !ok {
-				t.Fatalf("recording rule has unexpected record type %T", rule["record"])
-			}
-			if _, exists := actualRules[record]; exists {
-				t.Fatalf("recording rule %q is duplicated", record)
-			}
-			actualRules[record] = rule
-		}
-
-		for _, want := range wantRules {
-			rule, found := actualRules[want.record]
-			if !found {
-				t.Errorf("recording rule %q is missing", want.record)
-				continue
-			}
-			if rule["expr"] != want.expr {
-				t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
-			}
-			labels, ok := rule["labels"].(map[string]any)
-			if !ok || len(labels) != 1 || labels["vendor"] != "nvidia" {
-				t.Errorf("recording rule %q must contain only the nvidia vendor label, got %#v", want.record, rule["labels"])
-			}
-		}
+		assertAcceleratorRecordingRulesTemplateContract(t, resources)
 	})
 
 	t.Run("does not render a rule when metrics are disabled", func(t *testing.T) {
@@ -167,6 +66,173 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			t.Fatalf("expected no PrometheusRule resources when accelerator metrics are disabled, got %d", len(resources))
 		}
 	})
+}
+
+func assertAcceleratorRecordingRulesTemplateContract(t *testing.T, resources []unstructured.Unstructured) {
+	t.Helper()
+
+	if len(resources) != 1 {
+		t.Fatalf("expected one PrometheusRule, got %d resources", len(resources))
+	}
+
+	rule := &resources[0]
+	assertAcceleratorRecordingRuleMetadata(t, rule)
+
+	group := acceleratorRecordingRuleGroup(t, rule)
+	if group["name"] != "rhoai.accelerator.metrics" || group["interval"] != "30s" {
+		t.Fatalf("unexpected PrometheusRule group: %#v", group)
+	}
+
+	rules := acceleratorRecordingRules(t, group)
+	wantRules := expectedAcceleratorRecordingRules()
+	if len(rules) != len(wantRules) {
+		t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
+	}
+
+	actualRules := indexAcceleratorRecordingRules(t, rules)
+	for _, want := range wantRules {
+		rule, found := actualRules[want.record]
+		if !found {
+			t.Errorf("recording rule %q is missing", want.record)
+			continue
+		}
+		assertAcceleratorRecordingRule(t, rule, want)
+	}
+}
+
+func assertAcceleratorRecordingRuleMetadata(t *testing.T, rule *unstructured.Unstructured) {
+	t.Helper()
+
+	if rule.GetAPIVersion() != "monitoring.rhobs/v1" || rule.GetKind() != "PrometheusRule" {
+		t.Fatalf("unexpected resource identity: apiVersion=%q kind=%q", rule.GetAPIVersion(), rule.GetKind())
+	}
+	if rule.GetName() != "data-science-accelerator-recording-rules" || rule.GetNamespace() != testMonitoringNamespace {
+		t.Fatalf("unexpected PrometheusRule metadata: name=%q namespace=%q", rule.GetName(), rule.GetNamespace())
+	}
+	if labels := rule.GetLabels(); len(labels) != 1 || labels["platform.opendatahub.io/part-of"] != "monitoring" {
+		t.Fatalf("unexpected PrometheusRule labels: %#v", labels)
+	}
+}
+
+func acceleratorRecordingRuleGroup(t *testing.T, rule *unstructured.Unstructured) map[string]any {
+	t.Helper()
+
+	groups, found, err := unstructured.NestedSlice(rule.Object, "spec", "groups")
+	if err != nil || !found || len(groups) != 1 {
+		t.Fatalf("expected one PrometheusRule group: found=%t error=%v groups=%v", found, err, groups)
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("PrometheusRule group has unexpected type %T", groups[0])
+	}
+	return group
+}
+
+func acceleratorRecordingRules(t *testing.T, group map[string]any) []any {
+	t.Helper()
+
+	rules, ok := group["rules"].([]any)
+	if !ok {
+		t.Fatalf("PrometheusRule rules have unexpected type %T", group["rules"])
+	}
+	return rules
+}
+
+func expectedAcceleratorRecordingRules() []acceleratorRecordingRuleSpec {
+	wantInferenceExpr := strings.Join([]string{
+		`accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}`,
+		"* on(namespace,pod) group_left(llm_isvc_name)",
+		"(",
+		"accelerator_vllm_inference_identity",
+		"unless on(namespace,pod)",
+		"(accelerator_vllm_inference_identity_count > 1)",
+		")",
+	}, " ")
+	return []acceleratorRecordingRuleSpec{
+		{record: "accelerator_gpu_utilization", expr: `DCGM_FI_DEV_GPU_UTIL * 100`},
+		{record: "accelerator_memory_used_bytes", expr: `DCGM_FI_DEV_FB_USED * 1024 * 1024`},
+		{record: "accelerator_temperature_celsius", expr: `DCGM_FI_DEV_GPU_TEMP`},
+		{record: "accelerator_power_usage_watts", expr: `DCGM_FI_DEV_POWER_USAGE`},
+		{record: "accelerator_gpu_xid_errors", expr: `DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR`},
+		{record: "accelerator_gpu_ecc_sbe_volatile_total", expr: `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL`},
+		{record: "accelerator_gpu_ecc_dbe_volatile_total", expr: `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL`},
+		{record: "accelerator_gpu_clock_event_observations", expr: `DCGM_EXP_CLOCK_EVENTS_COUNT`},
+		{record: "accelerator_gpu_clock_throttle_reasons", expr: `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`},
+		{record: "accelerator_gpu_clock_throttle_reason"},
+		{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
+		{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
+		{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
+		{record: "accelerator_memory_used_bytes_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_memory_used_bytes", 1)},
+		{record: "accelerator_temperature_celsius_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_temperature_celsius", 1)},
+		{record: "accelerator_power_usage_watts_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_power_usage_watts", 1)},
+		{record: "accelerator_gpu_ecc_sbe_errors_per_second", expr: `rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])`},
+		{record: "accelerator_gpu_ecc_dbe_errors_per_second", expr: `rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])`},
+	}
+}
+
+func indexAcceleratorRecordingRules(t *testing.T, rules []any) map[string]map[string]any {
+	t.Helper()
+
+	actualRules := make(map[string]map[string]any, len(rules))
+	for _, rawRule := range rules {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			t.Fatalf("recording rule has unexpected type %T", rawRule)
+		}
+		record, ok := rule["record"].(string)
+		if !ok {
+			t.Fatalf("recording rule has unexpected record type %T", rule["record"])
+		}
+		if _, exists := actualRules[record]; exists {
+			t.Fatalf("recording rule %q is duplicated", record)
+		}
+		actualRules[record] = rule
+	}
+	return actualRules
+}
+
+func assertAcceleratorRecordingRule(t *testing.T, rule map[string]any, want acceleratorRecordingRuleSpec) {
+	t.Helper()
+
+	if want.record == "accelerator_gpu_clock_throttle_reason" {
+		if !assertClockThrottleReasonExpression(t, rule, want.record) {
+			return
+		}
+	} else if expr, ok := rule["expr"].(string); !ok || expr != want.expr {
+		t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
+	}
+
+	labels, ok := rule["labels"].(map[string]any)
+	if !ok || len(labels) != 1 || labels["vendor"] != "nvidia" {
+		t.Errorf("recording rule %q must contain only the nvidia vendor label, got %#v", want.record, rule["labels"])
+	}
+}
+
+func assertClockThrottleReasonExpression(t *testing.T, rule map[string]any, record string) bool {
+	t.Helper()
+
+	expr, ok := rule["expr"].(string)
+	if !ok {
+		t.Errorf("recording rule %q expression has unexpected type %T", record, rule["expr"])
+		return false
+	}
+	for _, fragment := range []string{
+		`accelerator_gpu_clock_event_observations{clock_event=~"gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks"}`,
+		`accelerator_gpu_clock_event_observations{clock_event="power_cap"}`,
+		`"reason", "$1", "clock_event"`,
+		`"reason", "sw_power_cap", "clock_event", "power_cap"`,
+		`"clock_event", "", "clock_event", ".+"`,
+		`"window_size_in_ms", "", "window_size_in_ms", ".+"`,
+		"accelerator_gpu_clock_throttle_reasons",
+	} {
+		if !strings.Contains(expr, fragment) {
+			t.Errorf("recording rule %q expression must contain %q", record, fragment)
+		}
+	}
+	if strings.Contains(expr, "DCGM_EXP_CLOCK_EVENTS_COUNT") || strings.Contains(expr, "floor(accelerator_gpu_clock_event_observations") {
+		t.Errorf("recording rule %q must normalize the recorded window counts without applying raw bitmask operations", record)
+	}
+	return true
 }
 
 type attributionRuleSpec struct {
@@ -1059,11 +1125,11 @@ func TestThanosQuerierProxyTemplateContract(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"byQueryParameter:",
-		"name: \"namespace\"",
+		`name: "namespace"`,
 		"apiGroup: metrics.k8s.io",
 		"resource: pods",
 		"verb: get",
-		"namespace: \"{{ .Value }}\"",
+		`namespace: "{{ .Value }}"`,
 	} {
 		if !strings.Contains(config, expected) {
 			t.Errorf("Thanos proxy config must contain %q, got %q", expected, config)
@@ -2008,11 +2074,11 @@ func TestPrometheusNamespaceProxyTemplateContract(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"byQueryParameter:",
-		"name: \"namespace\"",
+		`name: "namespace"`,
 		"apiGroup: metrics.k8s.io",
 		"resource: pods",
 		"verb: get",
-		"namespace: \"{{ .Value }}\"",
+		`namespace: "{{ .Value }}"`,
 	} {
 		if !strings.Contains(config, expected) {
 			t.Errorf("namespace proxy config must contain %q, got %q", expected, config)

@@ -54,7 +54,7 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 		"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL",
 		"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
 		"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS",
-		"DCGM_FI_DEV_CLOCKS_EVENT_REASONS",
+		"DCGM_EXP_CLOCK_EVENTS_COUNT",
 	}
 
 	for _, metric := range dcgmMetrics {
@@ -64,6 +64,9 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 		if !strings.Contains(metricRelabelSection, metric) {
 			t.Errorf("metric %s must be retained by metric_relabel_configs", metric)
 		}
+	}
+	if strings.Contains(metricRelabelSection, "DCGM_FI_DEV_CLOCKS_EVENT_REASONS") {
+		t.Error("the unsupported raw DCGM clock-event bitmask field must not be collected")
 	}
 
 	if strings.Contains(relabelSection, "__name__") {
