@@ -1,4 +1,6 @@
 {{- if .AcceleratorMetrics }}
+{{- $clockEventNames := "gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks" -}}
+{{- $clockEventSelector := printf "accelerator_gpu_clock_event_observations{clock_event=~%q}" $clockEventNames -}}
 apiVersion: monitoring.rhobs/v1
 kind: PrometheusRule
 metadata:
@@ -72,9 +74,9 @@ spec:
             label_replace(
               label_replace(
                 label_replace(
-                  ((accelerator_gpu_clock_event_observations{clock_event=~"gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks"} > bool 0)
-                    and (accelerator_gpu_clock_event_observations{clock_event=~"gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks"} > 0)),
-                  "reason", "$1", "clock_event", "(gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks)"
+                  (({{$clockEventSelector}} > bool 0)
+                    and ({{$clockEventSelector}} > 0)),
+                  "reason", "$1", "clock_event", "({{$clockEventNames}})"
                 ),
                 "clock_event", "", "clock_event", ".+"
               ),
