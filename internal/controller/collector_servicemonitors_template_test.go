@@ -96,6 +96,9 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 	if honorLabels, found, err := unstructured.NestedBool(resourceEndpoint, "honorLabels"); err != nil || !found || !honorLabels {
 		t.Errorf("resource endpoint must honor trusted federated labels: found=%t value=%t error=%v", found, honorLabels, err)
 	}
+	if trackStaleness, found, err := unstructured.NestedBool(resourceEndpoint, "trackTimestampsStaleness"); err != nil || !found || !trackStaleness {
+		t.Errorf("resource endpoint must track staleness for explicit federated timestamps: found=%t value=%t error=%v", found, trackStaleness, err)
+	}
 	resourceRelabels, found, err := unstructured.NestedSlice(resourceEndpoint, "metricRelabelings")
 	if err != nil || !found || len(resourceRelabels) != 1 {
 		t.Fatalf("resource endpoint must keep exactly the federated resource metrics: found=%t error=%v relabels=%v", found, err, resourceRelabels)
@@ -229,7 +232,7 @@ func reservedRecordingRuleNames(t *testing.T) []string {
 	t.Helper()
 	recordRE := regexp.MustCompile(`(?m)^\s*- record:\s*(\S+)`)
 	var names []string
-	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate} {
+	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate, WorkloadPlatformContextRulesTemplate} {
 		templateBytes, err := resourcesFS.ReadFile(path)
 		if err != nil {
 			t.Fatalf("reading %s: %v", path, err)

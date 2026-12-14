@@ -9,15 +9,27 @@ separate test-only rule file.
 
 ## Running the harness
 
-Install a Prometheus `promtool` binary, or set `PROMTOOL` to its path, and run:
+Install the CI-pinned Prometheus `promtool` version **3.16.0**, ensure it is
+first on `PATH` (or set `PROMTOOL` to its path), and run:
 
 ```bash
+promtool --version  # must report version 3.16.0
 make test-promtool
 ```
 
-The target fails if `promtool` is unavailable. Running the Go tests directly
-without `promtool` keeps the normal local test suite usable and skips only the
-external PromQL execution tests; the fixture coverage checks still run.
+The target rejects another `promtool` version so local range/subquery semantics
+match CI. For an explicitly installed binary:
+
+```bash
+PROMTOOL=/absolute/path/to/promtool-3.16.0 make test-promtool
+```
+
+The target fails if `promtool` is unavailable or is not version 3.16.0.
+The same version gate applies to `make validate-prometheus-rules` and
+`make test-alerts`.
+Running the Go tests directly without `promtool` keeps the normal local test
+suite usable and skips only the external PromQL execution tests; the fixture
+coverage checks still run.
 
 The regular CI test job installs the same pinned `promtool` release. The
 dedicated Prometheus Rule Tests workflow also runs when a recording-rule

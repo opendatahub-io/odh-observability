@@ -1,0 +1,314 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      # The placement rule keeps the current node and optional pod UID.
+      - series: 'kube_pod_info{namespace="team",pod="model",uid="uid-model",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="uid-model",uid="uid-network",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      # OpenShift 4.22 cAdvisor network counters may omit uid. The rule must
+      # attach the one verified pod-generation UID from kube_pod_info.
+      - series: 'kube_pod_info{namespace="team",pod="legacy-network",uid="uid-legacy-network",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      # A reset in an old UID-bearing series must not suppress the fresh
+      # replacement series. The replacement's own reset guard still applies.
+      - series: 'kube_pod_info{namespace="team",pod="reset-replaced",uid="uid-reset-new",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      # Conflicting node identities fail closed while a stale placement sample
+      # drains from the federation receiver.
+      - series: 'kube_pod_info{namespace="team",pod="ambiguous",uid="uid-ambiguous",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="ambiguous",uid="uid-ambiguous",node="worker-2",odh_federation_source="model-resources"}'
+        values: '1x11'
+      # Duplicate observations of the same node identity are harmless and
+      # must not be mistaken for conflicting placement.
+      - series: 'kube_pod_info{namespace="team",pod="duplicate",uid="uid-duplicate",node="worker-1",instance="ksm-a",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="duplicate",uid="uid-duplicate",node="worker-1",instance="ksm-b",odh_federation_source="model-resources"}'
+        values: '1x11'
+      # Eviction is an active, namespace-linked condition.
+      - series: 'kube_pod_status_reason{namespace="team",pod="model",uid="uid-model",reason="Evicted",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_status_reason{namespace="team",pod="healthy",uid="uid-healthy",reason="NodeAffinity",odh_federation_source="model-resources"}'
+        values: '0x11'
+      # Counter samples are normalized to per-second rates. Values change
+      # every 30 seconds, so the expected rates are easy to verify.
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 220 280 340 400 460 520 580 640 700'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="uid-model",uid="uid-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 220 280 340 400 460 520 580 640 700'
+      - series: 'container_network_transmit_bytes_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
+        values: '200 260 320 380 440 500 560 620 680 740 800'
+      - series: 'container_network_receive_packets_dropped_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
+        values: '1 4 7 10 13 16 19 22 25 28 31'
+      - series: 'container_network_transmit_packets_dropped_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
+        values: '2 6 10 14 18 22 26 30 34 38 42'
+      # A stale source must not keep a five-minute rate alive after the
+      # federation exporter expiry window.
+      - series: 'kube_pod_info{namespace="team",pod="stale",uid="uid-stale",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="stale",uid="uid-stale",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 _ _ _ _ _ _ _ _'
+      # A counter reset is treated conservatively as an unknown generation,
+      # rather than publishing a reset-contaminated rate.
+      - series: 'kube_pod_info{namespace="team",pod="restarted",uid="uid-restarted",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="restarted",uid="uid-restarted",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 10 70 130 190 250 310'
+      - series: 'container_network_receive_errors_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
+        values: '3 6 9 12 15 18 21 24 27 30 33'
+      - series: 'container_network_transmit_errors_total{namespace="team",pod="model",uid="uid-model",interface="eth0",odh_federation_source="model-resources"}'
+        values: '4 8 12 16 20 24 28 32 36 40 44'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 220 280 340 400 460 520 580 640 700'
+      - series: 'container_network_transmit_bytes_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '200 260 320 380 440 500 560 620 680 740 800'
+      - series: 'container_network_receive_packets_dropped_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '1 4 7 10 13 16 19 22 25 28 31'
+      - series: 'container_network_transmit_packets_dropped_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '2 6 10 14 18 22 26 30 34 38 42'
+      - series: 'container_network_receive_errors_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '3 6 9 12 15 18 21 24 27 30 33'
+      - series: 'container_network_transmit_errors_total{namespace="team",pod="legacy-network",interface="eth0",odh_federation_source="model-resources"}'
+        values: '4 8 12 16 20 24 28 32 36 40 44'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reset-replaced",uid="uid-reset-new",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 220 280 340 400 460 520 580 640 700'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reset-replaced",uid="uid-reset-old",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 160 20 80 140 200 260 320 380 440 500'
+      # A workload-controlled marker cannot enter the rule input contract.
+      - series: 'kube_pod_info{namespace="team",pod="forged",uid="uid-forged",node="worker-9",odh_federation_source="forged"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="forged",interface="eth0"}'
+        values: '100 100 100 100 100 100 100 100 100 100 100'
+      # Node-only network data is not a tenant signal.
+      - series: 'container_network_receive_bytes_total{node="worker-1",interface="eth0",odh_federation_source="model-resources"}'
+        values: '100 200 300 400 500 600 700 800 900 1000 1100'
+      # Pod-name reuse is not safe when a UID-less counter could belong to
+      # either generation, even though both pod generations are verified.
+      - series: 'kube_pod_info{namespace="team",pod="reused",uid="uid-reused",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="reused",uid="uid-reused-old",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reused",interface="eth0",odh_federation_source="model-resources"}'
+        values: '1000 1060 1120 1180 1240 1300 1360 1420 1480 1540 1600'
+    promql_expr_test:
+      - expr: workload_pod_node
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="model",uid="uid-model"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="duplicate",uid="uid-duplicate"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="restarted",uid="uid-restarted"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="reused",uid="uid-reused"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="stale",uid="uid-stale"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="uid-model",uid="uid-network"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="reset-replaced",uid="uid-reset-new"}'
+            value: 1
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="reused",uid="uid-reused-old"}'
+            value: 1
+      - expr: workload_pod_evicted
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_evicted{namespace="team",pod="model",uid="uid-model"}'
+            value: 1
+      - expr: workload_pod_network_receive_bytes_per_second
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 2
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="uid-model",uid="uid-network"}'
+            value: 2
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 2
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="reset-replaced",uid="uid-reset-new"}'
+            value: 2
+      - expr: workload_pod_network_transmit_bytes_per_second
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_transmit_bytes_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 2
+          - labels: 'workload_pod_network_transmit_bytes_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 2
+      - expr: workload_pod_network_receive_drops_per_second
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_drops_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 0.1
+          - labels: 'workload_pod_network_receive_drops_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 0.1
+      - expr: workload_pod_network_transmit_drops_per_second
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_transmit_drops_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 0.13333333333333333
+          - labels: 'workload_pod_network_transmit_drops_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 0.13333333333333333
+      - expr: workload_pod_network_receive_errors_per_second
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_errors_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 0.1
+          - labels: 'workload_pod_network_receive_errors_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 0.1
+      - expr: workload_pod_network_transmit_errors_per_second
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_transmit_errors_per_second{interface="eth0",namespace="team",pod="model",uid="uid-model"}'
+            value: 0.13333333333333333
+          - labels: 'workload_pod_network_transmit_errors_per_second{interface="eth0",namespace="team",pod="legacy-network",uid="uid-legacy-network"}'
+            value: 0.13333333333333333
+      - expr: workload_pod_node{pod="forged"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_node{pod="ambiguous"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_node{pod="duplicate"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_node{namespace="team",node="worker-1",pod="duplicate",uid="uid-duplicate"}'
+            value: 1
+      - expr: workload_pod_network_receive_bytes_per_second{pod="forged"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="uid-model"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="uid-model",uid="uid-network"}'
+            value: 2
+      - expr: workload_pod_network_receive_bytes_per_second{pod="stale"}
+        eval_time: 3m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="restarted"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="reused"}
+        eval_time: 5m
+        exp_samples: []
+  - interval: 30s
+    input_series:
+      # The old generation is replaced while the UID-less network series
+      # continues. The new UID must not receive a rate until its full window
+      # is independently verified.
+      - series: 'kube_pod_info{namespace="team",pod="replacement",uid="uid-old",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 1 1 1 1 stale _ _ _ _ _ _ _ _ _ _ _ _'
+      - series: 'kube_pod_info{namespace="team",pod="replacement",uid="uid-new",node="worker-1",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="replacement",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600 660 720 780 840 900 960 1020 1080 1140 1200'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="replacement"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="replacement"}
+        eval_time: 8m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="replacement"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="replacement",uid="uid-new"}'
+            value: 2
+  - interval: 30s
+    input_series:
+      # A single missed placement scrape remains usable within the freshness
+      # bound.
+      - series: 'kube_pod_info{namespace="team",pod="placement-gap",uid="uid-gap",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 _ 1 1 1 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-gap",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600'
+      # A prolonged placement gap inside an otherwise current generation
+      # invalidates the whole rate window.
+      - series: 'kube_pod_info{namespace="team",pod="placement-prolonged-gap",uid="uid-prolonged-gap",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 _ _ _ _ 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-prolonged-gap",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600'
+      # A transient second node identity also invalidates the whole window.
+      - series: 'kube_pod_info{namespace="team",pod="placement-ambiguous",uid="uid-ambiguous-window",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'kube_pod_info{namespace="team",pod="placement-ambiguous",uid="uid-ambiguous-window",node="worker-2",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ 1 _ _ _ _ _'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="placement-ambiguous",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 120 180 240 300 360 420 480 540 600'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="placement-gap"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="placement-gap",uid="uid-gap"}'
+            value: 2
+      - expr: workload_pod_network_receive_bytes_per_second{pod="placement-prolonged-gap"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="placement-ambiguous"}
+        eval_time: 5m
+        exp_samples: []
+  - interval: 30s
+    input_series:
+      # The replacement counter starts later at a larger value and remains
+      # flat. It is a measured zero only after a complete verified window.
+      - series: 'kube_pod_info{namespace="team",pod="delayed-replacement",uid="uid-delayed-old",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1 1 1 1 1 1 1 1 1 stale _ _ _ _ _ _ _ _ _ _ _'
+      - series: 'kube_pod_info{namespace="team",pod="delayed-replacement",uid="uid-delayed-new",node="worker-1",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="delayed-replacement",interface="eth0",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="delayed-replacement"}
+        eval_time: 8m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="delayed-replacement"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="delayed-replacement",uid="uid-delayed-new"}'
+            value: 0
+  - interval: 30s
+    input_series:
+      # A single fresh counter sample is not a measured zero.
+      - series: 'kube_pod_info{namespace="team",pod="one-sample-zero",uid="uid-one-sample",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="one-sample-zero",interface="eth0",odh_federation_source="model-resources"}'
+        values: '_ _ _ _ _ _ _ _ _ _ 1000'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="one-sample-zero"}
+        eval_time: 5m
+        exp_samples: []
+  - interval: 30s
+    input_series:
+      # A UID-less counter reset is rejected while it is in the window, but a
+      # later flat value is a valid measured zero after the reset ages out.
+      - series: 'kube_pod_info{namespace="team",pod="reset-aged-out",uid="uid-reset-aged-out",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x21'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="reset-aged-out",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 60 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="reset-aged-out"}
+        eval_time: 5m
+        exp_samples: []
+      - expr: workload_pod_network_receive_bytes_per_second{pod="reset-aged-out"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="reset-aged-out",uid="uid-reset-aged-out"}'
+            value: 0
+  - interval: 30s
+    input_series:
+      # A missed counter scrape must preserve Prometheus rate() extrapolation;
+      # resampling the counter through a 30-second subquery changes this value.
+      - series: 'kube_pod_info{namespace="team",pod="missed-counter-scrape",uid="uid-missed-counter-scrape",node="worker-1",odh_federation_source="model-resources"}'
+        values: '1x11'
+      - series: 'container_network_receive_bytes_total{namespace="team",pod="missed-counter-scrape",interface="eth0",odh_federation_source="model-resources"}'
+        values: '0 37.5 75 112.5 150 187.5 225 262.5 300 337.5 _'
+    promql_expr_test:
+      - expr: workload_pod_network_receive_bytes_per_second{pod="missed-counter-scrape"}
+        eval_time: 5m
+        exp_samples:
+          - labels: 'workload_pod_network_receive_bytes_per_second{interface="eth0",namespace="team",pod="missed-counter-scrape",uid="uid-missed-counter-scrape"}'
+            value: 1.25

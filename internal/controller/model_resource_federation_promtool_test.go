@@ -67,3 +67,42 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 		t.Fatalf("promtool test federation selectors: %v\n%s", err, output)
 	}
 }
+
+func TestPromtoolPlatformContextFederationSelectors(t *testing.T) {
+	promtool := resolvePromtool(t)
+	collector := renderCollectorTemplate(t)
+	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-workload-platform-context"]
+	if job == nil {
+		t.Fatal("workload platform-context federation scrape job must be present")
+	}
+	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
+	if err != nil || !found || len(matchers) != 3 {
+		t.Fatalf("expected three platform-context federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
+	}
+	matcherWithPrefix := func(prefix string) string {
+		for _, matcher := range matchers {
+			if strings.HasPrefix(matcher, prefix) {
+				return matcher
+			}
+		}
+		t.Fatalf("platform-context federation job has no matcher with prefix %q: %v", prefix, matchers)
+		return ""
+	}
+	testData, err := os.ReadFile("testdata/workload-platform-context-federation.test.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacer := strings.NewReplacer(
+		"@@POD_NODE_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_info`),
+		"@@POD_EVICTED_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_status_reason`),
+		"@@NETWORK_MATCHER@@", matcherWithPrefix(`{__name__=~"container_network_`),
+	)
+	path := filepath.Join(t.TempDir(), "test.yaml")
+	if err := os.WriteFile(path, []byte(replacer.Replace(string(testData))), 0o600); err != nil { // #nosec G703 -- path is under t.TempDir.
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), promtool, "test", "rules", path)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("promtool test platform-context federation selectors: %v\n%s", err, output)
+	}
+}
