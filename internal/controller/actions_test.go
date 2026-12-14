@@ -4194,7 +4194,36 @@ func TestDeployKorrel8r_RendersOwnedResourcesAndConfiguredStores(t *testing.T) {
 
 	resources := findKorrel8rRenderedResources(t, objects)
 	assertKorrel8rConfiguration(t, resources.config, resources.metricsRule)
+	assertKorrel8rMetricStoreUsesThanosProxy(t, resources.config)
 	assertKorrel8rTLSEndpoint(t, resources.deployment, resources.service, resources.networkPolicy)
+}
+
+// assertKorrel8rMetricStoreUsesThanosProxy pins both metric URLs to the
+// namespace-gated proxy lane and the CA that verifies its serving certificate.
+// A URL pointing at the raw Querier would bypass per-namespace authorization.
+func assertKorrel8rMetricStoreUsesThanosProxy(t *testing.T, config string) {
+	t.Helper()
+	var parsed struct {
+		Stores []map[string]any `yaml:"stores"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &parsed); err != nil {
+		t.Fatalf("Korrel8r config is not valid YAML: %v", err)
+	}
+	want := map[string]any{
+		"domain":               "metric",
+		"metric":               "https://data-science-thanos-querier-proxy.test-ns.svc:8443",
+		"namespaced":           "https://data-science-thanos-querier-proxy.test-ns.svc:8443",
+		"certificateAuthority": "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+	}
+	var metricStores []map[string]any
+	for _, store := range parsed.Stores {
+		if store["domain"] == "metric" {
+			metricStores = append(metricStores, store)
+		}
+	}
+	if len(metricStores) != 1 || !maps.Equal(metricStores[0], want) {
+		t.Errorf("Korrel8r must have exactly one metric store, wired only to the gated Thanos proxy:\nwant: %v\n got: %v", want, metricStores)
+	}
 }
 
 type korrel8rRenderedResources struct {
