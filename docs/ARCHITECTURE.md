@@ -232,44 +232,92 @@ Neither mechanism provides the namespace isolation project users need, so
 `odh-observability` enforces it with a query proxy, the Tempo counterpart of
 the metrics lane's kube-rbac-proxy + prom-label-proxy pair:
 
-- `tempo-traces-rbac.tmpl.yaml` aggregates `get` on
-  `tempo.grafana.com/<tenant>`/`traces` into OpenShift `admin`/`edit`/`view`
-  (no ClusterRoleBinding). Like LokiStack's application-logs role this is the
-  namespaced Stage-1 permission, but unlike LokiStack the Tempo gateway never
-  performs a namespaced SAR — the permission is consumed by the query proxy.
-  The aggregation labels also land in `cluster-reader` and `admin`'s
-  cluster-wide forms, which is intended: read-everything identities keep
-  tenant-wide trace access through the gateway Route.
+- `tempo-traces-rbac.tmpl.yaml` aggregates the **project Stage-1** — `get`
+  on `odh-observability.io/<tenant>`/`traces` — into OpenShift
+  `admin`/`edit`/`view` (no ClusterRoleBinding). This permission is
+  deliberately NOT the gateway's SAR shape: RBAC aggregation cannot be
+  scoped to namespaced bindings, so aggregating the gateway's own
+  `tempo.grafana.com` shape would also expand every existing
+  ClusterRoleBinding of admin/edit/view into direct, unfiltered tenant-wide
+  gateway access. The `odh-observability.io` group is only ever evaluated by
+  the query proxy. Genuine cluster-wide readers keep tenant-wide access
+  through the gateway Route via their own
+  `get tempo.grafana.com/<tenant>` grant.
 - `data-science-tempo-query-proxy.tmpl.yaml` runs the `tempo-query-proxy`
   subcommand of the operator image. It authenticates the caller's bearer
-  token, resolves their namespaces with a cluster-scoped SelfSubjectAccessReview
-  (cluster-wide access skips filtering) plus the authorization-filtered
-  project list and a namespaced review per project, injects
-  `{ resource.k8s.namespace.name =~ "<allowed>" }` into TraceQL search
-  queries, and filters get-by-ID responses to allowed namespaces
-  (ResourceSpans without the attribute are dropped, fail closed). Only the
-  v1 search and get-by-ID APIs are exposed — v2 search and tag-value
-  discovery are deliberately not proxied. Upstream error statuses pass
-  through verbatim so authorization and availability failures are not masked
-  as missing traces. Known limitations: namespaces are enumerated from the
-  caller's project list, so a RoleBinding granting the Stage-1 permission
-  without any project visibility (e.g. a direct binding to
-  `data-science-traces-view` without view/edit/admin) is not discovered; and
-  aggregate TraceQL expressions, which must sit at the top level, may be
-  rejected by Tempo once wrapped in parentheses. Upstream requests use the
-  proxy's own service account, bound by a ClusterRoleBinding that grants the
+  token and resolves their scope: a cluster-scoped SelfSubjectAccessReview
+  in the gateway's own shape detects cluster-wide access (no filtering),
+  and an authorization-filtered project list plus a namespaced
+  SelfSubjectAccessReview per project against the project Stage-1 keeps
+  only namespaces the caller is actually entitled to. Restricted search
+  queries are rebuilt as ONE TraceQL span set: the caller's conditions,
+  a `resource.k8s.namespace.name =~ "<allowed>"` matcher and a
+  `resource.odh_collector_attributed = true` trust matcher are conjoined
+  with `&&`, so every caller predicate, the scope and the trust requirement
+  apply to the same span and only authorized, trusted spans can match.
+  Anything that is not a single span-set filter — operators, aggregates,
+  scopes, disjunctions, parentheses (whose precedence could detach the
+  scope), early-closing compositions — is rejected with 400 before
+  forwarding. Restricted responses are rebuilt on a strict
+  allowlist: search span sets are a match set, not an inventory of the
+  trace, so trace-wide fields (rootServiceName, rootTraceName,
+  serviceStats) are never emitted, trace timing is recomputed from the kept
+  spans only (or omitted), and upstream metrics, statuses and unknown
+  fields are dropped. Spans without BOTH an allowed namespace attribute and
+  the collector provenance marker are removed (fail closed), traces left
+  without allowed spans are dropped, upstream error bodies are scrubbed
+  (status passed through), and unparseable bodies fail
+  closed with 502. ResourceSpans without the namespace attribute or the
+  provenance marker are dropped in get-by-ID responses too (fail closed);
+  parent and link references to spans outside the visible set are stripped
+  (a mixed-namespace trace must not reveal hidden spans through its kept
+  spans), and a filtered-away trace yields the byte-identical 404 of an
+  absent one so trace existence is not disclosed. The response is
+  reduced to the ResourceSpans array (the v2 envelope keeps only its trace
+  object). Only the v1 search and get-by-ID APIs are exposed — v2 search
+  and tag-value discovery are deliberately not proxied. A short, filtered
+  result page is returned as-is instead of re-querying with a grown limit.
+  Known limitation: namespaces are enumerated from the caller's project
+  list, so a RoleBinding granting the project Stage-1 without any project
+  visibility (e.g. a direct binding to `data-science-traces-view` without
+  view/edit/admin) is not discovered. Upstream requests use the proxy's
+  own service account, bound by a ClusterRoleBinding that grants the
   gateway's cluster-scoped Stage-1 to that service account only.
-- Both Tempo CRs keep `query.rbac` enabled as defense-in-depth behind the
+- Tempo Monolithic keeps `query.rbac` enabled as defense-in-depth behind the
   proxy: the gateway's direct Route (cluster administrators) still gets
-  attribute redaction.
+  attribute redaction. The TempoStack backend is untouched by this feature:
+  it deploys no traces Stage-1 and no proxy, and every consumer (including
+  Perses) keeps the direct gateway URL.
 
 Users query the proxy Route; cluster administrators keep the gateway Route.
-The proxy runs a single replica, matching the Thanos querier proxy lane; the
-Deployment's probes restart a wedged pod but a reschedule is a brief
-availability gap for user trace queries. Disabling traces removes the
-ClusterRole, ClusterRoleBinding and proxy via GC.
-Perses still queries the gateway directly with its own credentials; pointing
-the Tempo datasource at the proxy is future work.
+The Perses tempo datasource points at the proxy (the dedicated
+`TempoPersesQueryEndpoint` template value; `TempoQueryEndpoint` keeps the
+direct gateway URL for cluster-internal consumers such as Korrel8r): under
+Perses' delegated (Kubernetes) authorization the caller's token is forwarded
+to the upstream, so the proxy still authorizes per user and each dashboard
+viewer sees only their namespaces. The proxy runs a single replica, matching
+the Thanos querier proxy lane; the Deployment's probes restart a wedged pod
+but a reschedule is a brief availability gap for user trace queries.
+Disabling traces removes the ClusterRole, ClusterRoleBinding and proxy via
+GC.
+
+Ingest trust boundary: the collector's traces pipeline strips every
+client-supplied spelling of the identity AND trust attributes
+(`transform/sanitize_trace_identity`) BEFORE connection-based association
+(`k8sattributes/otlp`, the same chain as the metrics OTLP pipeline), and
+stamps the provenance marker `resource.odh_collector_attributed = true`
+AFTERWARDS (`transform/mark_trace_trust`), so the `k8s.namespace.name`
+that authorizes trace reads downstream — and the marker proving it came
+from the collector — never come from the pusher. Spans that cannot be
+attributed to a pod stay namespace-less and marker-less, invisible to
+project readers (fail closed). Restricted callers only ever see spans
+carrying BOTH an allowed namespace and the marker: pre-sanitizer traces
+(which lack the marker) are invisible to project users on upgrade, with no
+timestamp heuristics involved — until they expire through retention. The
+operator itself must hold the project Stage-1 permission
+(`get odh-observability.io/<tenant> named traces`) to create the aggregated
+ClusterRole without RBAC escalation; the Helm chart and the controller RBAC
+grant it alongside the gateway's own shape.
 
 ### OpenTelemetry Collector
 

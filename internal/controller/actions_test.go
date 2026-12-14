@@ -355,12 +355,12 @@ func TestDeployTracingStack_PVBackend_CRDsPresent(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(sources) != 6 {
-		t.Errorf("expected 6 sources (Instrumentation + TempoMonolithic + traces RBAC + query proxy + Route + NetworkPolicy), got %d", len(sources))
+	if len(sources) != 7 {
+		t.Errorf("expected 7 sources (Instrumentation + TempoMonolithic + traces RBAC + query proxy + service CA + Route + NetworkPolicy), got %d", len(sources))
 	}
 	for _, want := range []string{
 		InstrumentationTemplate, TempoMonolithicTemplate, TempoTracesRBACTemplate,
-		TempoQueryProxyTemplate, TempoRouteTemplate, TempoMonolithicNetworkPolicyTemplate,
+		TempoQueryProxyTemplate, TempoServiceCAConfigMapTemplate, TempoRouteTemplate, TempoMonolithicNetworkPolicyTemplate,
 	} {
 		found := false
 		for _, s := range sources {
@@ -397,12 +397,11 @@ func TestDeployTracingStack_S3Backend_CRDsPresent(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(sources) != 5 {
-		t.Errorf("expected 5 sources (Instrumentation + TempoStack + traces RBAC + query proxy + Route), got %d", len(sources))
+	if len(sources) != 4 {
+		t.Errorf("expected 4 sources (Instrumentation + TempoStack + service CA + Route), got %d", len(sources))
 	}
 	for _, want := range []string{
-		InstrumentationTemplate, TempoStackTemplate, TempoTracesRBACTemplate,
-		TempoQueryProxyTemplate, TempoRouteTemplate,
+		InstrumentationTemplate, TempoStackTemplate, TempoServiceCAConfigMapTemplate, TempoRouteTemplate,
 	} {
 		found := false
 		for _, s := range sources {
@@ -412,6 +411,15 @@ func TestDeployTracingStack_S3Backend_CRDsPresent(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("missing template %s", want)
+		}
+	}
+	// The per-user namespace isolation ships for Tempo Monolithic only:
+	// TempoStack must not deploy the traces Stage-1 or the query proxy.
+	for _, absent := range []string{TempoTracesRBACTemplate, TempoQueryProxyTemplate} {
+		for _, s := range sources {
+			if s.Path == absent {
+				t.Errorf("TempoStack must not render %s", absent)
+			}
 		}
 	}
 }

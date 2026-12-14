@@ -86,8 +86,10 @@ const (
 
 	tempoMonolithicGatewayServiceName = "tempo-data-science-tempomonolithic-gateway"
 	tempoMonolithicGatewayOTLPPort    = 4317
+	tempoMonolithicGatewayHTTPPort    = 8080
 	tempoStackGatewayServiceName      = "tempo-data-science-tempostack-gateway"
 	tempoStackGatewayOTLPPort         = 8090
+	tempoStackGatewayHTTPPort         = 8080
 
 	defaultKorrel8rCPURequest         = "50m"
 	defaultKorrel8rMemoryRequest      = "64Mi"
@@ -335,6 +337,7 @@ func addKorrel8rConfigChecksum(templateData map[string]any) error {
 		"Logs",
 		"ThanosQuerierEndpoint",
 		"TempoQueryEndpoint",
+		"TempoPersesQueryEndpoint",
 		"LokiQueryEndpoint",
 		"Korrel8rRequestTimeout",
 		"Korrel8rSessionTimeout",
@@ -815,6 +818,7 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 		templateData["TempoCAConfigMap"] = ""
 		templateData["TempoEndpoint"] = ""
 		templateData["TempoQueryEndpoint"] = ""
+		templateData["TempoPersesQueryEndpoint"] = ""
 		return nil
 	}
 
@@ -844,15 +848,25 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 		templateData["TempoGatewayService"] = tempoMonolithicGatewayServiceName
 		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
 			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayOTLPPort)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
-			tempoMonolithicGatewayServiceName, namespace, namespace)
+		// TempoQueryEndpoint keeps the direct gateway URL: Korrel8r runs with a
+		// cluster-accessible identity and its trace correlation must not gain or
+		// lose access through the user-facing proxy.
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:%d/api/traces/v1/%s/tempo",
+			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayHTTPPort, namespace)
+		// User-facing queries (Perses) go through the tempo query proxy, which
+		// enforces per-user namespace isolation.
+		templateData["TempoPersesQueryEndpoint"] = fmt.Sprintf("https://data-science-tempo-query-proxy.%s.svc.cluster.local:8443/api/traces/v1/%s/tempo",
+			namespace, namespace)
 		templateData["Size"] = traces.Storage.Size
 	case v1alpha1.StorageBackendS3, v1alpha1.StorageBackendGCS:
 		templateData["TempoGatewayService"] = tempoStackGatewayServiceName
 		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
 			tempoStackGatewayServiceName, namespace, tempoStackGatewayOTLPPort)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
-			tempoStackGatewayServiceName, namespace, namespace)
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:%d/api/traces/v1/%s/tempo",
+			tempoStackGatewayServiceName, namespace, tempoStackGatewayHTTPPort, namespace)
+		// TempoStack keeps the direct gateway URL for every consumer: the
+		// per-user namespace isolation ships for Tempo Monolithic only.
+		templateData["TempoPersesQueryEndpoint"] = templateData["TempoQueryEndpoint"]
 		templateData["Secret"] = traces.Storage.Secret
 	}
 

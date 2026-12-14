@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"reflect"
 	"regexp"
@@ -1915,6 +1916,34 @@ func TestPersesPrometheusDatasourceTemplateContracts(t *testing.T) {
 	}
 }
 
+func TestPersesTempoDatasourceTemplatePointsAtQueryProxy(t *testing.T) {
+	// The tempo datasource must use the dedicated Perses endpoint (the
+	// namespace-isolating tempo query proxy), while TempoQueryEndpoint keeps
+	// the direct gateway URL for cluster-internal consumers such as Korrel8r.
+	datasourceURL := fmt.Sprintf(
+		"https://data-science-tempo-query-proxy.%s.svc.cluster.local:8443/api/traces/v1/%s/tempo",
+		testMonitoringNamespace, testMonitoringNamespace)
+	gatewayURL := "https://tempo-data-science-tempomonolithic-gateway." +
+		testMonitoringNamespace + ".svc.cluster.local:8080/api/traces/v1/" + testMonitoringNamespace + "/tempo"
+
+	for _, apiVersion := range []string{"v1alpha1", "v1alpha2"} {
+		t.Run(apiVersion, func(t *testing.T) {
+			resources := renderObservabilityTemplate(t, PersesTempoDatasourceTemplate, map[string]any{
+				"Namespace":                testMonitoringNamespace,
+				"PersesAPIVersion":         apiVersion,
+				"TempoPersesQueryEndpoint": datasourceURL,
+				"TempoQueryEndpoint":       gatewayURL,
+			})
+			datasource := findRenderedResource(t, resources, "PersesDatasource", "tempo-datasource")
+			url, _, err := unstructured.NestedString(datasource.Object,
+				"spec", "config", "plugin", "spec", "proxy", "spec", "url")
+			if err != nil || url != datasourceURL {
+				t.Fatalf("tempo datasource url = %q (err %v), want the tempo query proxy URL %q", url, err, datasourceURL)
+			}
+		})
+	}
+}
+
 func TestDeployPersesPrometheusIntegrationSelectsDatasourceTemplates(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -2161,8 +2190,12 @@ func TestTempoTracesRBACTemplateContract(t *testing.T) {
 	resList, _, _ := unstructured.NestedStringSlice(rule, "resources")
 	resourceNames, _, _ := unstructured.NestedStringSlice(rule, "resourceNames")
 	verbs, _, _ := unstructured.NestedStringSlice(rule, "verbs")
-	if len(apiGroups) != 1 || apiGroups[0] != "tempo.grafana.com" {
-		t.Errorf("rule apiGroups = %v, want [tempo.grafana.com]", apiGroups)
+	// The project permission must NOT use the gateway's tempo.grafana.com
+	// group: aggregation lands in every existing ClusterRoleBinding of
+	// admin/edit/view, and a gateway-honored shape would give those subjects
+	// tenant-wide access at the gateway itself.
+	if len(apiGroups) != 1 || apiGroups[0] != "odh-observability.io" {
+		t.Errorf("rule apiGroups = %v, want [odh-observability.io]", apiGroups)
 	}
 	if len(resList) != 1 || resList[0] != "redhat-ods-monitoring" {
 		t.Errorf("rule resources = %v, want the tenant namespace as the SAR resource", resList)

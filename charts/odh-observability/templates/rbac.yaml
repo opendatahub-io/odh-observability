@@ -45,6 +45,15 @@ rules:
     resources: ["{{ include "odh-observability.monitoringNamespace" . }}"]
     resourceNames: ["traces"]
     verbs: ["create", "get"]
+  # Tempo traces project Stage-1 (operator must hold what it grants: creating
+  # the aggregated data-science-traces-view ClusterRole requires this exact
+  # permission, or the API server rejects it as escalation). The
+  # odh-observability.io group is a virtual permission evaluated only by the
+  # tempo query proxy, never by the Tempo gateway.
+  - apiGroups: ["odh-observability.io"]
+    resources: ["{{ include "odh-observability.monitoringNamespace" . }}"]
+    resourceNames: ["traces"]
+    verbs: ["get"]
   # OpenTelemetry
   - apiGroups: ["opentelemetry.io"]
     resources: ["opentelemetrycollectors", "instrumentations"]
