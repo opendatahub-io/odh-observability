@@ -62,7 +62,8 @@ spec:
 
         - alert: FederatedResourceScrapeTargetDown
           expr: |
-            absent(up{job="data-science-prometheus-resources"}) or up{job="data-science-prometheus-resources"} == 0
+            absent(up{job="data-science-prometheus-resources"})
+            or max by (job) (up{job="data-science-prometheus-resources"}) == 0
           for: 10m
           labels:
             severity: critical
@@ -73,9 +74,13 @@ spec:
 
         - alert: FederatedModelResourceDataMissing
           expr: |
-            # absent_over_time supplies the ten-minute persistence window;
-            # do not add a second for: clause or detection doubles.
-            (up{job="data-science-prometheus-resources"} == 1)
+            # absent_over_time supplies the ten-minute persistence window.
+            # The offset guard prevents a fresh install or collector recovery
+            # from alerting on an empty window before the target has been up
+            # for ten minutes.
+            (max by (job) (up{job="data-science-prometheus-resources"}) == 1)
+            and on(job)
+            (max by (job) (up{job="data-science-prometheus-resources"} offset 10m) == 1)
             and on()
             absent_over_time(kube_pod_start_time{odh_federation_source="model-resources"}[10m])
           labels:

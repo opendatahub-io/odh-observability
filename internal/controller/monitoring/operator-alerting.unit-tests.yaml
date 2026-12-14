@@ -186,7 +186,7 @@ tests:
 
   - interval: 1m
     input_series:
-      - series: 'up{job="data-science-prometheus-resources"}'
+      - series: 'up{instance="collector-0",job="data-science-prometheus-resources"}'
         values: "0x15"
     alert_rule_test:
       - eval_time: 12m
@@ -202,6 +202,26 @@ tests:
               triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
 
   # FederatedModelResourceDataMissing
+  - interval: 1m
+    input_series:
+      - series: 'up{job="data-science-prometheus-resources"}'
+        values: "1x15"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: FederatedModelResourceDataMissing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: FederatedModelResourceDataMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: FederatedModelResourceDataMissing
+              job: "data-science-prometheus-resources"
+              severity: warning
+            exp_annotations:
+              summary: "Federated model-resource data is stale or missing"
+              description: "The federation scrape target is up, but no kube_pod_start_time series carrying odh_federation_source=model-resources has arrived for more than 10 minutes. Check the source Prometheus, federation receiver, and source RBAC."
+              triage: "https://github.com/opendatahub-io/odh-observability/blob/main/docs/FEDERATED_DATA_DELIVERY.md#failure-signals"
+
   - interval: 1m
     input_series:
       - series: 'up{job="data-science-prometheus-resources"}'
