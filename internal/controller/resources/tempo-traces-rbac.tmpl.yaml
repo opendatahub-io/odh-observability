@@ -1,16 +1,19 @@
-# Project Stage-1 for traces: aggregate get tempo.grafana.com/<tenant> named
-# traces into OpenShift admin/edit/view. Unlike LokiStack, the Tempo gateway's
-# OpenShift-mode Stage-1 is a *cluster-scoped* SubjectAccessReview, so this
-# aggregation cannot open the gateway directly. It is the namespaced
-# permission that the data-science-tempo-query-proxy verifies per caller
-# (namespaced SelfSubjectAccessReview against the caller's projects) before
-# serving namespace-scoped trace queries. No ClusterRoleBinding is created
-# here.
+# Project Stage-1 for traces: aggregate get odh-observability.io/<tenant>
+# named traces into OpenShift admin/edit/view. This permission is deliberately
+# NOT the Tempo gateway's own SAR shape (tempo.grafana.com): RBAC aggregation
+# always also lands in every existing ClusterRoleBinding of admin/edit/view,
+# and a permission the gateway honors would hand those subjects unfiltered
+# tenant-wide access at the gateway. The odh-observability.io group is only
+# ever evaluated by the data-science-tempo-query-proxy, which resolves the
+# caller's projects with a namespaced SelfSubjectAccessReview against this
+# permission before serving namespace-scoped trace queries. No
+# ClusterRoleBinding is created here.
 #
 # Cluster-wide access stays on Auth's data-science-admingroupcluster-role and
-# cluster-admin. Tradeoff: aggregation also expands existing CRBs to
-# admin/edit/view (Kubernetes cannot scope aggregation to namespaced
-# RoleBindings).
+# cluster-admin, evaluated by the proxy with the gateway's own cluster-scoped
+# shape (get tempo.grafana.com/<tenant> named traces) so genuine cluster-wide
+# readers keep tenant-wide trace access through both the gateway and the
+# proxy.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -22,7 +25,7 @@ metadata:
     rbac.authorization.k8s.io/aggregate-to-view: "true"
 rules:
   - apiGroups:
-      - tempo.grafana.com
+      - odh-observability.io
     resources:
       - {{ .Namespace }}
     resourceNames:

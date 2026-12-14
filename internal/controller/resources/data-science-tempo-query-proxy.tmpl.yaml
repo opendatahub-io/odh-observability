@@ -192,6 +192,17 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+    # Perses proxies user trace queries through the tempo query proxy; under
+    # delegated (Kubernetes) authorization Perses forwards the caller's
+    # token, so the proxy still authorizes per user.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: data-science-perses
+              instance: data-science-perses
+      ports:
+        - protocol: TCP
+          port: 8443
 ---
 # User-facing trace queries. The gateway Route (data-science-tempo-route)
 # remains for cluster administrators and platform service accounts.

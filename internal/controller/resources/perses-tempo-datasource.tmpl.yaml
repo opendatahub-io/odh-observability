@@ -28,6 +28,8 @@ spec:
             # Secret references the Perses secret created by the operator from client.tls config.
             # This links the CA cert to the proxy, enabling TLS verification for the gateway.
             secret: tempo-datasource-secret
-            url: {{.TempoQueryEndpoint}}
+            # User-facing trace queries go through the tempo query proxy so
+            # each dashboard viewer is authorized against their own projects.
+            url: {{.TempoPersesQueryEndpoint}}
             headers:
               X-Scope-OrgID: {{.Namespace}}
