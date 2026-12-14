@@ -160,6 +160,12 @@ spec:
         # A LocalQueue can briefly expose both its old and new ClusterQueue
         # during recreation. Such an ambiguous mapping is discarded rather
         # than passed to a group_left join, which would fail rule evaluation.
+        # If both mapping metrics are absent, queue-name-only Pods remain
+        # unmapped: LocalQueue resource usage has no ClusterQueue label and
+        # cannot be used to infer one safely.
+        # The federation receiver normalizes the default Kueue ServiceMonitor
+        # shape before these rules run: its target namespace is replaced with
+        # exported_namespace for the trusted LocalQueue metric families.
         - record: accelerator_kueue_local_queue_cluster_queue
           expr: >-
             (
