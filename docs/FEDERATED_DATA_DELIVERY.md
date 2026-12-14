@@ -225,11 +225,12 @@ The operator PrometheusRule includes:
   Prometheus scrape leg.
 - **`FederatedModelResourceDataMissing`** — the resource target is up but no
   `kube_pod_start_time` sample carrying the federation marker has arrived for
-  10 minutes. The alert also requires the target to have been up 10 minutes,
-  preventing an empty range immediately after installation or collector
-  recovery from firing prematurely. Because the federation exporter expires
-  samples after 90 seconds, a stale source becomes absent rather than
-  remaining indefinitely fresh.
+  10 minutes. The target must also remain healthy throughout that ten-minute
+  window and have been up at the window start, preventing a down-then-recover
+  target or an empty range immediately after installation from firing
+  prematurely. Because the federation exporter expires samples after 90
+  seconds, a stale source becomes absent rather than remaining indefinitely
+  fresh.
 
 The missing-data alert is a signal for an installation expected to have
 workload pods. On an intentionally empty cluster, validate target health and

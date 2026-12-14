@@ -77,8 +77,11 @@ spec:
             # absent_over_time supplies the ten-minute persistence window.
             # The offset guard prevents a fresh install or collector recovery
             # from alerting on an empty window before the target has been up
-            # for ten minutes.
+            # for ten minutes. min_over_time prevents a down-then-recover
+            # target from satisfying the endpoint checks alone.
             (max by (job) (up{job="data-science-prometheus-resources"}) == 1)
+            and on(job)
+            (min by (job) (min_over_time(up{job="data-science-prometheus-resources"}[10m])) == 1)
             and on(job)
             (max by (job) (up{job="data-science-prometheus-resources"} offset 10m) == 1)
             and on()
