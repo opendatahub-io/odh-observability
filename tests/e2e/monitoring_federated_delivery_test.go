@@ -438,6 +438,10 @@ func validateWithdrawnNetworkFamilies(
 		// Raw cAdvisor network counters and the withdrawn tenant recording
 		// families must remain absent while the fixture is still running. A
 		// recording-rule-only filter would leave raw counters in storage.
+		// Do not add a positive source-counter expectation here: these families
+		// are intentionally fail-closed until source-side host_network reduction
+		// exists. The source-like inputs and filtering contract are covered by
+		// the deterministic federation fixtures.
 		fmt.Sprintf(`{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total",pod=%q,odh_federation_source="model-resources"}`, podName),
 		fmt.Sprintf(`{__name__=~"workload_pod_network_(receive|transmit)_(bytes|errors|drops)_per_second",pod=%q}`, podName),
 	} {
