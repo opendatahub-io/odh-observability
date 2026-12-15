@@ -225,6 +225,75 @@ func TestListTargetAllocatorSecretNamespacesDoesNotIncludeUnusedSystemNamespace(
 	}
 }
 
+func TestListTargetAllocatorSecretNamespacesExcludesTerminatingInferenceNamespaces(t *testing.T) {
+	s := newTestScheme(t)
+	registerCRDs(s, gvk.InferenceService, gvk.LLMInferenceService)
+
+	deletionTimestamp := metav1.Now()
+	applicationsNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "redhat-ods-applications",
+		Labels: map[string]string{
+			"openshift.io/cluster-monitoring": "true",
+			"olm.operatorgroup.uid/example":   "",
+		},
+	}}
+	monitoringNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name:   "redhat-ods-monitoring",
+		Labels: map[string]string{"openshift.io/cluster-monitoring": "true"},
+	}}
+	terminatingISVCNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name:              "terminating-isvc",
+		DeletionTimestamp: &deletionTimestamp,
+		Finalizers:        []string{"kubernetes"},
+	}}
+	terminatingLLMISVCNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name:              "terminating-llmisvc",
+		DeletionTimestamp: &deletionTimestamp,
+		Finalizers:        []string{"kubernetes"},
+	}}
+
+	isvc := &unstructured.Unstructured{}
+	isvc.SetGroupVersionKind(gvk.InferenceService)
+	isvc.SetName("model-a")
+	isvc.SetNamespace(terminatingISVCNamespace.Name)
+	llm := &unstructured.Unstructured{}
+	llm.SetGroupVersionKind(gvk.LLMInferenceService)
+	llm.SetName("model-b")
+	llm.SetNamespace(terminatingLLMISVCNamespace.Name)
+	activeSystemLLM := &unstructured.Unstructured{}
+	activeSystemLLM.SetGroupVersionKind(gvk.LLMInferenceService)
+	activeSystemLLM.SetName("model-c")
+	activeSystemLLM.SetNamespace(applicationsNamespace.Name)
+
+	// The fixture has retained inference resources but no namespace-scoped RBAC
+	// objects. They must not cause reconciliation to recreate RBAC in namespaces
+	// that are already terminating; active system namespaces remain eligible.
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		applicationsNamespace,
+		monitoringNamespace,
+		terminatingISVCNamespace,
+		terminatingLLMISVCNamespace,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}},
+		isvc,
+		llm,
+		activeSystemLLM,
+	).Build()
+
+	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, monitoringNamespace.Name)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"redhat-ods-applications", "redhat-ods-monitoring", "team-a"}
+	if len(namespaces) != len(want) {
+		t.Fatalf("expected namespaces %v, got %v", want, namespaces)
+	}
+	for i := range want {
+		if namespaces[i] != want[i] {
+			t.Errorf("namespace %d: want %q, got %q", i, want[i], namespaces[i])
+		}
+	}
+}
+
 func TestIsSystemNamespace(t *testing.T) {
 	tests := []struct {
 		name      string

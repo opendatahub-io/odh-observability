@@ -112,17 +112,27 @@ func discoverInferenceNamespaces(ctx context.Context, c client.Client) ([]string
 // TargetAllocator Secret access. The fallback keeps the monitoring namespace
 // covered even when a fake or eventually consistent API omits it from a list.
 func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([]string, error) {
+	namespaces, _, err := listNamespaceInventory(ctx, c, fallback)
+	return namespaces, err
+}
+
+// listNamespaceInventory returns the base namespace set and names of all active
+// namespaces. The active set is also used to ensure inference resources from a
+// terminating namespace do not re-add it to the TargetAllocator RBAC scope.
+func listNamespaceInventory(ctx context.Context, c client.Client, fallback string) ([]string, map[string]struct{}, error) {
 	namespaces := map[string]struct{}{}
+	activeNamespaces := map[string]struct{}{}
 	fallbackFound := false
 
 	list := &corev1.NamespaceList{}
 	if err := c.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("listing namespaces: %w", err)
+		return nil, nil, fmt.Errorf("listing namespaces: %w", err)
 	}
 	for _, namespace := range list.Items {
 		if namespace.Name == "" || namespace.DeletionTimestamp != nil {
 			continue
 		}
+		activeNamespaces[namespace.Name] = struct{}{}
 		if namespace.Name == fallback {
 			fallbackFound = true
 			namespaces[namespace.Name] = struct{}{}
@@ -141,7 +151,7 @@ func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([
 		result = append(result, namespace)
 	}
 	sort.Strings(result)
-	return result, nil
+	return result, activeNamespaces, nil
 }
 
 // listTargetAllocatorSecretNamespaces returns namespaces where the
@@ -152,7 +162,7 @@ func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([
 // grants get/list/watch on all Secrets in each included namespace, and is
 // removed again when the last inference service there is deleted.
 func listTargetAllocatorSecretNamespaces(ctx context.Context, c client.Client, fallback string) ([]string, error) {
-	namespaces, err := listAllNamespaces(ctx, c, fallback)
+	namespaces, activeNamespaces, err := listNamespaceInventory(ctx, c, fallback)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +177,9 @@ func listTargetAllocatorSecretNamespaces(ctx context.Context, c client.Client, f
 		return nil, fmt.Errorf("discovering inference namespaces for TargetAllocator Secret access: %w", err)
 	}
 	for _, namespace := range inferenceNamespaces {
-		seen[namespace] = struct{}{}
+		if _, active := activeNamespaces[namespace]; active {
+			seen[namespace] = struct{}{}
+		}
 	}
 
 	result := make([]string, 0, len(seen))
