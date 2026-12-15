@@ -35,9 +35,7 @@ Consumers must use the recorded families rather than depending on raw names.
 | --- | --- | --- | --- |
 | Pod placement | `workload_pod_node` | DS namespace proxy | **RHOAI-queryable** when `namespace`, `pod`, and `node` are present |
 | Eviction | `workload_pod_evicted` | DS namespace proxy | **RHOAI-queryable** for the active `Evicted` reason |
-| Network receive/transmit bytes | `workload_pod_network_{receive,transmit}_bytes_per_second` | DS namespace proxy | **RHOAI-queryable** when stable `namespace`, `pod`, and `interface` labels resolve to one verified pod generation |
-| Network receive/transmit errors | `workload_pod_network_{receive,transmit}_errors_per_second` | DS namespace proxy | **RHOAI-queryable** under the same label contract |
-| Network receive/transmit drops | `workload_pod_network_{receive,transmit}_drops_per_second` | DS namespace proxy | **RHOAI-queryable** under the same label contract |
+| Network receive/transmit bytes, errors, and drops | No tenant family is currently released | OpenShift admin/authorized platform lane | **Withheld** until the source can exclude HostNetwork pods before counters enter tenant storage |
 | Readiness, phase, restarts, and unschedulable state | Existing `workload_pod_*` and `workload_container_*` families | DS namespace proxy | **RHOAI-queryable** through workload-lifecycle rules |
 | Raw node pressure and conditions | `kube_node_status_condition` and node health families | OpenShift admin/authorized platform lane | **OpenShift-only**; never federated to tenant DS |
 | Raw node capacity/allocatable | `kube_node_status_capacity`, `kube_node_status_allocatable` | OpenShift admin/authorized platform lane | **OpenShift-only**; no cluster-wide tenant view |
@@ -85,67 +83,34 @@ and other unrelated pod metadata are not promoted.
   call it “no active eviction” only when a fresh pod phase/status observation
   is also available.
 
-### Network rate families
+### Network context withdrawal
 
-The six network families are normalized from monotonic counters:
+The six network rate families are intentionally not released by this build.
+cAdvisor network counters can be emitted for a HostNetwork pod with the pod's
+`namespace` and `pod` labels while the counter's `interface` labels identify
+node interfaces such as `ens5`, `br-ex`, or `ovs-system`. The counters do not
+carry the `kube_pod_info{host_network="true"}` fact needed to distinguish that
+case.
 
-| Family suffix | Source counter | Unit |
-| --- | --- | --- |
-| `receive_bytes_per_second` | `container_network_receive_bytes_total` | bytes/second |
-| `transmit_bytes_per_second` | `container_network_transmit_bytes_total` | bytes/second |
-| `receive_errors_per_second` | `container_network_receive_errors_total` | errors/second |
-| `transmit_errors_per_second` | `container_network_transmit_errors_total` | errors/second |
-| `receive_drops_per_second` | `container_network_receive_packets_dropped_total` | packets/second |
-| `transmit_drops_per_second` | `container_network_transmit_packets_dropped_total` | packets/second |
+The federation receiver therefore does not request any
+`container_network_*` family, and the tenant PrometheusRule does not publish
+`workload_pod_network_*` output. A recording-rule join would be too late:
+raw counters would already have entered tenant storage. Interface-name
+allowlists and UID-required heuristics are also not generic or safe across
+container runtimes.
 
-The full family names have the prefix
-`workload_pod_network_`. Each output series has `namespace`, `pod`, `interface`,
-and the verified pod-generation `uid`. The `interface` label is retained to
-prevent adding a source's aggregate series to its per-interface series. A
-workload total is:
+Network context may be restored only after a source-side reduction has been
+implemented and tested against both ordinary pods and HostNetwork pods. That
+reduction must use the source `host_network` fact, remove raw counters before
+tenant federation, preserve source timestamps, and define bounded staleness,
+generation, reset, and cardinality behavior. Until then, missing network
+families mean that network context is unavailable; they must not be
+interpreted as a measured zero.
 
-```promql
-sum by (namespace, pod) (
-  workload_pod_network_receive_bytes_per_second
-)
-```
-
-Rules use a five-minute `rate()` window and evaluate every 30 seconds. The
-rate is emitted only while the newest source sample is within 90 seconds of
-rule evaluation, the counter is associated with one current verified
-`kube_pod_info` generation, and the window contains no counter reset. When a
-runtime supplies a counter `uid`, it must match that verified generation. When
-the runtime omits `uid`, the rule calculates `rate()` on the raw counter and
-then joins the result by `namespace`/`pod`; it does not resample the counter
-through a subquery, so missed scrapes retain Prometheus's native rate
-extrapolation. The federation scrape honors upstream timestamps and the
-isolated federation exporter sends them to the tenant Prometheus. Therefore an
-old UID-less counter returned during the upstream five-minute lookback remains
-old for the 90-second freshness check instead of being refreshed and
-attributed to a replacement UID.
-
-The rule requires exactly one verified generation and node at every 30-second
-evaluation, with placement evidence fresh within 90 seconds. This tolerates
-scrape and evaluation skew while rejecting prolonged gaps and conflicting
-placement. The verified generation UID is added to the output. Counter rates
-also require at least two raw observations, so a single flat sample remains
-absent instead of being reported as a measured zero. This preserves generation
-identity without attributing an ambiguous pod-name reuse, while delaying
-recovery until a complete new-generation window is available. If source
-delivery stops, the 90-second guard, plus up to one 30-second rule-evaluation
-interval, suppresses the rate within roughly 120 seconds; collector expiry
-also removes the federated series after 90 seconds. A newly created, stopped,
-stale, reset, ambiguous-generation, or unsupported source can therefore
-produce no series. A fresh zero rate is a real “no observed errors/drops/traffic”
-value. Missing data remains unknown.
-
-The source contract requires stable `namespace`, `pod`, and `interface`
-labels. The counter `uid` label is optional for runtimes that do not expose
-it; the federation source must still provide `kube_pod_info` with a non-empty
-verified UID and node for the join. Container-runtime variants that use
-different identity labels are not normalized by guessing label names. Until a
-tested adapter exists, those variants are unavailable rather than
-tenant-visible under a misleading identity.
+This change prevents new ingestion; it does not erase samples already stored
+by an earlier configuration. Existing raw or recorded network series remain
+subject to the tenant Prometheus retention policy and may require the normal
+retention or storage-remediation procedure during rollout.
 
 ## Federated input allowlist
 
@@ -155,16 +120,18 @@ addition to the existing resource and lifecycle selectors:
 ```text
 {__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}
 {__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}
-{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}
 ```
 
-The selectors exclude node-only network samples and all node capacity,
-pressure, kubelet, and scheduler families. The platform-context job retains
-only `__name__`, `namespace`, `pod`, optional `uid`, `node`, `interface`,
-`reason`, and the trusted provenance marker; cAdvisor IDs, images, and scrape
-metadata are not stored in this lane. The resulting source is marked with
-`odh_federation_source="model-resources"` and is read only by the
-platform-context rules. Workload pipelines cannot opt into that marker.
+These selectors exclude all network samples, node-only network samples, and
+all node capacity, pressure, kubelet, and scheduler families. The
+platform-context job retains only `__name__`, `namespace`, `pod`, optional
+`uid`, `node`, `reason`, and the trusted provenance marker; cAdvisor IDs,
+images, interfaces, and scrape metadata are not stored in this lane. The
+resulting source is marked with `odh_federation_source="model-resources"` and
+is read only by the platform-context rules. Workload pipelines cannot opt
+into that marker. The deprecated `workload_pod_network_*` names remain
+reserved on the workload endpoint and are dropped rather than accepted as
+tenant metrics.
 
 ## Valid queries and lane boundaries
 
@@ -177,12 +144,6 @@ workload_pod_node{namespace="team-a",pod="model"}
 
 ```promql
 workload_pod_evicted{namespace="team-a",pod="model"}
-```
-
-```promql
-sum by (namespace, pod) (
-  workload_pod_network_transmit_errors_per_second{namespace="team-a"}
-)
 ```
 
 Do not join these DS results with `kube_node_status_condition`,
@@ -202,7 +163,7 @@ Consumers must preserve these outcomes:
 | Empty successful vector | No eligible series was returned; this is not automatically “healthy” |
 | Missing placement | Unscheduled, source unavailable, stale data, or pod generation mismatch |
 | Missing eviction | No active eviction was observed only when independent fresh pod status exists; otherwise unknown |
-| Missing network rate | Not enough samples, unsupported runtime labels, stopped/stale source, missing or unverified pod generation, or no eligible interface |
+| Missing network family | Network context is withheld until a source-side HostNetwork reduction is available; absence is not a measured zero |
 | Query error, partial response, unauthorized response | Availability/authorization failure, not a workload zero |
 
 Recording rules do not fabricate zeros for absent limits, owners, placement,
@@ -218,14 +179,14 @@ The namespace-linked design is approved for this implementation because:
 - the placement input is `kube_pod_info`, reduced to namespace, pod, UID, and
   node rather than broad pod metadata;
 - the receiver overwrites, and rules require, a trusted federation marker;
-- network outputs retain only namespace, pod, interface, and a verified
-  current-generation UID identity, whether the counter supplied that UID or
-  the rule attached it from the unique pod-info join;
+- raw network counters are not federated or stored in the tenant lane because
+  cAdvisor does not provide a generic HostNetwork discriminator on those
+  counters;
 - no raw node-only, cluster-capacity, kubelet, scheduler, or other-tenant
   series is federated;
 - no cluster-wide aggregation is published through the namespace proxy;
-- network output cardinality is bounded by pods, interfaces, and verified UIDs,
-  and the source allowlist contains only six counter families;
+- no network output cardinality is admitted until a source-side reduction
+  bounds it by verified workload identity and interfaces;
 - source labels are reduced before platform-context samples enter the tenant
   store;
 - source disappearance and counter resets resolve to no rate, never an

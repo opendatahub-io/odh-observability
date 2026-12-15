@@ -76,8 +76,8 @@ func TestPromtoolPlatformContextFederationSelectors(t *testing.T) {
 		t.Fatal("workload platform-context federation scrape job must be present")
 	}
 	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(matchers) != 3 {
-		t.Fatalf("expected three platform-context federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
+	if err != nil || !found || len(matchers) != 2 {
+		t.Fatalf("expected two platform-context federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
 	}
 	matcherWithPrefix := func(prefix string) string {
 		for _, matcher := range matchers {
@@ -95,7 +95,6 @@ func TestPromtoolPlatformContextFederationSelectors(t *testing.T) {
 	replacer := strings.NewReplacer(
 		"@@POD_NODE_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_info`),
 		"@@POD_EVICTED_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_status_reason`),
-		"@@NETWORK_MATCHER@@", matcherWithPrefix(`{__name__=~"container_network_`),
 	)
 	path := filepath.Join(t.TempDir(), "test.yaml")
 	if err := os.WriteFile(path, []byte(replacer.Replace(string(testData))), 0o600); err != nil { // #nosec G703 -- path is under t.TempDir.
