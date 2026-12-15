@@ -430,9 +430,9 @@ The target must satisfy all of the following:
 - Use `cluster-prometheus-datasource` or
   `data-science-cluster-prometheus-datasource` only in explicitly admin-scoped
   panels with the corresponding RBAC and dashboard visibility controls.
-- Preserve caller-token authorization through the Data Science proxy and
-  require the `data-science-metrics-view` permission for namespace-scoped
-  queries.
+- Preserve caller-token authorization through the Data Science proxy. The proxy
+  must enforce `get` access to `metrics.k8s.io/pods` in the requested namespace
+  for namespace-scoped queries.
 - Do not embed bearer tokens, datasource credentials, or cluster credentials
   in dashboard manifests.
 - Limit Authorino discovery permissions to the required read-only resources;
@@ -464,30 +464,32 @@ users:
    namespace and run `promtool test rules`. Verify that
    `rhcl-operator` is not filtered out and that alert thresholds and `for`
    durations remain unchanged.
-6. **Scrape reachability:** query the RHOBS Data Science Monitoring instance
-   and verify `auth_server_*` series from the resolved Authorino namespace,
-   with exactly one active `/server-metrics` target.
-7. **Datasource compatibility:** update the dashboard to the RHOBS Data
+6. **Datasource compatibility:** update the dashboard to the RHOBS Data
    Science Monitoring datasource and verify every query, including required
    namespace scoping and federated joins.
-8. **Tenant isolation:** verify namespace-scoped queries require the
+7. **Tenant isolation:** verify namespace-scoped queries require the
    namespace variable and that non-admin users cannot use cluster-wide
    datasources.
-9. **Cluster data boundary:** verify every cluster-Prometheus panel is
+8. **Cluster data boundary:** verify every cluster-Prometheus panel is
    independent. Any joined cluster data must be federated or recorded into
    RHOBS before use.
-10. **Dashboard lifecycle:** verify create, update, delete, requeue after CRD
+9. **Dashboard lifecycle:** verify create, update, delete, requeue after CRD
    installation, controller restart, upgrade, and Perses API-version handling.
-11. **Pre-cutover writer shutdown:** disable the MaaS installer/controller
-    writers for the migrated resources and verify they cannot recreate them.
-12. **Cutover without duplicate data:** delete the old UWM
-    objects
-    (`authorino-server-metrics`,
-    `authorino-maas-metadata-evaluator-high-failure-rate`, and
-    `authorino-maas-authentication-alerts`), apply the RHOBS resources
-    immediately, and verify there is one active scrape, one active rule
-    definition, and no duplicate alerts or recording series. A short
-    controlled scrape gap is preferable to simultaneous production writers.
+10. **Pre-cutover writer shutdown:** disable the MaaS installer/controller
+     writers for the migrated resources and verify they cannot recreate them.
+11. **Cutover without duplicate data:** delete the old UWM
+     objects
+     (`authorino-server-metrics`,
+     `authorino-maas-metadata-evaluator-high-failure-rate`, and
+     `authorino-maas-authentication-alerts`), apply the RHOBS resources
+     immediately, and verify there is one active scrape, one active rule
+     definition, and no duplicate alerts or recording series. A short
+     controlled scrape gap is preferable to simultaneous production writers.
+12. **Post-cutover scrape reachability:** only after the UWM writers have been
+    shut down and the RHOBS resources are active, query the RHOBS Data Science
+    Monitoring instance and verify `auth_server_*` series from the resolved
+    Authorino namespace, with exactly one active `/server-metrics` target. This
+    production check must not run while both monitoring paths are active.
 13. **Dashboard cutover:** apply the Perses dashboard, verify its queries and
     datasource authorization, then remove or disable only the legacy Grafana
     auth panels. Do not delete the complete platform-admin dashboard if other
