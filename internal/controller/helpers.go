@@ -144,6 +144,40 @@ func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([
 	return result, nil
 }
 
+// listTargetAllocatorSecretNamespaces returns namespaces where the
+// TargetAllocator receives its namespace-scoped Secret Role. Inference
+// services can run in a namespace classified as system (for example, the
+// configured RHOAI applications namespace), so include namespaces that
+// currently contain a KServe InferenceService or LLMInferenceService. The Role
+// grants get/list/watch on all Secrets in each included namespace, and is
+// removed again when the last inference service there is deleted.
+func listTargetAllocatorSecretNamespaces(ctx context.Context, c client.Client, fallback string) ([]string, error) {
+	namespaces, err := listAllNamespaces(ctx, c, fallback)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{}, len(namespaces))
+	for _, namespace := range namespaces {
+		seen[namespace] = struct{}{}
+	}
+
+	inferenceNamespaces, err := discoverInferenceNamespaces(ctx, c)
+	if err != nil {
+		return nil, fmt.Errorf("discovering inference namespaces for TargetAllocator Secret access: %w", err)
+	}
+	for _, namespace := range inferenceNamespaces {
+		seen[namespace] = struct{}{}
+	}
+
+	result := make([]string, 0, len(seen))
+	for namespace := range seen {
+		result = append(result, namespace)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
 // isSystemNamespace identifies namespaces that must not receive the
 // TargetAllocator's per-namespace Secret read Role. Kubernetes does not have a
 // portable system-namespace marker, so account for the built-in namespaces and

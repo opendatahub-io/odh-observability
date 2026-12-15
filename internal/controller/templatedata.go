@@ -195,9 +195,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	}
 
 	if metrics := monitoring.Spec.Metrics; metrics != nil {
-		secretNamespaces, err := listAllNamespaces(ctx, c, monitoringNamespace)
+		secretNamespaces, err := listTargetAllocatorSecretNamespaces(ctx, c, monitoringNamespace)
 		if err != nil {
-			return nil, fmt.Errorf("listing namespaces for TargetAllocator Secret access: %w", err)
+			return nil, fmt.Errorf("resolving namespaces for TargetAllocator Secret access: %w", err)
 		}
 		templateData["TargetAllocatorSecretNamespaces"] = secretNamespaces
 
