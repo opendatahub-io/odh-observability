@@ -27,6 +27,7 @@ import (
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -1359,6 +1360,67 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	}
 	if data["LokiTenant"] != "application" {
 		t.Errorf("unexpected Loki tenant: %v", data["LokiTenant"])
+	}
+}
+
+func TestBuildTemplateDataReusesInferenceNamespaceDiscovery(t *testing.T) {
+	s := newTestScheme(t)
+	registerCRDs(s, gvk.InferenceService, gvk.LLMInferenceService)
+
+	inferenceNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "redhat-ods-applications",
+		Labels: map[string]string{
+			"openshift.io/cluster-monitoring": "true",
+		},
+	}}
+	llm := &unstructured.Unstructured{}
+	llm.SetGroupVersionKind(gvk.LLMInferenceService)
+	llm.SetName("model-a")
+	llm.SetNamespace(inferenceNamespace.Name)
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+	m.Spec.Logs = &v1alpha1.Logs{}
+
+	inferenceServiceListGVK := gvk.InferenceService
+	inferenceServiceListGVK.Kind += "List"
+	llmInferenceServiceListGVK := gvk.LLMInferenceService
+	llmInferenceServiceListGVK.Kind += "List"
+	inferenceListCalls := map[schema.GroupVersionKind]int{}
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		inferenceNamespace,
+		llm,
+		kubernetesAPIServerEndpointSlice(),
+	).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			listGVK := list.GetObjectKind().GroupVersionKind()
+			if listGVK == inferenceServiceListGVK || listGVK == llmInferenceServiceListGVK {
+				inferenceListCalls[listGVK]++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+
+	data, err := buildTemplateData(context.Background(), cli, m, "")
+	if err != nil {
+		t.Fatalf("build template data: %v", err)
+	}
+
+	if inferenceListCalls[inferenceServiceListGVK] != 1 || inferenceListCalls[llmInferenceServiceListGVK] != 1 {
+		t.Errorf("expected one discovery list per inference resource kind, got %v", inferenceListCalls)
+	}
+
+	logNamespaces, ok := data["InferenceNamespaces"].([]string)
+	if !ok || len(logNamespaces) != 1 || logNamespaces[0] != inferenceNamespace.Name {
+		t.Errorf("log inference namespaces: want [%s], got %v", inferenceNamespace.Name, data["InferenceNamespaces"])
+	}
+
+	secretNamespaces, ok := data["TargetAllocatorSecretNamespaces"].([]string)
+	if !ok {
+		t.Fatalf("TargetAllocatorSecretNamespaces has unexpected type %T", data["TargetAllocatorSecretNamespaces"])
+	}
+	if !assert.Contains(t, secretNamespaces, inferenceNamespace.Name) {
+		t.Errorf("TargetAllocator secret namespaces %v do not include the discovered inference namespace", secretNamespaces)
 	}
 }
 

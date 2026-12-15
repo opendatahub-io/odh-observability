@@ -128,7 +128,7 @@ func TestDiscoverInferenceNamespaces_NoCRs(t *testing.T) {
 	}
 }
 
-func TestListAllNamespacesIncludesFallbackAndSorts(t *testing.T) {
+func TestListNamespaceInventoryIncludesFallbackAndSorts(t *testing.T) {
 	s := newTestScheme(t)
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-b"}},
@@ -139,7 +139,7 @@ func TestListAllNamespacesIncludesFallbackAndSorts(t *testing.T) {
 		}},
 	).Build()
 
-	namespaces, err := listAllNamespaces(context.Background(), cli, "redhat-ods-monitoring")
+	namespaces, _, err := listNamespaceInventory(context.Background(), cli, "redhat-ods-monitoring")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -181,7 +181,11 @@ func TestListTargetAllocatorSecretNamespacesIncludesInferenceNamespace(t *testin
 		llm,
 	).Build()
 
-	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, monitoringNamespace.Name)
+	inferenceNamespaces, err := discoverInferenceNamespaces(context.Background(), cli)
+	if err != nil {
+		t.Fatalf("discover inference namespaces: %v", err)
+	}
+	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, monitoringNamespace.Name, inferenceNamespaces)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -210,7 +214,7 @@ func TestListTargetAllocatorSecretNamespacesDoesNotIncludeUnusedSystemNamespace(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}},
 	).Build()
 
-	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, "redhat-ods-monitoring")
+	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, "redhat-ods-monitoring", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -279,7 +283,11 @@ func TestListTargetAllocatorSecretNamespacesExcludesTerminatingInferenceNamespac
 		activeSystemLLM,
 	).Build()
 
-	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, monitoringNamespace.Name)
+	inferenceNamespaces, err := discoverInferenceNamespaces(context.Background(), cli)
+	if err != nil {
+		t.Fatalf("discover inference namespaces: %v", err)
+	}
+	namespaces, err := listTargetAllocatorSecretNamespaces(context.Background(), cli, monitoringNamespace.Name, inferenceNamespaces)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -361,7 +369,7 @@ func TestIsSystemNamespace(t *testing.T) {
 	}
 }
 
-func TestListAllNamespacesFiltersSystemAndTerminatingNamespaces(t *testing.T) {
+func TestListNamespaceInventoryFiltersSystemAndTerminatingNamespaces(t *testing.T) {
 	s := newTestScheme(t)
 	deletionTimestamp := metav1.Now()
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
@@ -379,7 +387,7 @@ func TestListAllNamespacesFiltersSystemAndTerminatingNamespaces(t *testing.T) {
 		}},
 	).Build()
 
-	namespaces, err := listAllNamespaces(context.Background(), cli, "redhat-ods-monitoring")
+	namespaces, _, err := listNamespaceInventory(context.Background(), cli, "redhat-ods-monitoring")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

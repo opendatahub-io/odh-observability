@@ -108,14 +108,6 @@ func discoverInferenceNamespaces(ctx context.Context, c client.Client) ([]string
 	return namespaces, nil
 }
 
-// listAllNamespaces returns the sorted namespace set used to scope
-// TargetAllocator Secret access. The fallback keeps the monitoring namespace
-// covered even when a fake or eventually consistent API omits it from a list.
-func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([]string, error) {
-	namespaces, _, err := listNamespaceInventory(ctx, c, fallback)
-	return namespaces, err
-}
-
 // listNamespaceInventory returns the base namespace set and names of all active
 // namespaces. The active set is also used to ensure inference resources from a
 // terminating namespace do not re-add it to the TargetAllocator RBAC scope.
@@ -160,8 +152,15 @@ func listNamespaceInventory(ctx context.Context, c client.Client, fallback strin
 // configured RHOAI applications namespace), so include namespaces that
 // currently contain a KServe InferenceService or LLMInferenceService. The Role
 // grants get/list/watch on all Secrets in each included namespace, and is
-// removed again when the last inference service there is deleted.
-func listTargetAllocatorSecretNamespaces(ctx context.Context, c client.Client, fallback string) ([]string, error) {
+// removed again when the last inference service there is deleted. The
+// discovered inference namespaces are supplied by the caller so other rendered
+// resources can reuse the same discovery result.
+func listTargetAllocatorSecretNamespaces(
+	ctx context.Context,
+	c client.Client,
+	fallback string,
+	discoveredInferenceNamespaces []string,
+) ([]string, error) {
 	namespaces, activeNamespaces, err := listNamespaceInventory(ctx, c, fallback)
 	if err != nil {
 		return nil, err
@@ -172,11 +171,7 @@ func listTargetAllocatorSecretNamespaces(ctx context.Context, c client.Client, f
 		seen[namespace] = struct{}{}
 	}
 
-	inferenceNamespaces, err := discoverInferenceNamespaces(ctx, c)
-	if err != nil {
-		return nil, fmt.Errorf("discovering inference namespaces for TargetAllocator Secret access: %w", err)
-	}
-	for _, namespace := range inferenceNamespaces {
+	for _, namespace := range discoveredInferenceNamespaces {
 		if _, active := activeNamespaces[namespace]; active {
 			seen[namespace] = struct{}{}
 		}
