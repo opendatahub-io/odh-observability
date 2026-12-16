@@ -52,25 +52,30 @@ jobs:
             exit 1
           fi
 
-          if ! jq -e --arg event_type "${EVENT_TYPE}" '
+          if ! jq -s -e --arg event_type "${EVENT_TYPE}" '
             def valid_target:
               type == "object"
               and (.number | type == "number" and floor == . and . > 0)
               and (.html_url | type == "string" and length > 0);
 
-            type == "object"
-            and (
-              if $event_type == "issues" or $event_type == "schedule" then
-                (.issue | valid_target)
-              elif $event_type == "issue_comment" then
-                (.issue | valid_target)
-                and ((.pull_request == null) or (.pull_request | valid_target))
-              elif $event_type == "pull_request" or $event_type == "pull_request_review" then
-                (.pull_request | valid_target)
-              else
-                false
-              end
-            )
+            if length != 1 then
+              false
+            else
+              .[0] as $payload
+              | ($payload | type == "object")
+              and (
+                if $event_type == "issues" or $event_type == "schedule" then
+                  ($payload.issue | valid_target)
+                elif $event_type == "issue_comment" then
+                  ($payload.issue | valid_target)
+                  and (($payload.pull_request == null) or ($payload.pull_request | valid_target))
+                elif $event_type == "pull_request" or $event_type == "pull_request_review" then
+                  ($payload.pull_request | valid_target)
+                else
+                  false
+                end
+              )
+            end
           ' <<<"${EVENT_PAYLOAD}" >/dev/null; then
             echo "::error::event_payload is not a supported event payload"
             exit 1

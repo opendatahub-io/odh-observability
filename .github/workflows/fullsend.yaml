@@ -69,9 +69,10 @@ jobs:
     permissions:
       actions: write
       id-token: write
-      # The repository has all Fullsend agents disabled. Keep the caller
-      # token read-only until the upstream code job no longer requests write.
-      contents: read
+      # The pinned v0.59.0 reusable workflow requests contents: write for its
+      # code and fix jobs. GitHub validates that requirement before evaluating
+      # skipped jobs; see fullsend-ai/fullsend#9895 for role-aware permissions.
+      contents: write
       issues: write
       packages: read
       pull-requests: write
