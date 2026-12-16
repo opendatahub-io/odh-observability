@@ -69,7 +69,9 @@ jobs:
     permissions:
       actions: write
       id-token: write
-      contents: write
+      # The repository has all Fullsend agents disabled. Keep the caller
+      # token read-only until the upstream code job no longer requests write.
+      contents: read
       issues: write
       packages: read
       pull-requests: write

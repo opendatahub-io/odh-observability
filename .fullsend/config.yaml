@@ -22,4 +22,7 @@ trace_context:
     signing_key:
         secret: FULLSEND_TRACE_SIGNING_KEY
     verification_keys:
+        # Security exception: this is a public Fullsend trace verification
+        # key, not a credential. The private signing key is supplied through
+        # FULLSEND_TRACE_SIGNING_KEY.
         active: 99NP67mmaIfkzj0BS5B4uGXF2u7zKDdD9nhz79yT44A=
