@@ -105,6 +105,7 @@ disabled or has no data; absence is not converted to zero.
 ```text
 accelerator_dcgm_scrape_availability
 accelerator_dcgm_scrape_up
+accelerator_gpu_clock_event_observations
 accelerator_gpu_clock_throttle_reason
 accelerator_gpu_clock_throttle_reasons
 accelerator_gpu_ecc_dbe_errors_per_second
