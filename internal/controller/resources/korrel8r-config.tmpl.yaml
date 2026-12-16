@@ -116,8 +116,13 @@ data:
     stores:
       - domain: k8s
 {{- if .MetricsStorage}}
+      # Both URLs target the namespace-gated proxy: queries carrying a
+      # "?namespace=NS" suffix are authorized for NS, and queries without one
+      # are refused, so there is no cluster-wide metric path.
       - domain: metric
-        metric: {{.ThanosQuerierEndpoint}}
+        metric: {{.ThanosQuerierProxyEndpoint}}
+        namespaced: {{.ThanosQuerierProxyEndpoint}}
+        certificateAuthority: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
 {{- end}}
 {{- if .TempoStorage}}
       - domain: trace
@@ -152,5 +157,5 @@ data:
           domain: metric
         result:
           query: |-
-            metric:metric:{namespace="{{ "{{" }}.metadata.namespace{{ "}}" }}",pod="{{ "{{" }}.metadata.name{{ "}}" }}"}
+            metric:metric:{namespace="{{ "{{" }}.metadata.namespace{{ "}}" }}",pod="{{ "{{" }}.metadata.name{{ "}}" }}"}?namespace={{ "{{" }}.metadata.namespace{{ "}}" }}
 {{- end}}

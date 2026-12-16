@@ -1227,7 +1227,7 @@ func TestGetPersesImage_Override(t *testing.T) {
 
 func TestGetKorrel8rImage_Default(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_KORREL8R_IMAGE", "")
-	if got := getKorrel8rImage(); got != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a" {
+	if got := getKorrel8rImage(); got != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3" {
 		t.Errorf("unexpected default Korrel8r image: %q", got)
 	}
 }
@@ -1345,7 +1345,7 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	if data["Logs"] != true {
 		t.Error("Logs: want true")
 	}
-	if data["Korrel8rImage"] != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a" {
+	if data["Korrel8rImage"] != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3" {
 		t.Errorf("unexpected Korrel8r image: %v", data["Korrel8rImage"])
 	}
 	if data["Korrel8rRequestTimeout"] != "30s" || data["Korrel8rSessionTimeout"] != "5m" {
@@ -1354,8 +1354,8 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	if data["Korrel8rMemoryLimit"] != "512Mi" {
 		t.Errorf("Korrel8r memory limit: want 512Mi, got %v", data["Korrel8rMemoryLimit"])
 	}
-	if data["ThanosQuerierEndpoint"] != "http://thanos-querier-data-science-thanos-querier.test-ns.svc.cluster.local:10902" {
-		t.Errorf("unexpected Thanos endpoint: %v", data["ThanosQuerierEndpoint"])
+	if data["ThanosQuerierProxyEndpoint"] != "https://data-science-thanos-querier-proxy.test-ns.svc:8443" {
+		t.Errorf("unexpected Thanos proxy endpoint: %v", data["ThanosQuerierProxyEndpoint"])
 	}
 	if data["LokiTenant"] != "application" {
 		t.Errorf("unexpected Loki tenant: %v", data["LokiTenant"])

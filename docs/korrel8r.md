@@ -11,11 +11,16 @@ and limits of `200m` CPU and `512Mi` memory. The operator includes the stock
 Korrel8r rules and pins the stores to RHOAI backends:
 
 The default container is the Korrel8r image from Cluster Observability Operator
-1.5.3. This build supports traversal-wide object and query limits and cancels
-searches under memory pressure. Releases can override the image through
-`RELATED_IMAGE_KORREL8R_IMAGE`; an override must support these tuning settings.
+1.5.6 (Korrel8r 0.13.x). This build supports traversal-wide object and query
+limits, cancels searches under memory pressure, and supports the namespaced
+metric URL and `?namespace=` query suffix. Releases can override the image
+through `RELATED_IMAGE_KORREL8R_IMAGE`; an override must be Korrel8r 0.13.0 or
+later.
 
-- metrics: the RHOAI `ThanosQuerier` on port `10902`;
+- metrics: the namespace-gated `data-science-thanos-querier-proxy` on port
+  `8443`, for both the main and namespaced metric URLs. The caller's token is
+  forwarded and authorized for the `?namespace=` value; queries without that
+  suffix are refused, and Korrel8r cannot reach the Querier's `10902` port;
 - traces: the RHOAI Tempo gateway and the monitoring-namespace tenant;
 - logs: the RHOAI LokiStack `application` tenant, which is the RHOAI
   inference-log tenant in OpenShift logging mode. When that store is

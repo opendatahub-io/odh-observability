@@ -20,16 +20,11 @@ spec:
             matchLabels:
               app.kubernetes.io/name: prometheus
               app.kubernetes.io/instance: data-science-monitoringstack
-        # Perses must not reach :10902 directly — force queries through
-        # data-science-thanos-querier-proxy:8443 (namespace gate lives there).
+        # Perses and Korrel8r must not reach :10902 directly — force queries
+        # through data-science-thanos-querier-proxy:8443 (namespace gate lives there).
         - podSelector:
             matchLabels:
               app: data-science-thanos-querier-proxy
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: korrel8r
-              app.kubernetes.io/component: correlation
-              app.kubernetes.io/part-of: monitoring
       ports:
         - protocol: TCP
           port: 10902
