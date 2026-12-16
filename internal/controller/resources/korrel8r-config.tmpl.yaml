@@ -74,7 +74,7 @@ data:
             {{"{{"}}- $name := index . "name" {{"}}"}}
             {{"{{"}}- $kind := index . "kind" {{"}}"}}
             {{"{{"}}- $group := index . "group" {{"}}"}}
-            {{"{{"}}- if and $name (eq $kind "InferencePool") (eq $group "inference.networking.x-k8s.io") {{"}}"}}
+            {{"{{"}}- if and $name (eq $kind "InferencePool") (or (eq $group "inference.networking.k8s.io") (eq $group "inference.networking.x-k8s.io")) {{"}}"}}
             {{"{{"}}- $namespace := index . "namespace" {{"}}"}}
             k8s:InferencePool.v1.inference.networking.k8s.io:{"namespace":"{{"{{"}}if $namespace{{"}}"}}{{"{{"}}$namespace{{"}}"}}{{"{{"}}else{{"}}"}}{{"{{"}}$routeNamespace{{"}}"}}{{"{{"}}end{{"}}"}}","name":"{{"{{"}}$name{{"}}"}}"}
             {{"{{"}}- end {{"}}"}}

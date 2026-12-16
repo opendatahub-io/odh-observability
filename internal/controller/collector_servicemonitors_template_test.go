@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -43,8 +44,8 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 		{sourceLabels: []string{"k8s_namespace_name"}, targetLabel: "namespace"},
 		{sourceLabels: []string{"k8s_pod_name"}, targetLabel: "pod"},
 	}
-	if len(relabels) != len(want)+4 {
-		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+4, len(relabels))
+	if len(relabels) != len(want)+10 {
+		t.Fatalf("expected %d metricRelabelings, got %d", len(want)+10, len(relabels))
 	}
 	dropRule, ok := relabels[0].(map[string]any)
 	if !ok || dropRule["action"] != "drop" || dropRule["regex"] != "model-resources" || !containsString(dropRule["sourceLabels"], "odh_federation_source") {
@@ -73,12 +74,17 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 			t.Errorf("metricRelabelings[%d].action = %v, want unset or %q", i+2, action, "replace")
 		}
 	}
+	clearPod, ok := relabels[4].(map[string]any)
+	if !ok || clearPod["targetLabel"] != "pod" || clearPod["regex"] != "verified" || clearPod["replacement"] != "" ||
+		!containsString(clearPod["sourceLabels"], "odh_dcgm_source") {
+		t.Fatalf("verified DCGM samples must clear the collector pod before workload promotion: %v", relabels[4])
+	}
 	for i, target := range []string{"namespace", "pod"} {
-		rule, ok := relabels[i+4].(map[string]any)
+		rule, ok := relabels[i+5].(map[string]any)
 		if !ok || rule["targetLabel"] != target || rule["regex"] != `verified;([^;]+);([^;]+)` || rule["replacement"] != []string{"$1", "$2"}[i] ||
 			!containsString(rule["sourceLabels"], "odh_dcgm_source") || !containsString(rule["sourceLabels"], "odh_dcgm_workload_namespace") ||
 			!containsString(rule["sourceLabels"], "odh_dcgm_workload_pod") {
-			t.Errorf("trusted DCGM identity promotion rule %d is invalid: %v", i, relabels[i+4])
+			t.Errorf("trusted DCGM identity promotion rule %d is invalid: %v", i, relabels[i+5])
 		}
 	}
 
@@ -89,6 +95,9 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 	}
 	if honorLabels, found, err := unstructured.NestedBool(resourceEndpoint, "honorLabels"); err != nil || !found || !honorLabels {
 		t.Errorf("resource endpoint must honor trusted federated labels: found=%t value=%t error=%v", found, honorLabels, err)
+	}
+	if trackStaleness, found, err := unstructured.NestedBool(resourceEndpoint, "trackTimestampsStaleness"); err != nil || !found || !trackStaleness {
+		t.Errorf("resource endpoint must track staleness for explicit federated timestamps: found=%t value=%t error=%v", found, trackStaleness, err)
 	}
 	resourceRelabels, found, err := unstructured.NestedSlice(resourceEndpoint, "metricRelabelings")
 	if err != nil || !found || len(resourceRelabels) != 1 {
@@ -196,9 +205,10 @@ func singleEndpoint(t *testing.T, sm unstructured.Unstructured) map[string]any {
 }
 
 // assertReservedNameDrop verifies the __name__ drop regex lists exactly the
-// record names emitted by the accelerator recording-rule templates: both
-// deploy into the Prometheus this ServiceMonitor feeds, so a workload-seeded
-// series carrying any of those names would be summed alongside rule output.
+// active record names and withdrawn platform-context names. Active names
+// deploy into the Prometheus this ServiceMonitor feeds, while withdrawn names
+// remain reserved so workloads cannot forge deprecated tenant families or
+// collide with recording rules during rollout.
 // Set equality in both directions keeps the drop honest: a missing name
 // silently reopens the reserved-name hole, an extra name silently drops
 // unrelated workload metrics.
@@ -212,19 +222,19 @@ func assertReservedNameDrop(t *testing.T, regex any) {
 	want := reservedRecordingRuleNames(t)
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
-		t.Fatalf("reserved-name drop must list exactly the recording-rule record names:\ngot:  %v\nwant: %v", got, want)
+		t.Fatalf("reserved-name drop must list exactly the active and withdrawn names:\ngot:  %v\nwant: %v", got, want)
 	}
 }
 
-// reservedRecordingRuleNames extracts every record name from the accelerator
-// recording-rule templates, sorted. The raw template text is scanned (not
-// the rendered resources) so names inside template conditionals are covered
-// as well.
+// reservedRecordingRuleNames extracts every active record name from the
+// recording-rule templates and adds withdrawn platform-context names. The raw
+// template text is scanned (not the rendered resources) so names inside
+// template conditionals are covered as well.
 func reservedRecordingRuleNames(t *testing.T) []string {
 	t.Helper()
 	recordRE := regexp.MustCompile(`(?m)^\s*- record:\s*(\S+)`)
 	var names []string
-	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate} {
+	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate, WorkloadPlatformContextRulesTemplate} {
 		templateBytes, err := resourcesFS.ReadFile(path)
 		if err != nil {
 			t.Fatalf("reading %s: %v", path, err)
@@ -233,6 +243,59 @@ func reservedRecordingRuleNames(t *testing.T) []string {
 			names = append(names, match[1])
 		}
 	}
+	names = append(names,
+		"workload_pod_network_receive_bytes_per_second",
+		"workload_pod_network_receive_drops_per_second",
+		"workload_pod_network_receive_errors_per_second",
+		"workload_pod_network_transmit_bytes_per_second",
+		"workload_pod_network_transmit_drops_per_second",
+		"workload_pod_network_transmit_errors_per_second",
+	)
 	slices.Sort(names)
+	names = slices.Compact(names)
 	return names
+}
+
+// Counter type suffix translation must not leave the canonical ECC rules empty.
+// Other metrics retain their names and the collector's normal suffix policy.
+func TestCollectorServiceMonitorRestoresCanonicalECCCounterNames(t *testing.T) {
+	resources := renderObservabilityTemplate(t, CollectorServiceMonitorsTemplate, map[string]any{
+		"Namespace": testMonitoringNamespace, "Metrics": true, "MetricsStorage": true,
+	})
+	endpoint := singleEndpoint(t, findRenderedResource(t, resources, "ServiceMonitor", "data-science-prometheus-monitor"))
+	rules, found, err := unstructured.NestedSlice(endpoint, "metricRelabelings")
+	if err != nil || !found {
+		t.Fatalf("missing metric relabel rules: %v", err)
+	}
+	rule, ok := rules[len(rules)-1].(map[string]any)
+	if !ok || rule["action"] != "replace" || rule["targetLabel"] != "__name__" ||
+		!reflect.DeepEqual(rule["sourceLabels"], []any{"__name__", "odh_dcgm_source"}) {
+		t.Fatalf("expected final metric-name normalization: %v", rule)
+	}
+	pattern, ok := rule["regex"].(string)
+	if !ok {
+		t.Fatalf("unexpected ECC regex: %v", rule["regex"])
+	}
+	replacement, ok := rule["replacement"].(string)
+	if !ok {
+		t.Fatalf("unexpected ECC replacement: %v", rule["replacement"])
+	}
+	re := regexp.MustCompile("^(?:" + pattern + ")$")
+	for _, tc := range []struct{ input, want string }{
+		{"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_total", "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL"},
+		{"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL_total", "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL"},
+		{"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL", "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL"},
+		{"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_UTIL"},
+		{"vllm:request_success_total", "vllm:request_success_total"},
+		{"other_counter_total", "other_counter_total"},
+	} {
+		input := tc.input + ";verified"
+		got := tc.input
+		if re.MatchString(input) {
+			got = re.ReplaceAllString(input, replacement)
+		}
+		if got != tc.want {
+			t.Errorf("metric normalization %q: got %q, want %q", tc.input, got, tc.want)
+		}
+	}
 }

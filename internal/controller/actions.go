@@ -103,6 +103,8 @@ const (
 	OperatorPrometheusRulesTemplate                  = "monitoring/operator-prometheusrules.tmpl.yaml"
 	AcceleratorRecordingRulesTemplate                = "resources/accelerator-recording-rules.tmpl.yaml"
 	AcceleratorAttributionRulesTemplate              = "resources/accelerator-attribution-recording-rules.tmpl.yaml"
+	WorkloadLifecycleRulesTemplate                   = "resources/workload-lifecycle-recording-rules.tmpl.yaml"
+	WorkloadPlatformContextRulesTemplate             = "resources/workload-platform-context-recording-rules.tmpl.yaml"
 	UsageLogsOpenTelemetryCollectorTemplate          = "resources/usage-logs-opentelemetry-collector.tmpl.yaml"
 	UsageLogsOpenTelemetryCollectorRBACTemplate      = "resources/usage-logs-opentelemetry-collector-rbac.tmpl.yaml"
 	UsageLogsOpenTelemetryCollectorNPTemplate        = "resources/usage-logs-opentelemetry-collector-network-policy.tmpl.yaml"
@@ -257,6 +259,8 @@ func deployMonitoringStackWithQuerierAndRestrictions(
 		src(AlertmanagerRouteTemplate),
 		src(AcceleratorRecordingRulesTemplate),
 		src(AcceleratorAttributionRulesTemplate),
+		src(WorkloadLifecycleRulesTemplate),
+		src(WorkloadPlatformContextRulesTemplate),
 		src(PrometheusRouteTemplate),
 		src(PrometheusServiceOverrideTemplate),
 		src(PrometheusNetworkPolicyTemplate),
@@ -462,8 +466,10 @@ func deployDCGMExporterDependency(
 		return nil
 	}
 
+	// The DCGM exporter Service lives in the GPU operator's namespace, which the
+	// namespace-scoped Service informer cache does not serve; read it live.
 	svc := &corev1.Service{}
-	err := c.Get(ctx, types.NamespacedName{Namespace: dcgmExporterNamespace, Name: dcgmExporterService}, svc)
+	err := uncachedReader(c).Get(ctx, types.NamespacedName{Namespace: dcgmExporterNamespace, Name: dcgmExporterService}, svc)
 	if err != nil {
 		if !k8serr.IsNotFound(err) {
 			markDCGMExporterUnobservable(ctx, cm,
@@ -513,7 +519,9 @@ func deployDCGMExporterDependency(
 // evidence that the exporter is still serving.
 func dcgmExporterReady(ctx context.Context, c client.Client) (bool, error) {
 	endpointSlices := &discoveryv1.EndpointSliceList{}
-	if err := c.List(ctx, endpointSlices,
+	// EndpointSlice informers are scoped away from the GPU operator namespace;
+	// read live so the readiness check works regardless of cache scoping.
+	if err := uncachedReader(c).List(ctx, endpointSlices,
 		client.InNamespace(dcgmExporterNamespace),
 		client.MatchingLabels{discoveryv1.LabelServiceName: dcgmExporterService}); err != nil {
 		return false, fmt.Errorf("listing DCGM exporter endpoint slices: %w", err)

@@ -1,0 +1,185 @@
+apiVersion: monitoring.rhobs/v1
+kind: PrometheusRule
+metadata:
+  name: data-science-workload-lifecycle-recording-rules
+  namespace: {{.Namespace}}
+  labels:
+    platform.opendatahub.io/part-of: monitoring
+spec:
+  groups:
+    # Curated contract over the exact KSM families federated by
+    # cluster-prometheus-model-resources. Only series stamped with the
+    # federation provenance marker are read; workload-facing pipelines strip it.
+    # Rules keep namespace and pod uid for tenancy and generation identity.
+    # Sparse condition/timestamp series are absent when false or not yet
+    # observed; no rule fabricates samples. Semantics live in this file.
+    - name: rhoai.workload.replica_health
+      interval: 30s
+      rules:
+        # Desired/ready/available/updated replicas for Deployments and
+        # StatefulSets, normalized to workload/workload_kind. max tolerates
+        # duplicated replicated federation scrapes.
+        - record: workload_desired_replicas
+          expr: >-
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_deployment_spec_replicas{odh_federation_source="model-resources"}, "workload", "$1", "deployment", "(.+)"), "workload_kind", "Deployment", "__name__", ".*"))
+            or
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_statefulset_replicas{odh_federation_source="model-resources"}, "workload", "$1", "statefulset", "(.+)"), "workload_kind", "StatefulSet", "__name__", ".*"))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_ready_replicas
+          expr: >-
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_deployment_status_replicas_ready{odh_federation_source="model-resources"}, "workload", "$1", "deployment", "(.+)"), "workload_kind", "Deployment", "__name__", ".*"))
+            or
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_statefulset_status_replicas_ready{odh_federation_source="model-resources"}, "workload", "$1", "statefulset", "(.+)"), "workload_kind", "StatefulSet", "__name__", ".*"))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_available_replicas
+          expr: >-
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_deployment_status_replicas_available{odh_federation_source="model-resources"}, "workload", "$1", "deployment", "(.+)"), "workload_kind", "Deployment", "__name__", ".*"))
+            or
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_statefulset_status_replicas_available{odh_federation_source="model-resources"}, "workload", "$1", "statefulset", "(.+)"), "workload_kind", "StatefulSet", "__name__", ".*"))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_updated_replicas
+          expr: >-
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_deployment_status_replicas_updated{odh_federation_source="model-resources"}, "workload", "$1", "deployment", "(.+)"), "workload_kind", "Deployment", "__name__", ".*"))
+            or
+            max by (namespace, workload_kind, workload) (label_replace(label_replace(kube_statefulset_status_replicas_updated{odh_federation_source="model-resources"}, "workload", "$1", "statefulset", "(.+)"), "workload_kind", "StatefulSet", "__name__", ".*"))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+    - name: rhoai.workload.pod_lifecycle
+      interval: 30s
+      rules:
+        # Active phase only (== 1). A missing phase label means inactive; a
+        # pod with no phase series at all is unknown.
+        - record: workload_pod_phase
+          expr: >-
+            max by (namespace, pod, uid, phase) (kube_pod_status_phase{odh_federation_source="model-resources"} == 1)
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_ready
+          expr: >-
+            max by (namespace, pod, uid, condition) (kube_pod_status_ready{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Present only while unschedulable; absence means schedulable or no
+        # source series. The OpenShift platform KSM does not export the
+        # PodScheduled condition, so use this family and the timestamps.
+        - record: workload_pod_unschedulable
+          expr: >-
+            max by (namespace, pod, uid) (kube_pod_status_unschedulable{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Seconds waiting for a scheduler decision, from the PodScheduled=False
+        # transition. Absent once scheduled; clamp_min guards clock skew.
+        - record: workload_pod_pending_seconds
+          expr: >-
+            clamp_min(time() - max by (namespace, pod, uid) (kube_pod_status_unscheduled_time{odh_federation_source="model-resources"}), 0)
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Unix seconds. start_time is kubelet acknowledgement (before image
+        # pulls), so start_time - scheduled_time is scheduling-to-
+        # acknowledgement latency, not image-pull latency.
+        - record: workload_pod_scheduled_time
+          expr: >-
+            max by (namespace, pod, uid) (kube_pod_status_scheduled_time{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_pod_start_time
+          expr: >-
+            max by (namespace, pod, uid) (kube_pod_start_time{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Raw restart counter; rate/increase stays a query concern.
+        - record: workload_container_restarts_total
+          expr: >-
+            max by (namespace, pod, uid, container) (kube_pod_container_status_restarts_total{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Active waiting reason when exported. Absence means not waiting; the
+        # OpenShift platform KSM does not emit this family.
+        - record: workload_container_waiting_reason
+          expr: >-
+            max by (namespace, pod, uid, container, reason) (kube_pod_container_status_waiting_reason{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        - record: workload_container_terminated
+          expr: >-
+            max by (namespace, pod, uid, container, reason) (kube_pod_container_status_terminated_reason{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Last termination reason; absence means no prior termination. This is
+        # the reliable restart signal when waiting_reason is unavailable.
+        - record: workload_container_last_terminated_reason
+          expr: >-
+            max by (namespace, pod, uid, container, reason) (kube_pod_container_status_last_terminated_reason{odh_federation_source="model-resources"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+    # Owner maps are separate so pods still report lifecycle signals without
+    # readable owners. owner_is_controller="true" keeps pod owners unique for
+    # the join below (Kubernetes allows one controller owner reference).
+    - name: rhoai.workload.ownership
+      interval: 30s
+      rules:
+        - record: workload_pod_owner
+          expr: >-
+            max by (namespace, pod, uid, owner_kind, owner_name) (kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"})
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Deployment pods are owned by a ReplicaSet; resolve its owner. The
+        # federation exporter serves the last label set for up to 90s after a
+        # series disappears, so a same-name ReplicaSet replacement can expose
+        # two controller owners for one replicaset. Drop those replicasets
+        # instead of picking an owner arbitrarily: the join below then stays
+        # one-to-one instead of failing many-to-many and breaking the rule.
+        - record: workload_replicaset_owner
+          expr: >-
+            max by (namespace, replicaset, owner_kind, owner_name) (kube_replicaset_owner{odh_federation_source="model-resources", owner_is_controller="true"})
+            unless on (namespace, replicaset) (count by (namespace, replicaset) (kube_replicaset_owner{odh_federation_source="model-resources", owner_is_controller="true"}) > 1)
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Canonical pod -> workload identity. ReplicaSet owners resolve through
+        # workload_replicaset_owner; StatefulSet/Job/DaemonSet owners are direct.
+        # Missing or ambiguous owner data leaves the pod out rather than
+        # inventing a workload.
+        - record: workload_pod_workload
+          expr: >-
+            max by (namespace, pod, uid, workload_kind, workload) (label_replace(label_replace(label_replace(workload_pod_owner{owner_kind="ReplicaSet"}, "replicaset", "$1", "owner_name", "(.+)") * on (namespace, replicaset) group_left (owner_kind, owner_name) workload_replicaset_owner, "workload", "$1", "owner_name", "(.+)"), "workload_kind", "$1", "owner_kind", "(.+)"))
+            or
+            max by (namespace, pod, uid, workload_kind, workload) (label_replace(label_replace(workload_pod_owner{owner_kind=~"StatefulSet|Job|DaemonSet"}, "workload", "$1", "owner_name", "(.+)"), "workload_kind", "$1", "owner_kind", "(.+)"))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}

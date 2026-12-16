@@ -61,6 +61,9 @@ const (
 	tenantMetricsQueryMetric = "prometheus_build_info"
 
 	prometheusRouteName = "data-science-prometheus-route"
+	// Bound proxy response reads so a malformed or unexpectedly large response
+	// cannot consume unbounded memory in the E2E runner.
+	namespaceProxyMaxResponseSize = 10 << 20
 
 	// otlpIdentitySpoofPodName names the persistent curl pod that pushes OTLP
 	// metrics from inside the monitoring namespace.
@@ -1383,11 +1386,27 @@ func (tc *MonitoringTestCtx) requestServiceAccountToken(t *testing.T, namespace,
 func (tc *MonitoringTestCtx) metricsViewerToken(t *testing.T, name, namespace string) string {
 	t.Helper()
 	tc = tc.WithT(t)
+	roleOwner := namespaceOwnerReference(t, tc, namespace)
 
 	tc.EventuallyResourceCreatedOrPatched(
 		WithMinimalObject(gvk.ServiceAccount, types.NamespacedName{
 			Name:      name,
 			Namespace: tc.MonitoringNamespace,
+		}),
+	)
+	tc.EventuallyResourceCreatedOrPatched(
+		WithMinimalObject(gvk.Role, types.NamespacedName{
+			Name:      name,
+			Namespace: namespace,
+		}),
+		WithMutateFunc(func(u *unstructured.Unstructured) error {
+			u.SetOwnerReferences([]metav1.OwnerReference{roleOwner})
+			u.Object["rules"] = []any{map[string]any{
+				"apiGroups": []any{"metrics.k8s.io"},
+				"resources": []any{"pods"},
+				"verbs":     []any{"get"},
+			}}
+			return nil
 		}),
 	)
 	tc.EventuallyResourceCreatedOrPatched(
@@ -1398,8 +1417,8 @@ func (tc *MonitoringTestCtx) metricsViewerToken(t *testing.T, name, namespace st
 		WithMutateFunc(func(u *unstructured.Unstructured) error {
 			u.Object["roleRef"] = map[string]any{
 				"apiGroup": "rbac.authorization.k8s.io",
-				"kind":     "ClusterRole",
-				"name":     "view",
+				"kind":     "Role",
+				"name":     name,
 			}
 			u.Object["subjects"] = []any{map[string]any{
 				"kind":      "ServiceAccount",
@@ -1412,6 +1431,10 @@ func (tc *MonitoringTestCtx) metricsViewerToken(t *testing.T, name, namespace st
 	t.Cleanup(func() {
 		tc.DeleteResource(
 			WithMinimalObject(gvk.RoleBinding, types.NamespacedName{Name: name, Namespace: namespace}),
+			WithIgnoreNotFound(true),
+		)
+		tc.DeleteResource(
+			WithMinimalObject(gvk.Role, types.NamespacedName{Name: name, Namespace: namespace}),
 			WithIgnoreNotFound(true),
 		)
 		tc.DeleteResource(
@@ -1432,11 +1455,37 @@ func (tc *MonitoringTestCtx) metricsViewerToken(t *testing.T, name, namespace st
 // for successful queries because kube-rbac-proxy authorization failures
 // (401/403) return plain-text bodies.
 func queryMetricsViaNamespaceProxy(ctx context.Context, rootCAs *x509.CertPool, routeHost, token, namespace, query string) (int, prometheusQueryResponse, error) {
+	status, parsed, _, err := queryMetricsViaNamespaceProxyEvidence(ctx, rootCAs, routeHost, token, namespace, query)
+	return status, parsed, err
+}
+
+func queryMetricsViaNamespaceProxyEvidence(ctx context.Context, rootCAs *x509.CertPool, routeHost, token, namespace, query string) (int, prometheusQueryResponse, int, error) {
+	return queryMetricsViaNamespaceProxyEvidenceWithClient(
+		ctx, namespaceProxyHTTPClient(rootCAs), routeHost, token, namespace, query,
+	)
+}
+
+func queryMetricsViaNamespaceProxyWithClient(
+	ctx context.Context,
+	httpClient *http.Client,
+	routeHost, token, namespace, query string,
+) (int, prometheusQueryResponse, error) {
+	status, parsed, _, err := queryMetricsViaNamespaceProxyEvidenceWithClient(
+		ctx, httpClient, routeHost, token, namespace, query,
+	)
+	return status, parsed, err
+}
+
+func queryMetricsViaNamespaceProxyEvidenceWithClient(
+	ctx context.Context,
+	httpClient *http.Client,
+	routeHost, token, namespace, query string,
+) (int, prometheusQueryResponse, int, error) {
 	var parsed prometheusQueryResponse
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+routeHost+"/api/v1/query", nil)
 	if err != nil {
-		return 0, parsed, err
+		return 0, parsed, 0, err
 	}
 	params := req.URL.Query()
 	params.Set("query", query)
@@ -1444,33 +1493,52 @@ func queryMetricsViaNamespaceProxy(ctx context.Context, rootCAs *x509.CertPool, 
 	req.URL.RawQuery = params.Encode()
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	httpClient := &http.Client{
-		// The route certificate is signed by the cluster ingress CA, which
-		// private clusters do not add to the runner's system CA bundle.
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    rootCAs,
-		}},
-		Timeout: 30 * time.Second,
-	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, parsed, err
+		return 0, parsed, 0, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	body, err := readBoundedResponse(resp, namespaceProxyMaxResponseSize)
 	if err != nil {
-		return resp.StatusCode, parsed, fmt.Errorf("reading response of query %q: %w", query, err)
+		return resp.StatusCode, parsed, len(body), fmt.Errorf("reading response of query %q: %w", query, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, parsed, nil
+		return resp.StatusCode, parsed, len(body), nil
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return resp.StatusCode, parsed, fmt.Errorf("query %q returned status %d with %d unparsable bytes: %w",
+		return resp.StatusCode, parsed, len(body), fmt.Errorf("query %q returned status %d with %d unparsable bytes: %w",
 			query, resp.StatusCode, len(body), err)
 	}
-	return resp.StatusCode, parsed, nil
+	return resp.StatusCode, parsed, len(body), nil
+}
+
+func namespaceProxyHTTPClient(rootCAs *x509.CertPool) *http.Client {
+	return &http.Client{
+		// The route certificate is signed by the cluster ingress CA, which
+		// private clusters do not add to the runner's system CA bundle.
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    rootCAs,
+			},
+			MaxIdleConns:        10,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     30 * time.Second,
+		},
+		Timeout: 30 * time.Second,
+	}
+}
+
+func readBoundedResponse(response *http.Response, limit int) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
+	if err != nil {
+		return body, err
+	}
+	if len(body) > limit {
+		return body, fmt.Errorf("response exceeds configured %d-byte validation limit", limit)
+	}
+	return body, nil
 }
 
 // startQueriedTLSServer starts a local TLS server whose certificate chains
@@ -1575,4 +1643,18 @@ func TestQueryMetricsViaNamespaceProxyMalformedBody(t *testing.T) {
 	require.Contains(t, err.Error(), "status 200", "the error must carry the HTTP status")
 	require.Contains(t, err.Error(), "unparsable bytes", "the error must carry the body size")
 	require.NotContains(t, err.Error(), sentinel, "the error must not embed the response body")
+}
+
+func TestQueryMetricsViaNamespaceProxyRejectsOversizedBody(t *testing.T) {
+	server, trustedPool := startQueriedTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", namespaceProxyMaxResponseSize+1))
+	})
+
+	routeHost := strings.TrimPrefix(server.URL, "https://")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	_, _, err := queryMetricsViaNamespaceProxy(ctx, trustedPool, routeHost, "token", "any-ns", "up")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "response exceeds configured")
 }
