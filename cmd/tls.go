@@ -31,6 +31,7 @@ import (
 	commonTLS "github.com/openshift/controller-runtime-common/pkg/tls"
 	"github.com/prometheus/client_golang/prometheus"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -91,6 +92,39 @@ type webhookTLSLoadDecision struct {
 	err     error
 }
 
+// webhookTLSRecordingReader preserves the underlying APIServer Get error.
+// LoadWithAdherence intentionally returns a fallback LoadResult for retryable
+// failures, so callers need the original error to distinguish a missing object
+// from a transient transport failure.
+type webhookTLSRecordingReader struct {
+	client.Reader
+
+	lastGetErr error
+}
+
+func (r *webhookTLSRecordingReader) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	r.lastGetErr = r.Reader.Get(ctx, key, obj, opts...)
+	return r.lastGetErr
+}
+
+func isMissingAPIServerTLSObject(err error) bool {
+	return k8serr.IsNotFound(err) || meta.IsNoMatchError(err)
+}
+
+func fallbackAPIServerTLSLoad(watchable bool) pkgtls.LoadResult {
+	return pkgtls.LoadResult{
+		Spec:            *configv1.TLSProfiles[configv1.TLSProfileIntermediateType],
+		AdherencePolicy: configv1.TLSAdherencePolicyNoOpinion,
+		UsedFallback:    true,
+		Watchable:       watchable,
+	}
+}
+
 // webhookTLSStandInLeaveReason is why degraded mode should stop serving Intermediate.
 type webhookTLSStandInLeaveReason int
 
@@ -132,13 +166,23 @@ func isRetriableWebhookTLSLoadError(err error) bool {
 //     library errors fail closed by policy) — refuse-start / recovery restart
 //     into fail-closed
 func decideWebhookTLSLoad(ctx context.Context, reader client.Reader) webhookTLSLoadDecision {
-	result, err := pkgtls.LoadWithAdherence(ctx, reader)
+	recordingReader := &webhookTLSRecordingReader{Reader: reader}
+	result, err := pkgtls.LoadWithAdherence(ctx, recordingReader)
+	observedErr := recordingReader.lastGetErr
+	if observedErr == nil {
+		observedErr = err
+	}
 	if err != nil {
-		retriable := isRetriableWebhookTLSLoadError(err)
-		if isAPIServerTLSAPIStatusError(err) || retriable {
+		if isMissingAPIServerTLSObject(observedErr) {
+			return webhookTLSLoadDecision{
+				load: fallbackAPIServerTLSLoad(!meta.IsNoMatchError(observedErr)),
+			}
+		}
+		retriable := isRetriableWebhookTLSLoadError(observedErr)
+		if isAPIServerTLSAPIStatusError(observedErr) || retriable {
 			reason := "unexpected APIServer TLS API error"
 			switch {
-			case k8serr.IsForbidden(err) || k8serr.IsUnauthorized(err):
+			case k8serr.IsForbidden(observedErr) || k8serr.IsUnauthorized(observedErr):
 				reason = "denied or unauthorized APIServer TLS read"
 			case retriable:
 				reason = "retriable APIServer TLS transport error"
@@ -150,9 +194,16 @@ func decideWebhookTLSLoad(ctx context.Context, reader client.Reader) webhookTLSL
 		}
 	}
 	if result.UsedFallback && result.Watchable {
+		if isMissingAPIServerTLSObject(observedErr) {
+			return webhookTLSLoadDecision{load: result}
+		}
+		reason := "transient API error"
+		if isRetriableWebhookTLSLoadError(observedErr) {
+			reason = "retriable APIServer TLS transport error"
+		}
 		return webhookTLSLoadDecision{
 			standIn: true,
-			reason:  "transient API error",
+			reason:  reason,
 			load:    result,
 		}
 	}
