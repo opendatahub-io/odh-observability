@@ -24,6 +24,7 @@ import (
 	odhLabels "github.com/opendatahub-io/odh-platform-utilities/pkg/metadata/labels"
 	routev1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -109,6 +110,48 @@ func TestDiscoverInferenceNamespaces_NoCRDs(t *testing.T) {
 	}
 	if len(namespaces) != 0 {
 		t.Errorf("expected empty namespaces, got %v", namespaces)
+	}
+}
+
+func TestDiscoverInferenceNamespaces_ListNotFoundIsTolerated(t *testing.T) {
+	for _, missingKind := range []schema.GroupVersionKind{gvk.InferenceService, gvk.LLMInferenceService} {
+		t.Run(missingKind.Kind, func(t *testing.T) {
+			s := newTestScheme(t)
+			registerCRDs(s, gvk.InferenceService, gvk.LLMInferenceService)
+
+			availableKind := gvk.InferenceService
+			if missingKind == gvk.InferenceService {
+				availableKind = gvk.LLMInferenceService
+			}
+			availableInferenceService := &unstructured.Unstructured{}
+			availableInferenceService.SetGroupVersionKind(availableKind)
+			availableInferenceService.SetName("model-a")
+			availableInferenceService.SetNamespace("available-ns")
+
+			missingListGVK := missingKind
+			missingListGVK.Kind += "List"
+			notFoundErr := k8serr.NewNotFound(schema.GroupResource{
+				Group:    missingKind.Group,
+				Resource: missingKind.Kind,
+			}, "inference services")
+			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(availableInferenceService).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if list.GetObjectKind().GroupVersionKind() == missingListGVK {
+							return notFoundErr
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).Build()
+
+			namespaces, err := discoverInferenceNamespaces(context.Background(), cli)
+			if err != nil {
+				t.Fatalf("NotFound from %s listing should be tolerated: %v", missingKind.Kind, err)
+			}
+			if len(namespaces) != 1 || namespaces[0] != "available-ns" {
+				t.Errorf("expected discovery from the other inference kind to continue, got %v", namespaces)
+			}
+		})
 	}
 }
 
