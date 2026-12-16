@@ -92,6 +92,12 @@ The receiver requests only these curated source families:
 - `kuberay_cluster_info` for RayJob-owned clusters; and
 - the curated Kueue queue/resource families used by accelerator attribution.
 
+Workload placement and active eviction are federated through the separate
+platform-context scrape job. Network counters are intentionally not
+federated: cAdvisor does not put the HostNetwork discriminator on those
+counters, so a recording-rule join after ingestion would be too late to keep
+node-interface data out of tenant storage.
+
 The source series are retained only when the resource ServiceMonitor sees the
 federation marker. Workload and OTLP pipelines remove that marker before
 export, so a tenant cannot forge a federated source.

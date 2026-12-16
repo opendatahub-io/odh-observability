@@ -198,8 +198,8 @@ func (tc *MonitoringTestCtx) ValidateFederatedDataDelivery(t *testing.T) {
 	})
 	waitForFederatedFixtureRunning(t, tc, namespace, fixture.Name)
 
-	fixtureQuery := `workload_pod_start_time{pod="cpu-limit-fixture"}`
-	fixtureFreshnessQuery := `timestamp(workload_pod_start_time{pod="cpu-limit-fixture"})`
+	fixtureQuery := fmt.Sprintf(`workload_pod_start_time{pod=%q}`, fixture.Name)
+	fixtureFreshnessQuery := fmt.Sprintf(`timestamp(workload_pod_start_time{pod=%q})`, fixture.Name)
 	deliveryStarted := time.Now()
 	fixtureResponse := waitForFederatedFixtureDelivery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureQuery)
 	t.Logf("federated fixture delivery latency from pod creation to first query result: %s", time.Since(fixtureCreated))
@@ -208,13 +208,14 @@ func (tc *MonitoringTestCtx) ValidateFederatedDataDelivery(t *testing.T) {
 	freshnessResponse := waitForFederatedFixtureDelivery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureFreshnessQuery)
 	validateFederatedFixtureFreshness(t, freshnessResponse, time.Now())
 
-	validateFederatedFixtureProvenanceAndDeduplication(t, tc, proxyClient, routeHost, viewer, namespace)
+	validateFederatedFixtureProvenanceAndDeduplication(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
 	validateCommittedFederatedFamilies(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
 	rangeBytes, rangeSeries := validateFederatedRangeQuery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureQuery)
 	t.Logf("federated range-query evidence: bytes=%d series=%d elapsed=%s", rangeBytes, rangeSeries, time.Since(deliveryStarted))
 	validateFederatedNamespaceIsolation(t, tc, proxyClient, routeHost, viewer, foreignViewer, foreignNamespace, fixtureQuery)
+	validateWithdrawnNetworkFamilies(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
 	waitForFederatedSourceExpiration(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name, fixtureQuery)
-	validateAbsentFederatedSource(t, tc, proxyClient, routeHost, viewer, namespace)
+	validateAbsentFederatedSource(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
 }
 
 func waitForFederatedFixtureRunning(t *testing.T, tc *MonitoringTestCtx, namespace, name string) {
@@ -275,9 +276,10 @@ func validateFederatedFixtureProvenanceAndDeduplication(
 	tc *MonitoringTestCtx,
 	proxyClient *http.Client,
 	routeHost, token, namespace string,
+	podName string,
 ) {
 	t.Helper()
-	rawQuery := `kube_pod_start_time{pod="cpu-limit-fixture",odh_federation_source="model-resources"}`
+	rawQuery := fmt.Sprintf(`kube_pod_start_time{pod=%q,odh_federation_source="model-resources"}`, podName)
 	status, rawResponse, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, rawQuery)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -288,7 +290,7 @@ func validateFederatedFixtureProvenanceAndDeduplication(
 	}
 	require.NotEmpty(t, rawResponse.Data.Result, "raw federated fixture must be visible through the supported proxy")
 
-	duplicateQuery := `count by (namespace,pod,uid) (kube_pod_start_time{odh_federation_source="model-resources",pod="cpu-limit-fixture"})`
+	duplicateQuery := fmt.Sprintf(`count by (namespace,pod,uid) (kube_pod_start_time{odh_federation_source="model-resources",pod=%q})`, podName)
 	status, duplicateResponse, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, duplicateQuery)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -425,19 +427,50 @@ func waitForFederatedSourceExpiration(
 	}, 5*time.Minute, 15*time.Second).Should(Succeed(), "deleted source data must expire from the derived family")
 }
 
+func validateWithdrawnNetworkFamilies(
+	t *testing.T,
+	tc *MonitoringTestCtx,
+	proxyClient *http.Client,
+	routeHost, token, namespace, podName string,
+) {
+	t.Helper()
+	for _, query := range []string{
+		// Raw cAdvisor network counters and the withdrawn tenant recording
+		// families must remain absent while the fixture is still running. A
+		// recording-rule-only filter would leave raw counters in storage.
+		// Do not add a positive source-counter expectation here: these families
+		// are intentionally fail-closed until source-side host_network reduction
+		// exists. The source-like inputs and filtering contract are covered by
+		// the deterministic federation fixtures.
+		fmt.Sprintf(`{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total",pod=%q,odh_federation_source="model-resources"}`, podName),
+		fmt.Sprintf(`{__name__=~"workload_pod_network_(receive|transmit)_(bytes|errors|drops)_per_second",pod=%q}`, podName),
+	} {
+		status, response, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, query)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status)
+		require.Equal(t, "success", response.Status)
+		require.Empty(t, response.Data.Result, "withdrawn network query %q must remain empty while the fixture is running", query)
+	}
+}
+
 func validateAbsentFederatedSource(
 	t *testing.T,
 	tc *MonitoringTestCtx,
 	proxyClient *http.Client,
-	routeHost, token, namespace string,
+	routeHost, token, namespace, podName string,
 ) {
 	t.Helper()
-	absentQuery := `kube_pod_start_time{pod="does-not-exist",odh_federation_source="model-resources"}`
-	status, response, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, absentQuery)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, "success", response.Status)
-	require.Empty(t, response.Data.Result)
+	for _, query := range []string{
+		fmt.Sprintf(`workload_pod_start_time{pod=%q}`, podName),
+		fmt.Sprintf(`{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total",pod=%q,odh_federation_source="model-resources"}`, podName),
+		fmt.Sprintf(`{__name__=~"workload_pod_network_(receive|transmit)_(bytes|errors|drops)_per_second",pod=%q}`, podName),
+	} {
+		status, response, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, query)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status)
+		require.Equal(t, "success", response.Status)
+		require.Empty(t, response.Data.Result, "source query %q must remain empty after fixture deletion", query)
+	}
 }
 
 func (tc *MonitoringTestCtx) fetchThanosQuerierRouteHost(t *testing.T) string {
