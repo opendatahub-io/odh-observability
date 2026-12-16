@@ -481,10 +481,11 @@ users:
      objects
      (`authorino-server-metrics`,
      `authorino-maas-metadata-evaluator-high-failure-rate`, and
-     `authorino-maas-authentication-alerts`), apply the RHOBS resources
-     immediately, and verify there is one active scrape, one active rule
-     definition, and no duplicate alerts or recording series. A short
-     controlled scrape gap is preferable to simultaneous production writers.
+     `authorino-maas-authentication-alerts`), then wait until the UWM
+     Authorino scrape target and rules are inactive before applying the RHOBS
+     resources. Verify there is one active scrape, one active rule definition,
+     and no duplicate alerts or recording series. A short controlled scrape
+     gap is preferable to simultaneous production writers.
 12. **Post-cutover scrape reachability:** only after the UWM writers have been
     shut down and the RHOBS resources are active, query the RHOBS Data Science
     Monitoring instance and verify `auth_server_*` series from the resolved
@@ -494,9 +495,10 @@ users:
     datasource authorization, then remove or disable only the legacy Grafana
     auth panels. Do not delete the complete platform-admin dashboard if other
     panels remain in scope.
-14. **Rollback:** stop the RHOBS writer, remove the RHOBS auth resources,
-    restore the MaaS resources and legacy auth panels, and verify the old path
-    before re-enabling it. Never leave both monitoring paths active.
+14. **Rollback:** stop the RHOBS writer, remove the RHOBS auth resources, and
+     wait until the RHOBS scrape target and rules are inactive. Then restore the
+     MaaS resources and legacy auth panels, and verify the old path before
+     re-enabling it. Never leave both monitoring paths active.
 15. **Portability:** run the same checks for ODH and RHOAI namespace layouts.
 
 ## Stakeholder alignment
