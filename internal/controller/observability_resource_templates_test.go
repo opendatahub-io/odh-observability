@@ -814,17 +814,10 @@ func TestWorkloadPlatformContextRulesTemplateContract(t *testing.T) {
 		}
 	}
 	wantGroups := []string{
-		"rhoai.workload.network",
 		"rhoai.workload.placement",
 	}
 	wantRecords := []string{
 		"workload_pod_evicted",
-		"workload_pod_network_receive_bytes_per_second",
-		"workload_pod_network_receive_drops_per_second",
-		"workload_pod_network_receive_errors_per_second",
-		"workload_pod_network_transmit_bytes_per_second",
-		"workload_pod_network_transmit_drops_per_second",
-		"workload_pod_network_transmit_errors_per_second",
 		"workload_pod_node",
 	}
 	slices.Sort(wantRecords)
@@ -881,19 +874,8 @@ func TestWorkloadPlatformContextRulesTemplateContract(t *testing.T) {
 				if strings.Contains(expr, "kube_node_") {
 					t.Errorf("tenant platform-context rule %v must not consume raw node metrics: %q", recordName, expr)
 				}
-				if strings.Contains(recordName, "network_") && !strings.Contains(expr, "rate(") {
-					t.Errorf("network rule %v must normalize counters to a per-second rate: %q", recordName, expr)
-				}
 				if strings.Contains(recordName, "network_") {
-					for _, fragment := range []string{
-						"timestamp(", "resets(", "uid", `uid!=""`, `uid=""`,
-						"group_left (uid)", "[5m:30s]", "offset 5m", "kube_pod_info",
-						"present_over_time(", "[90s]", "count_over_time(", ">= 2", "== 10",
-					} {
-						if !strings.Contains(expr, fragment) {
-							t.Errorf("network rule %v must guard stale/reset-contaminated generations with %q: %q", recordName, fragment, expr)
-						}
-					}
+					t.Errorf("tenant platform-context rules must not publish a network family without a source-side safe reduction: %q", recordName)
 				}
 				labels, hasLabels := record["labels"].(map[string]any)
 				if clusterName == "" {

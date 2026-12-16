@@ -342,7 +342,6 @@ spec:
                 'match[]':
                   - '{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}'
                   - '{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}'
-                  - '{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}'
               bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
               tls_config:
                 ca_file: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
@@ -360,7 +359,7 @@ spec:
                 # also prevents cAdvisor IDs, images, container names, and
                 # scrape metadata from entering the tenant Prometheus.
                 - action: labelkeep
-                  regex: '__name__|namespace|pod|uid|node|interface|reason|odh_federation_source'
+                  regex: '__name__|namespace|pod|uid|node|reason|odh_federation_source'
               static_configs:
                 - targets:
                     - prometheus-k8s.openshift-monitoring.svc:9091

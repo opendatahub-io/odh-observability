@@ -288,16 +288,20 @@ func TestPlatformContextFederationScrapeIsSanitizedAndAuthenticated(t *testing.T
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(params) != 3 {
-		t.Fatalf("platform-context federation job must have exactly three metric matchers: found=%t params=%v error=%v", found, params, err)
+	if err != nil || !found || len(params) != 2 {
+		t.Fatalf("platform-context federation job must have exactly two metric matchers: found=%t params=%v error=%v", found, params, err)
 	}
 	for _, want := range []string{
 		`{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}`,
 		`{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}`,
-		`{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}`,
 	} {
 		if !slices.Contains(params, want) {
 			t.Errorf("platform-context federation job is missing matcher %q: %v", want, params)
+		}
+	}
+	for _, matcher := range params {
+		if strings.Contains(matcher, "container_network_") {
+			t.Errorf("platform-context federation must not request raw network counters: %q", matcher)
 		}
 	}
 
@@ -315,7 +319,7 @@ func TestPlatformContextFederationScrapeIsSanitizedAndAuthenticated(t *testing.T
 	}
 	labelKeepRule, ok := metricRelabelConfigs[2].(map[string]any)
 	if !ok || labelKeepRule["action"] != "labelkeep" ||
-		labelKeepRule["regex"] != "__name__|namespace|pod|uid|node|interface|reason|odh_federation_source" {
+		labelKeepRule["regex"] != "__name__|namespace|pod|uid|node|reason|odh_federation_source" {
 		t.Errorf("platform-context federation job must retain only rule-input identity labels: %v", metricRelabelConfigs[2])
 	}
 }
