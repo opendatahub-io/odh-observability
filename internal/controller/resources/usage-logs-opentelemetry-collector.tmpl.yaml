@@ -5,6 +5,7 @@ metadata:
   namespace: {{.Namespace}}
   labels:
     app.kubernetes.io/part-of: data-science-observability
+    platform.opendatahub.io/component: loki-usage-logs
 spec:
   mode: deployment
   replicas: {{.CollectorReplicas}}  
@@ -15,19 +16,62 @@ spec:
     requests:
       cpu: {{.CollectorCPURequest}}
       memory: {{.CollectorMemoryRequest}}
+  networkPolicy:
+    enabled: false
+  volumeMounts:
+    - name: otlp-tls-certs
+      mountPath: /etc/otel-collector/otlp-tls
+      readOnly: true
+{{ if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}
+    - name: usage-logs-remote-credential
+      mountPath: /var/run/secrets/usage-logs-remote
+      readOnly: true
+{{ end }}
+  volumes:
+    - name: otlp-tls-certs
+      secret:
+        secretName: {{.UsageLogsCollectorName}}-collector-headless-tls
+{{ if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}
+    - name: usage-logs-remote-credential
+      secret:
+        secretName: {{ .UsageLogsCredentialSecret }}
+        items:
+          - key: token
+            path: token
+          - key: ca.crt
+            path: ca.crt
+{{ end }}
 
   config:
     extensions:
       bearertokenauth:
         filename: /var/run/secrets/kubernetes.io/serviceaccount/token
+{{- if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}
+      # Authenticates the remote write. An exporter selects it with
+      # auth: {authenticator: bearertokenauth/remote}. The local write above keeps
+      # using the collector's own ServiceAccount token, authorized by this cluster;
+      # this one carries an identity from the receiving cluster.
+      bearertokenauth/remote:
+        filename: /var/run/secrets/usage-logs-remote/token
+{{- end }}
 
     receivers:
       otlp:
         protocols:
           grpc:
             endpoint: '0.0.0.0:4317'
+            tls:
+              cert_file: "/etc/otel-collector/otlp-tls/tls.crt"
+              key_file: "/etc/otel-collector/otlp-tls/tls.key"
+              min_version: "1.2"
+              reload_interval: 5m
           http:
             endpoint: '0.0.0.0:4318'
+            tls:
+              cert_file: "/etc/otel-collector/otlp-tls/tls.crt"
+              key_file: "/etc/otel-collector/otlp-tls/tls.key"
+              min_version: "1.2"
+              reload_interval: 5m
 
     processors:
       # 1. Protect pod against OOM kills under heavy log spikes
@@ -42,13 +86,14 @@ spec:
       # (possbily a mistake to allow service.namespace becuase of k8s services naming and otel spec but this is what maas has right now along service.name as well)
       resource:
         attributes:
-          - action: upsert
+          - action: upsert # insert
             key: log_type
-            from_attribute: log_name
-          - action: upsert
+            value: application
+            # from_attribute: log_name -> maas currently uses this field so we cant change it to something conceptually correct
+
+          - action: insert
             key: kubernetes_namespace_name
-            # from_attribute: service.namespace
-            value: {{.GatewayNamespace}}
+            from_attribute: service.namespace
 
       # separate resource logs blocks so no overrides of the shared block upstream host value for k8s attributes correct information
       groupbyattrs/upstream_host:
@@ -143,6 +188,8 @@ spec:
           - model
           - subscription
           - response_type
+          - organization_id
+          - user_id
 
       # 6. Clean up temporary and redundant fields before export
       transform/cleanup:
@@ -152,14 +199,28 @@ spec:
             statements:
               - delete_key(resource.attributes, "upstream_host")
               - delete_key(resource.attributes, "k8s.pod.ip")
-              - delete_key(resource.attributes, "log_name")
               - delete_key(resource.attributes, "service.namespace")
               # envoy specific replaced by gateway k8sattributes
+              # - delete_key(resource.attributes, "log_name")
               - delete_key(resource.attributes, "cluster_name") 
               - delete_key(resource.attributes, "node_name")
 
       # 7. Batch logs for optimal export performance
       batch: {}
+
+{{- if .UsageLogsAttributeNames }}
+      # 8. Identity for records leaving the cluster. Runs after transform/cleanup,
+      # which deletes cluster_name and node_name: the gateway stamps its own upstream
+      # cluster on those keys, so a fleet identity merged in earlier would be removed
+      # here. upsert, not insert, so the value wins over anything already present.
+      resource/usage_logs_remote:
+        attributes:
+{{- range .UsageLogsAttributeNames }}
+          - action: upsert
+            key: {{ . }}
+            value: {{ printf "%q" (index $.UsageLogsAttributes .) }}
+{{- end }}
+{{- end }}
 
     exporters:
 {{- if .UsageLogs}}
@@ -172,9 +233,22 @@ spec:
         headers:
           "X-Scope-OrgID": "application"
 {{- end}}
+{{- range .UsageLogsExporterNames }}
+      {{ . }}:
+{{ index $.UsageLogsExporters . | indent 8 }}
+{{- if $.UsageLogsCredentialSecret }}
+        # Attached here rather than written by the user: exporter configs are
+        # validated against an allowlist that excludes auth, and the authenticator
+        # name is an implementation detail of the mount below.
+        auth:
+          authenticator: bearertokenauth/remote
+        tls:
+          ca_file: "/var/run/secrets/usage-logs-remote/ca.crt"
+{{- end }}
+{{- end }}
 
     service:
-      extensions: [bearertokenauth]
+      extensions: [bearertokenauth{{ if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}, bearertokenauth/remote{{ end }}]
       telemetry:
         metrics:
           readers:
@@ -185,10 +259,28 @@ spec:
                     port: 8888
 
       pipelines:
+{{- if .UsageLogs}}
+        # The cluster-local write. Gated as a whole, not just on its exporter: a
+        # pipeline with an empty exporter list is rejected by the collector, so a
+        # cluster that only forwards must not render this at all.
         logs:
           receivers: [otlp]
           processors: [memory_limiter, resource, groupbyattrs/upstream_host, transform, k8sattributes, transform/gateway_k8sattributes, k8sattributes/upstream_pod, transform/upstream_pod_k8sattributes, transform/cleanup, groupbyattrs/maas, batch]
           exporters:
-{{- if .UsageLogs}}
             - otlphttp/loki
 {{- end}}
+{{- if .UsageLogsExporterNames }}
+        # The forwarding write: a pipeline on the same receiver, alongside the local
+        # one above when storage is configured and alone when it is not. It repeats
+        # the enrichment chain rather than branching after it: the processors above
+        # are per-pipeline, and omitting them would drop log_type, which is one of
+        # the few attributes Loki promotes to an index label — the record would
+        # arrive and then be unfindable.
+        logs/remote:
+          receivers: [otlp]
+          processors: [memory_limiter, resource, groupbyattrs/upstream_host, transform, k8sattributes, transform/gateway_k8sattributes, k8sattributes/upstream_pod, transform/upstream_pod_k8sattributes, transform/cleanup{{ if .UsageLogsAttributeNames }}, resource/usage_logs_remote{{ end }}, groupbyattrs/maas, batch]
+          exporters:
+{{- range .UsageLogsExporterNames }}
+            - {{ . }}
+{{- end }}
+{{- end }}

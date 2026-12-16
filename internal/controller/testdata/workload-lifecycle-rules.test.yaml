@@ -1,0 +1,264 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 30s
+tests:
+  # Raw KSM input; only series with the federation provenance marker may feed rules.
+  - interval: 30s
+    input_series:
+      # Deployment with one ready of two desired replicas.
+      - series: 'kube_deployment_spec_replicas{namespace="team",deployment="model-a",odh_federation_source="model-resources"}'
+        values: '2x10'
+      - series: 'kube_deployment_status_replicas_ready{namespace="team",deployment="model-a",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_deployment_status_replicas_available{namespace="team",deployment="model-a",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_deployment_status_replicas_updated{namespace="team",deployment="model-a",odh_federation_source="model-resources"}'
+        values: '2x10'
+      # StatefulSet workload of the same shape.
+      - series: 'kube_statefulset_replicas{namespace="team",statefulset="worker",odh_federation_source="model-resources"}'
+        values: '3x10'
+      - series: 'kube_statefulset_status_replicas_ready{namespace="team",statefulset="worker",odh_federation_source="model-resources"}'
+        values: '3x10'
+      - series: 'kube_statefulset_status_replicas_available{namespace="team",statefulset="worker",odh_federation_source="model-resources"}'
+        values: '3x10'
+      - series: 'kube_statefulset_status_replicas_updated{namespace="team",statefulset="worker",odh_federation_source="model-resources"}'
+        values: '3x10'
+      # Healthy pod: Running, Ready, scheduled 5, started 6, Deployment via ReplicaSet.
+      - series: 'kube_pod_status_phase{namespace="team",pod="model-a-xyz",phase="Running",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_status_phase{namespace="team",pod="model-a-xyz",phase="Pending",odh_federation_source="model-resources"}'
+        values: '0x10'
+      - series: 'kube_pod_status_ready{namespace="team",pod="model-a-xyz",condition="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_status_ready{namespace="team",pod="model-a-xyz",condition="false",odh_federation_source="model-resources"}'
+        values: '0x10'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="model-a-xyz",odh_federation_source="model-resources"}'
+        values: '5x10'
+      - series: 'kube_pod_start_time{namespace="team",pod="model-a-xyz",odh_federation_source="model-resources"}'
+        values: '6x10'
+      - series: 'kube_pod_container_status_restarts_total{namespace="team",pod="model-a-xyz",container="serve",odh_federation_source="model-resources"}'
+        values: '0x10'
+      - series: 'kube_pod_owner{namespace="team",pod="model-a-xyz",owner_kind="ReplicaSet",owner_name="model-a-6d4",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-a-6d4",owner_kind="Deployment",owner_name="model-a",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      # Non-controller owner refs must not enter the maps.
+      - series: 'kube_pod_owner{namespace="team",pod="model-a-xyz",owner_kind="ReplicaSet",owner_name="sidecar-rs",owner_is_controller="false",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-a-6d4",owner_kind="CustomResource",owner_name="decoy",owner_is_controller="false",odh_federation_source="model-resources"}'
+        values: '1x10'
+      # Pending pod: unschedulable since 10, so pending age is 50s at 60s.
+      - series: 'kube_pod_status_phase{namespace="team",pod="train-0",phase="Pending",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_status_unschedulable{namespace="team",pod="train-0",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_status_unscheduled_time{namespace="team",pod="train-0",odh_federation_source="model-resources"}'
+        values: '10x10'
+      - series: 'kube_pod_owner{namespace="team",pod="train-0",owner_kind="Job",owner_name="train",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      # Crash-looping container with restart and termination reasons.
+      - series: 'kube_pod_container_status_restarts_total{namespace="team",pod="crash-0",container="serve",odh_federation_source="model-resources"}'
+        values: '3 4 5x8'
+      - series: 'kube_pod_container_status_waiting_reason{namespace="team",pod="crash-0",container="serve",reason="CrashLoopBackOff",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_container_status_terminated_reason{namespace="team",pod="crash-0",container="serve",reason="Error",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_container_status_last_terminated_reason{namespace="team",pod="crash-0",container="serve",reason="Error",odh_federation_source="model-resources"}'
+        values: '1x10'
+      # Forged series without provenance must be ignored.
+      - series: 'kube_pod_status_phase{namespace="team",pod="forged",phase="Running"}'
+        values: '1x10'
+      - series: 'kube_deployment_spec_replicas{namespace="team",deployment="forged",odh_federation_source="forged"}'
+        values: '9x10'
+    promql_expr_test:
+      - expr: workload_desired_replicas
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_desired_replicas{namespace="team",workload_kind="Deployment",workload="model-a"}'
+            value: 2
+          - labels: 'workload_desired_replicas{namespace="team",workload_kind="StatefulSet",workload="worker"}'
+            value: 3
+      - expr: workload_ready_replicas
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_ready_replicas{namespace="team",workload_kind="Deployment",workload="model-a"}'
+            value: 1
+          - labels: 'workload_ready_replicas{namespace="team",workload_kind="StatefulSet",workload="worker"}'
+            value: 3
+      - expr: workload_available_replicas
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_available_replicas{namespace="team",workload_kind="Deployment",workload="model-a"}'
+            value: 1
+          - labels: 'workload_available_replicas{namespace="team",workload_kind="StatefulSet",workload="worker"}'
+            value: 3
+      - expr: workload_updated_replicas
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_updated_replicas{namespace="team",workload_kind="Deployment",workload="model-a"}'
+            value: 2
+          - labels: 'workload_updated_replicas{namespace="team",workload_kind="StatefulSet",workload="worker"}'
+            value: 3
+      # Only the active phase is emitted.
+      - expr: workload_pod_phase
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_phase{namespace="team",pod="model-a-xyz",phase="Running"}'
+            value: 1
+          - labels: 'workload_pod_phase{namespace="team",pod="train-0",phase="Pending"}'
+            value: 1
+      - expr: workload_pod_ready{condition="true"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_ready{namespace="team",pod="model-a-xyz",condition="true"}'
+            value: 1
+      - expr: workload_pod_unschedulable
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_unschedulable{namespace="team",pod="train-0"}'
+            value: 1
+      - expr: workload_pod_pending_seconds
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_pending_seconds{namespace="team",pod="train-0"}'
+            value: 50
+      - expr: workload_pod_scheduled_time
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_scheduled_time{namespace="team",pod="model-a-xyz"}'
+            value: 5
+      - expr: workload_pod_start_time
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_start_time{namespace="team",pod="model-a-xyz"}'
+            value: 6
+      - expr: workload_container_restarts_total
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_container_restarts_total{namespace="team",pod="model-a-xyz",container="serve"}'
+            value: 0
+          - labels: 'workload_container_restarts_total{namespace="team",pod="crash-0",container="serve"}'
+            value: 5
+      - expr: workload_container_waiting_reason{reason="CrashLoopBackOff"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_container_waiting_reason{namespace="team",pod="crash-0",container="serve",reason="CrashLoopBackOff"}'
+            value: 1
+      - expr: workload_container_terminated
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_container_terminated{namespace="team",pod="crash-0",container="serve",reason="Error"}'
+            value: 1
+      - expr: workload_container_last_terminated_reason
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_container_last_terminated_reason{namespace="team",pod="crash-0",container="serve",reason="Error"}'
+            value: 1
+      # Only the controller owner is recorded.
+      - expr: workload_pod_owner
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_owner{namespace="team",pod="model-a-xyz",owner_kind="ReplicaSet",owner_name="model-a-6d4"}'
+            value: 1
+          - labels: 'workload_pod_owner{namespace="team",pod="train-0",owner_kind="Job",owner_name="train"}'
+            value: 1
+      - expr: workload_replicaset_owner
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_replicaset_owner{namespace="team",replicaset="model-a-6d4",owner_kind="Deployment",owner_name="model-a"}'
+            value: 1
+      # ReplicaSet resolves to Deployment; Job maps directly.
+      - expr: workload_pod_workload
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_workload{namespace="team",pod="model-a-xyz",workload_kind="Deployment",workload="model-a"}'
+            value: 1
+          - labels: 'workload_pod_workload{namespace="team",pod="train-0",workload_kind="Job",workload="train"}'
+            value: 1
+      # Forged series produce no rule output under their own identity.
+      - expr: workload_pod_phase{pod="forged"}
+        eval_time: 60s
+        exp_samples: []
+      - expr: workload_desired_replicas{workload="forged"}
+        eval_time: 60s
+        exp_samples: []
+  # Recreated StatefulSet pod: uid keeps old/new generations separate.
+  - interval: 30s
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="team",pod="worker-0",uid="old-uid",phase="Running",odh_federation_source="model-resources"}'
+        values: '1x3'
+      - series: 'kube_pod_status_phase{namespace="team",pod="worker-0",uid="new-uid",phase="Pending",odh_federation_source="model-resources"}'
+        values: '1x3'
+      - series: 'kube_pod_status_ready{namespace="team",pod="worker-0",uid="old-uid",condition="true",odh_federation_source="model-resources"}'
+        values: '1x3'
+      - series: 'kube_pod_status_ready{namespace="team",pod="worker-0",uid="new-uid",condition="true",odh_federation_source="model-resources"}'
+        values: '0x3'
+      - series: 'kube_pod_container_status_restarts_total{namespace="team",pod="worker-0",uid="old-uid",container="serve",odh_federation_source="model-resources"}'
+        values: '7x3'
+      - series: 'kube_pod_container_status_restarts_total{namespace="team",pod="worker-0",uid="new-uid",container="serve",odh_federation_source="model-resources"}'
+        values: '0x3'
+      - series: 'kube_pod_owner{namespace="team",pod="worker-0",uid="old-uid",owner_kind="StatefulSet",owner_name="worker",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x3'
+      - series: 'kube_pod_owner{namespace="team",pod="worker-0",uid="new-uid",owner_kind="StatefulSet",owner_name="worker",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x3'
+    promql_expr_test:
+      - expr: workload_pod_phase{pod="worker-0"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_phase{namespace="team",pod="worker-0",uid="old-uid",phase="Running"}'
+            value: 1
+          - labels: 'workload_pod_phase{namespace="team",pod="worker-0",uid="new-uid",phase="Pending"}'
+            value: 1
+      # Without uid this would report the old generation as ready.
+      - expr: workload_pod_ready{pod="worker-0",condition="true"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_ready{namespace="team",pod="worker-0",uid="old-uid",condition="true"}'
+            value: 1
+          - labels: 'workload_pod_ready{namespace="team",pod="worker-0",uid="new-uid",condition="true"}'
+            value: 0
+      # Without uid max() would keep the old generation's restart count.
+      - expr: workload_container_restarts_total{pod="worker-0"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_container_restarts_total{namespace="team",pod="worker-0",uid="old-uid",container="serve"}'
+            value: 7
+          - labels: 'workload_container_restarts_total{namespace="team",pod="worker-0",uid="new-uid",container="serve"}'
+            value: 0
+      - expr: workload_pod_workload{pod="worker-0"}
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_workload{namespace="team",pod="worker-0",uid="old-uid",workload_kind="StatefulSet",workload="worker"}'
+            value: 1
+          - labels: 'workload_pod_workload{namespace="team",pod="worker-0",uid="new-uid",workload_kind="StatefulSet",workload="worker"}'
+            value: 1
+  # Same-name ReplicaSet replacement: the federation exporter serves the last
+  # label set for up to 90s, so one replicaset reports both the stale and the
+  # current controller owner. The ambiguous replicaset is dropped from the
+  # owner map instead of failing the group_left join in workload_pod_workload.
+  - interval: 30s
+    input_series:
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-c-5ab",owner_kind="Deployment",owner_name="legacy-model-c",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-c-5ab",owner_kind="Deployment",owner_name="model-c",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_owner{namespace="team",pod="model-c-abc",owner_kind="ReplicaSet",owner_name="model-c-5ab",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      # An unambiguous replicaset in the same namespace still resolves.
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-d-7ef",owner_kind="Deployment",owner_name="model-d",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+      - series: 'kube_pod_owner{namespace="team",pod="model-d-abc",owner_kind="ReplicaSet",owner_name="model-d-7ef",owner_is_controller="true",odh_federation_source="model-resources"}'
+        values: '1x10'
+    promql_expr_test:
+      # The ambiguous replicaset is absent; the unambiguous one is mapped.
+      - expr: workload_replicaset_owner
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_replicaset_owner{namespace="team",replicaset="model-d-7ef",owner_kind="Deployment",owner_name="model-d"}'
+            value: 1
+      # The ambiguous pod is omitted; the unambiguous pod still maps.
+      - expr: workload_pod_workload
+        eval_time: 60s
+        exp_samples:
+          - labels: 'workload_pod_workload{namespace="team",pod="model-d-abc",workload_kind="Deployment",workload="model-d"}'
+            value: 1

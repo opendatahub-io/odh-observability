@@ -14,9 +14,17 @@
       "type": "string",
       "description": "Namespace for all operator resources"
     },
+    "otelOperatorNamespace": {
+      "type": "string",
+      "description": "Namespace of the active OpenTelemetry Operator service account. Empty omits supplemental cert-manager RBAC."
+    },
     "monitoringNamespace": {
       "type": "string",
-      "description": "Namespace where Monitoring operands are deployed. Defaults to operatorNamespace when empty."
+      "description": "Namespace where Monitoring operands are deployed, and the only namespace allowed to scrape operator metrics. Defaults to operatorNamespace when empty."
+    },
+    "gatewayNamespace": {
+      "type": "string",
+      "description": "Namespace containing the external router or gateway. Empty uses the OpenShift ingress policy-group selector."
     },
     "image": {
       "type": "object",
@@ -109,6 +117,24 @@
           "minimum": 1,
           "maximum": 65535,
           "description": "Webhook listener port"
+        },
+        "failurePolicy": {
+          "type": "string",
+          "enum": ["Ignore", "Fail"],
+          "description": "Webhook failure policy: Ignore (fail open) or Fail (fail closed)"
+        },
+        "probe": {
+          "type": "object",
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "description": "Namespace for the webhook admission probe canary. Defaults to <fullname>-webhook-probe when empty."
+            },
+            "createNamespace": {
+              "type": "boolean",
+              "description": "Create and label the probe namespace. When false it must already exist with monitoring.opendatahub.io/scrape=true."
+            }
+          }
         }
       }
     },
@@ -126,6 +152,38 @@
         "secretName": {
           "type": "string",
           "description": "TLS secret name for webhook certs"
+        }
+      }
+    },
+    "webhookIngressCIDRs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "description": "CIDRs allowed to reach the admission webhook on TCP 9443. Defaults are the OpenShift and ROSA install defaults. Replace the machine CIDR when the cluster was created with a different one."
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Operator metrics scrape settings.",
+      "properties": {
+        "prometheusServiceAccount": {
+          "type": "string",
+          "description": "Prometheus ServiceAccount granted get on /metrics. The MonitoringStack creates it as <name>-prometheus in monitoringNamespace."
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a ServiceMonitor. Enable only after the monitoring.rhobs ServiceMonitor CRD is installed."
+            },
+            "apiVersion": {
+              "type": "string",
+              "description": "API version of the operator ServiceMonitor."
+            }
+          }
         }
       }
     },

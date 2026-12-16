@@ -11,11 +11,16 @@ and limits of `200m` CPU and `512Mi` memory. The operator includes the stock
 Korrel8r rules and pins the stores to RHOAI backends:
 
 The default container is the Korrel8r image from Cluster Observability Operator
-1.5.3. This build supports traversal-wide object and query limits and cancels
-searches under memory pressure. Releases can override the image through
-`RELATED_IMAGE_KORREL8R_IMAGE`; an override must support these tuning settings.
+1.5.6 (Korrel8r 0.13.x). This build supports traversal-wide object and query
+limits, cancels searches under memory pressure, and supports the namespaced
+metric URL and `?namespace=` query suffix. Releases can override the image
+through `RELATED_IMAGE_KORREL8R_IMAGE`; an override must be Korrel8r 0.13.0 or
+later.
 
-- metrics: the RHOAI `ThanosQuerier` on port `10902`;
+- metrics: the namespace-gated `data-science-thanos-querier-proxy` on port
+  `8443`, for both the main and namespaced metric URLs. The caller's token is
+  forwarded and authorized for the `?namespace=` value; queries without that
+  suffix are refused, and Korrel8r cannot reach the Querier's `10902` port;
 - traces: the RHOAI Tempo gateway and the monitoring-namespace tenant;
 - logs: the RHOAI LokiStack `application` tenant, which is the RHOAI
   inference-log tenant in OpenShift logging mode. When that store is
@@ -99,6 +104,20 @@ host-network API endpoint, a namespace-only TCP/443 rule may not be sufficient
 for TokenReview or direct pod-log traffic. Treat an authenticated request that
 hangs or times out as a NetworkPolicy validation failure; do not record the
 expected `200` until the actual API-server path is allow-listed.
+
+The rendered `korrel8r` NetworkPolicy records this decision in its metadata:
+EndpointSlice addresses are the only standard-NetworkPolicy API-server peers
+(`platform.opendatahub.io/api-server-access=endpoint-slice-addresses`), while
+node-sourced API-server traffic is an explicit exception
+(`platform.opendatahub.io/api-server-node-source=explicit-exception`). That
+annotation is descriptive only; it does not change NetworkPolicy evaluation.
+The operator does not install a host-network NetworkPolicy or an
+`AdminNetworkPolicy` for this path. The owning control, when present, is the
+cluster platform/network-admin configuration for host-network or external
+control-plane traffic, whose scope must cover the API-server-to-workload path.
+If that control is absent, qualify the exception against the live cluster and
+report direct Kubernetes API traffic as an explicit limitation rather than as
+standard-NetworkPolicy protection.
 
 In a second terminal, use the caller’s token. Korrel8r forwards the bearer
 token to Loki and Tempo; it does not use only its ServiceAccount token as a
@@ -189,8 +208,8 @@ Acceptance results from a known RHOAI pod are:
 For a complete three-edge end-to-end check, enable all of metrics, traces, and
 logs, then use a RHOAI-owned workload that exposes a scraped metric, emits OTLP
 traces to the data-science collector, and writes to stdout. Verify the metric
-independently in Thanos using
-`exported_namespace`/`exported_pod`, then send the bounded Korrel8r goals
+independently in Thanos using the canonical `namespace`/`pod` labels, then send
+the bounded Korrel8r goals
 request. The response must contain the three edges from `k8s:Pod.v1` to
 `metric:metric`, `trace:span`, and `log:application`. Check that the
 ClusterLogForwarder is `Ready=True` and its Vector DaemonSet has ready pods

@@ -34,8 +34,11 @@ const (
 	envTestTimeout      = "E2E_TEST_TIMEOUT"
 
 	envTestMonitoringNamespace      = "E2E_TEST_MONITORING_NAMESPACE"
+	envTestApplicationsNamespace    = "E2E_TEST_APPLICATIONS_NAMESPACE"
 	envTestMonitoringCRName         = "E2E_TEST_MONITORING_CR_NAME"
 	envTestInstallOperators         = "E2E_TEST_INSTALL_OPERATORS"
+	envTestApplyMonitoringManifest  = "E2E_TEST_APPLY_MONITORING_MANIFEST"
+	envTestCleanupState             = "E2E_TEST_CLEANUP_STATE"
 	envTestAPIMode                  = "E2E_TEST_API_MODE"
 	envTestDSCICRName               = "E2E_TEST_DSCI_CR_NAME"
 	envTestEventuallyTimeout        = "E2E_TEST_EVENTUALLY_TIMEOUT"
@@ -43,6 +46,15 @@ const (
 	envTestConsistentlyTimeout      = "E2E_TEST_CONSISTENTLY_TIMEOUT"
 	envTestConsistentlyPollInterval = "E2E_TEST_CONSISTENTLY_POLL_INTERVAL"
 	envTestOLMTimeout               = "E2E_TEST_OLM_TIMEOUT"
+	envTestCOOChannel               = "E2E_TEST_COO_CHANNEL"
+	envTestCompatibilityReport      = "E2E_TEST_COMPATIBILITY_REPORT"
+	envTestUpgradeEnabled           = "E2E_TEST_UPGRADE_ENABLED"
+	envTestUpgradeOperators         = "E2E_TEST_UPGRADE_OPERATORS"
+	envTestUpgradeCOOChannel        = "E2E_TEST_UPGRADE_COO_CHANNEL"
+	envTestUpgradeTempoChannel      = "E2E_TEST_UPGRADE_TEMPO_CHANNEL"
+	envTestUpgradeReport            = "E2E_TEST_UPGRADE_REPORT"
+	envTestAIGridEnabled            = "E2E_TEST_AI_GRID_ENABLED"
+	envTestAIGridConfig             = "E2E_TEST_AI_GRID_CONFIG"
 )
 
 // TestPackages is set at build time via -ldflags.
@@ -216,8 +228,6 @@ func (r *Runner) execPackages(args []string) int {
 		cmdArgs = append(cmdArgs, "-t", "-p", pkg.Name, pkg.Binary)
 		cmdArgs = append(cmdArgs, testArgs...)
 
-		r.logf("running: %s %s", test2jsonBin, strings.Join(cmdArgs, " "))
-
 		cmd := exec.CommandContext(context.Background(), test2jsonBin, cmdArgs...)
 		cmd.Stdout = r.stdout
 		cmd.Stderr = r.stderr
@@ -240,13 +250,16 @@ func (r *Runner) execPackages(args []string) int {
 	return worstCode
 }
 
-// envToFlags translates E2E_TEST_* environment variables into test binary flags.
-// The flag names here correspond to those registered in tests/e2e/config_test.go.
-func (r *Runner) envToFlags() []string {
+// EnvTestFlags translates E2E_TEST_* environment variables into test binary flags.
+// The flag names correspond to those registered in tests/e2e/config_test.go.
+func EnvTestFlags() []string {
 	envMap := map[string]string{
 		envTestMonitoringNamespace:      "-monitoring-namespace",
+		envTestApplicationsNamespace:    "-applications-namespace",
 		envTestMonitoringCRName:         "-monitoring-cr-name",
 		envTestInstallOperators:         "-install-operators",
+		envTestApplyMonitoringManifest:  "-apply-monitoring-manifest",
+		envTestCleanupState:             "-cleanup-test-state",
 		envTestAPIMode:                  "-api-mode",
 		envTestDSCICRName:               "-dsci-cr-name",
 		envTestEventuallyTimeout:        "-eventually-timeout",
@@ -254,6 +267,15 @@ func (r *Runner) envToFlags() []string {
 		envTestConsistentlyTimeout:      "-consistently-timeout",
 		envTestConsistentlyPollInterval: "-consistently-poll-interval",
 		envTestOLMTimeout:               "-olm-timeout",
+		envTestCOOChannel:               "-coo-channel",
+		envTestCompatibilityReport:      "-compatibility-report",
+		envTestUpgradeEnabled:           "-upgrade-enabled",
+		envTestUpgradeOperators:         "-upgrade-operators",
+		envTestUpgradeCOOChannel:        "-upgrade-coo-channel",
+		envTestUpgradeTempoChannel:      "-upgrade-tempo-channel",
+		envTestUpgradeReport:            "-upgrade-report",
+		envTestAIGridEnabled:            "-ai-grid-enabled",
+		envTestAIGridConfig:             "-ai-grid-config",
 	}
 
 	var flags []string
@@ -263,6 +285,10 @@ func (r *Runner) envToFlags() []string {
 		}
 	}
 	return flags
+}
+
+func (r *Runner) envToFlags() []string {
+	return EnvTestFlags()
 }
 
 func (r *Runner) logf(format string, args ...any) {

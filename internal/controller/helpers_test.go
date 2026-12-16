@@ -28,7 +28,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/opendatahub-io/odh-observability/api/v1alpha1"
 	"github.com/opendatahub-io/odh-observability/internal/controller/gvk"
@@ -241,7 +243,7 @@ func TestListAllNamespacesFiltersSystemAndTerminatingNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := []string{"team-a", "team-b"}
+	want := []string{"redhat-ods-monitoring", "team-a", "team-b"}
 	if len(namespaces) != len(want) {
 		t.Fatalf("expected namespaces %v, got %v", want, namespaces)
 	}
@@ -260,9 +262,80 @@ func TestSyncPrometheusWebTLSCA_NoMetrics(t *testing.T) {
 	m.Spec.Metrics = nil
 
 	cli := fake.NewClientBuilder().WithScheme(s).Build()
-	err := syncPrometheusWebTLSCA(context.Background(), cli, m)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	ready, err := syncPrometheusWebTLSCA(context.Background(), cli, m)
+	if err != nil || !ready {
+		t.Fatalf("expected ready without metrics, got ready=%v error=%v", ready, err)
+	}
+}
+
+func TestSyncHelpersUseConfiguredMonitoringNamespace(t *testing.T) {
+	t.Setenv("MONITORING_NAMESPACE", "custom-monitoring")
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Namespace = ""
+	m.Spec.Metrics = &v1alpha1.Metrics{
+		Storage: &v1alpha1.MetricsStorage{},
+	}
+
+	configMap := &unstructured.Unstructured{}
+	configMap.SetAPIVersion("v1")
+	configMap.SetKind("ConfigMap")
+	configMap.SetNamespace("custom-monitoring")
+	configMap.SetName(prometheusWebTLSCAConfigMapName)
+	_ = unstructured.SetNestedStringMap(configMap.Object, map[string]string{
+		serviceCACertificateKey: "test-ca",
+	}, "data")
+
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      thanosQuerierRouteName,
+			Namespace: "custom-monitoring",
+		},
+		Spec: routev1.RouteSpec{
+			TLS: &routev1.TLSConfig{
+				Termination: routev1.TLSTerminationReencrypt,
+			},
+		},
+		Status: routev1.RouteStatus{
+			Ingress: []routev1.RouteIngress{{Host: "thanos.example.com"}},
+		},
+	}
+
+	s := newTestScheme(t)
+	cli := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(configMap, route).
+		WithStatusSubresource(route).
+		Build()
+
+	ready, err := syncPrometheusWebTLSCA(context.Background(), cli, m)
+	if err != nil || !ready {
+		t.Fatalf("syncPrometheusWebTLSCA: ready=%v error=%v", ready, err)
+	}
+	var secret corev1.Secret
+	if err := cli.Get(context.Background(), types.NamespacedName{
+		Namespace: "custom-monitoring",
+		Name:      prometheusWebTLSCAConfigMapName,
+	}, &secret); err != nil {
+		t.Fatalf("CA Secret was not synchronized in the configured namespace: %v", err)
+	}
+
+	if err := syncThanosQuerierRouteDestinationCA(context.Background(), cli, m); err != nil {
+		t.Fatalf("syncThanosQuerierRouteDestinationCA: %v", err)
+	}
+	if err := cli.Get(context.Background(), types.NamespacedName{
+		Namespace: "custom-monitoring",
+		Name:      thanosQuerierRouteName,
+	}, route); err != nil {
+		t.Fatalf("Thanos route was not found in the configured namespace: %v", err)
+	}
+	if route.Spec.TLS.DestinationCACertificate != "test-ca" {
+		t.Fatalf("Thanos route CA mismatch: got %q", route.Spec.TLS.DestinationCACertificate)
+	}
+
+	if err := syncStatusURL(context.Background(), cli, m); err != nil {
+		t.Fatalf("syncStatusURL: %v", err)
+	}
+	if m.Status.URL != "https://thanos.example.com" {
+		t.Fatalf("status URL mismatch: got %q", m.Status.URL)
 	}
 }
 
@@ -274,9 +347,9 @@ func TestSyncPrometheusWebTLSCA_ConfigMapMissing(t *testing.T) {
 	}
 
 	cli := fake.NewClientBuilder().WithScheme(s).Build()
-	err := syncPrometheusWebTLSCA(context.Background(), cli, m)
-	if err != nil {
-		t.Fatalf("expected no error when ConfigMap missing, got: %v", err)
+	ready, err := syncPrometheusWebTLSCA(context.Background(), cli, m)
+	if err != nil || ready {
+		t.Fatalf("expected pending when ConfigMap missing, got ready=%v error=%v", ready, err)
 	}
 }
 
@@ -297,9 +370,9 @@ func TestSyncPrometheusWebTLSCA_ConfigMapPresent(t *testing.T) {
 	}, "data")
 
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
-	err := syncPrometheusWebTLSCA(context.Background(), cli, m)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	ready, err := syncPrometheusWebTLSCA(context.Background(), cli, m)
+	if err != nil || !ready {
+		t.Fatalf("expected ready after Secret creation, got ready=%v error=%v", ready, err)
 	}
 
 	secret := &unstructured.Unstructured{}
@@ -327,6 +400,16 @@ func TestSyncPrometheusWebTLSCA_ConfigMapPresent(t *testing.T) {
 	if string(decoded) != "-----BEGIN CERTIFICATE-----\ntest-cert\n-----END CERTIFICATE-----" {
 		t.Errorf("decoded cert mismatch: %q", string(decoded))
 	}
+	if err := cli.Delete(context.Background(), secret); err != nil {
+		t.Fatalf("deleting CA Secret: %v", err)
+	}
+	ready, err = syncPrometheusWebTLSCA(context.Background(), cli, m)
+	if err != nil || !ready {
+		t.Fatalf("expected deleted CA Secret to be recreated, got ready=%v error=%v", ready, err)
+	}
+	if err := cli.Get(context.Background(), objKey(m.Spec.Namespace, prometheusWebTLSCAConfigMapName), secret); err != nil {
+		t.Fatalf("CA Secret was not recreated: %v", err)
+	}
 }
 
 func TestSyncPrometheusWebTLSCA_EmptyData(t *testing.T) {
@@ -344,9 +427,9 @@ func TestSyncPrometheusWebTLSCA_EmptyData(t *testing.T) {
 	// No data field at all
 
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
-	err := syncPrometheusWebTLSCA(context.Background(), cli, m)
-	if err != nil {
-		t.Fatalf("expected no error when ConfigMap has no data: %v", err)
+	ready, err := syncPrometheusWebTLSCA(context.Background(), cli, m)
+	if err != nil || ready {
+		t.Fatalf("expected pending when ConfigMap has no data, got ready=%v error=%v", ready, err)
 	}
 }
 
@@ -413,6 +496,99 @@ func TestSyncThanosQuerierRouteDestinationCA_NoRouteOrCA(t *testing.T) {
 	if err := syncThanosQuerierRouteDestinationCA(context.Background(), cli, m); err != nil {
 		t.Fatalf("empty ConfigMap should not fail reconciliation: %v", err)
 	}
+}
+
+func TestSyncThanosQuerierRouteDestinationCA_SkipsOptedOut(t *testing.T) {
+	s := newTestScheme(t)
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{
+		Storage: &v1alpha1.MetricsStorage{},
+	}
+
+	const ca = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+	cm := &unstructured.Unstructured{}
+	cm.SetAPIVersion("v1")
+	cm.SetKind("ConfigMap")
+	cm.SetNamespace(m.Spec.Namespace)
+	cm.SetName(prometheusWebTLSCAConfigMapName)
+	_ = unstructured.SetNestedStringMap(cm.Object, map[string]string{serviceCACertificateKey: ca}, "data")
+
+	t.Run("managed Route is patched", func(t *testing.T) {
+		managedRoute := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      thanosQuerierRouteName,
+				Namespace: m.Spec.Namespace,
+			},
+			Spec: routev1.RouteSpec{
+				TLS: &routev1.TLSConfig{
+					Termination: routev1.TLSTerminationReencrypt,
+				},
+			},
+		}
+
+		var patchedCA string
+		patchCalls := 0
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(cm, managedRoute).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					patchCalls++
+					if route, ok := obj.(*routev1.Route); ok && route.Spec.TLS != nil {
+						patchedCA = route.Spec.TLS.DestinationCACertificate
+					}
+					return nil
+				},
+			}).Build()
+
+		if err := syncThanosQuerierRouteDestinationCA(context.Background(), cli, m); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if patchCalls != 1 {
+			t.Fatalf("expected 1 Patch call on managed Route, got %d", patchCalls)
+		}
+		if patchedCA != ca {
+			t.Fatalf("patched destination CA mismatch: want %q, got %q", ca, patchedCA)
+		}
+	})
+
+	t.Run("opted-out Route is skipped without patching", func(t *testing.T) {
+		optedOutRoute := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        thanosQuerierRouteName,
+				Namespace:   m.Spec.Namespace,
+				Annotations: map[string]string{"opendatahub.io/managed": "false"},
+			},
+			Spec: routev1.RouteSpec{
+				TLS: &routev1.TLSConfig{
+					Termination:              routev1.TLSTerminationReencrypt,
+					DestinationCACertificate: "custom-ca",
+				},
+			},
+		}
+
+		patchCalls := 0
+		cli := fake.NewClientBuilder().WithScheme(s).WithObjects(cm, optedOutRoute).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					patchCalls++
+					return nil
+				},
+			}).Build()
+
+		if err := syncThanosQuerierRouteDestinationCA(context.Background(), cli, m); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if patchCalls != 0 {
+			t.Fatalf("expected no Patch calls on opted-out Route, got %d", patchCalls)
+		}
+
+		got := &routev1.Route{}
+		if err := cli.Get(context.Background(), objKey(m.Spec.Namespace, thanosQuerierRouteName), got); err != nil {
+			t.Fatalf("reading Route: %v", err)
+		}
+		if got.Spec.TLS.DestinationCACertificate != "custom-ca" {
+			t.Fatalf("opted-out Route should not be mutated: want %q, got %q", "custom-ca", got.Spec.TLS.DestinationCACertificate)
+		}
+	})
 }
 
 // --- syncStatusURL ---
@@ -504,6 +680,33 @@ func TestSyncStatusURL_NoIngress(t *testing.T) {
 	// preserves the existing URL.
 	if m.Status.URL != "https://stale.example.com" {
 		t.Errorf("Status.URL: want preserved stale value, got %q", m.Status.URL)
+	}
+}
+
+func TestSyncStatusURL_ReadsOptedOutUnlabeledRoute(t *testing.T) {
+	s := newTestScheme(t)
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{
+		Storage: &v1alpha1.MetricsStorage{},
+	}
+
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        thanosQuerierRouteName,
+			Namespace:   m.Spec.Namespace,
+			Annotations: map[string]string{"opendatahub.io/managed": "false"},
+		},
+		Status: routev1.RouteStatus{
+			Ingress: []routev1.RouteIngress{{Host: "opted-out.example.com"}},
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(route).WithStatusSubresource(route).Build()
+	if err := syncStatusURL(context.Background(), cli, m); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if m.Status.URL != "https://opted-out.example.com" {
+		t.Errorf("Status.URL: want %q, got %q", "https://opted-out.example.com", m.Status.URL)
 	}
 }
 
@@ -634,6 +837,7 @@ func TestIsReservedName(t *testing.T) {
 		want bool
 	}{
 		{"prometheus", true},
+		{"prometheus/federation", true},
 		{"otlp/tempo", true},
 		{"otlp/custom", false},
 		{"debug", false},

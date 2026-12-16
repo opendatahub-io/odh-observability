@@ -5,6 +5,11 @@ metadata:
   namespace: {{.Namespace}}
   labels:
     platform.opendatahub.io/part-of: monitoring
+  annotations:
+    # Informational contract only: host-network API-server traffic is outside
+    # this workload policy and must be covered or qualified by the cluster platform.
+    platform.opendatahub.io/api-server-access: endpoint-slice-addresses
+    platform.opendatahub.io/api-server-node-source: explicit-exception
 spec:
   podSelector:
     matchLabels:
@@ -12,14 +17,9 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{.Namespace}}
-      ports:
-        - protocol: TCP
-          port: 8443
+  # No stable in-cluster caller is owned or exposed by this module. Keep the
+  # query service ingress-denied until an approved caller has stable labels.
+  ingress: []
   egress:
     - to:
         - namespaceSelector:
@@ -51,5 +51,15 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    {{- if .MetricsStorage }}
+    # Metrics go only through the namespace-gated proxy lane; the raw
+    # Querier port is deliberately not reachable. The proxy exists only
+    # with metrics storage, so trace/log-only deployments get no rule.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: data-science-thanos-querier-proxy
+      ports:
         - protocol: TCP
-          port: 10902
+          port: 8443
+    {{- end }}

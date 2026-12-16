@@ -8,7 +8,9 @@ metadata:
 spec:
   podSelector:
     matchLabels:
+      app.kubernetes.io/instance: data-science-perses
       app.kubernetes.io/managed-by: perses-operator
+      app.kubernetes.io/name: data-science-perses
   policyTypes:
     - Ingress
   ingress:
@@ -22,6 +24,12 @@ spec:
       - namespaceSelector:
           matchLabels:
             kubernetes.io/metadata.name: openshift-operators
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: perses-operator
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: openshift-operators-redhat
         podSelector:
           matchLabels:
             app.kubernetes.io/name: perses-operator

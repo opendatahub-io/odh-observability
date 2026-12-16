@@ -1,4 +1,6 @@
 {{- if .AcceleratorMetrics }}
+{{- $clockEventNames := "gpu_idle|clocks_setting|hw_slowdown|sync_boost|sw_thermal|hw_thermal|hw_power_brake|display_clocks" -}}
+{{- $clockEventSelector := printf "accelerator_gpu_clock_event_observations{clock_event=~%q}" $clockEventNames -}}
 apiVersion: monitoring.rhobs/v1
 kind: PrometheusRule
 metadata:
@@ -13,7 +15,9 @@ spec:
       rules:
         # Align with OpenShift accelerator dashboard metric names on the data-science
         # MonitoringStack. Source series come from OTC DCGM scrape (canonical DCGM_FI_*
-        # names; GPU util is 0-1 after transform/gpu_metrics).
+        # names; GPU util is 0-1 after transform/gpu_metrics). The collector
+        # ServiceMonitor promotes workload identity only for the isolated
+        # built-in DCGM receiver; untrusted monitor labels stay unpromoted.
         - record: accelerator_gpu_utilization
           expr: DCGM_FI_DEV_GPU_UTIL * 100
           labels:
@@ -29,6 +33,151 @@ spec:
             vendor: nvidia
         - record: accelerator_power_usage_watts
           expr: DCGM_FI_DEV_POWER_USAGE
+          labels:
+            vendor: nvidia
+        # XID is the last error code; both spellings are aliases for the same
+        # DCGM field. ECC counters are volatile totals since the last reset.
+        - record: accelerator_gpu_xid_errors
+          expr: DCGM_FI_DEV_XID_ERRORS or DCGM_FI_DEV_XID_ERROR
+          labels:
+            vendor: nvidia
+        - record: accelerator_gpu_ecc_sbe_volatile_total
+          expr: DCGM_FI_DEV_ECC_SBE_VOL_TOTAL
+          labels:
+            vendor: nvidia
+        - record: accelerator_gpu_ecc_dbe_volatile_total
+          expr: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
+          labels:
+            vendor: nvidia
+        # Preserve the legacy bitmask only for exporters that still emit it.
+        # Current exporters expose clock events as labeled windowed counts;
+        # those are recorded separately below and never decoded as a bitmask.
+        - record: accelerator_gpu_clock_throttle_reasons
+          expr: DCGM_FI_DEV_CLOCK_THROTTLE_REASONS
+          labels:
+            vendor: nvidia
+        # The exporter-owned metric is a gauge counting observations in its
+        # configured window. Retain its clock_event and window labels here so
+        # consumers can distinguish counts from the normalized active-reason
+        # signal below.
+        - record: accelerator_gpu_clock_event_observations
+          expr: DCGM_EXP_CLOCK_EVENTS_COUNT
+          labels:
+            vendor: nvidia
+        # Convert positive window counts to value 1 and normalize NVIDIA's
+        # `power_cap` label to the established `sw_power_cap` vocabulary.
+        # Drop source-only labels so the normalized series has the same label
+        # contract as the legacy bitmask decoder. Unknown event labels are
+        # deliberately ignored.
+        - record: accelerator_gpu_clock_throttle_reason
+          expr: >-
+            label_replace(
+              label_replace(
+                label_replace(
+                  (({{$clockEventSelector}} > bool 0)
+                    and ({{$clockEventSelector}} > 0)),
+                  "reason", "$1", "clock_event", "({{$clockEventNames}})"
+                ),
+                "clock_event", "", "clock_event", ".+"
+              ),
+              "window_size_in_ms", "", "window_size_in_ms", ".+"
+            )
+            or label_replace(
+              label_replace(
+                label_replace(
+                  ((accelerator_gpu_clock_event_observations{clock_event="power_cap"} > bool 0)
+                    and (accelerator_gpu_clock_event_observations{clock_event="power_cap"} > 0)),
+                  "reason", "sw_power_cap", "clock_event", "power_cap"
+                ),
+                "clock_event", "", "clock_event", ".+"
+              ),
+              "window_size_in_ms", "", "window_size_in_ms", ".+"
+            )
+            or label_replace((accelerator_gpu_clock_throttle_reasons % 2) > 0, "reason", "gpu_idle", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 2) % 2) > 0, "reason", "clocks_setting", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 4) % 2) > 0, "reason", "sw_power_cap", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 8) % 2) > 0, "reason", "hw_slowdown", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 16) % 2) > 0, "reason", "sync_boost", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 32) % 2) > 0, "reason", "sw_thermal", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 64) % 2) > 0, "reason", "hw_thermal", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 128) % 2) > 0, "reason", "hw_power_brake", "", "")
+            or label_replace((floor(accelerator_gpu_clock_throttle_reasons / 256) % 2) > 0, "reason", "display_clocks", "", "")
+          labels:
+            vendor: nvidia
+        # Correlate trusted DCGM workload attribution with inference request
+        # counters. The identity rules require a non-empty inference identity
+        # and record one series per identity, while the identity count records
+        # how many identities each pod exposes. The final join preserves the
+        # GPU value, attaches the inference identity, and excludes pods with
+        # multiple identities to keep group_left unambiguous. If either side is
+        # absent, no correlated series is emitted; the device-level accelerator
+        # rules above remain available.
+        - record: accelerator_vllm_inference_identity
+          expr: >-
+            (count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)
+          labels:
+            vendor: nvidia
+        - record: accelerator_vllm_inference_identity_count
+          expr: >-
+            count by(namespace,pod) (accelerator_vllm_inference_identity)
+          labels:
+            vendor: nvidia
+        - record: accelerator_gpu_utilization_inference
+          expr: >-
+            accelerator_gpu_utilization{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        # Enrich all four health gauges using the same unambiguous identity
+        # contract as utilization. Missing trusted pod mapping emits no workload
+        # series; device-level health records above remain available.
+        - record: accelerator_memory_used_bytes_inference
+          expr: >-
+            accelerator_memory_used_bytes{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        - record: accelerator_temperature_celsius_inference
+          expr: >-
+            accelerator_temperature_celsius{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        - record: accelerator_power_usage_watts_inference
+          expr: >-
+            accelerator_power_usage_watts{odh_dcgm_source="verified",namespace!="",pod!="",odh_dcgm_workload_namespace!="",odh_dcgm_workload_pod!=""}
+            * on(namespace,pod) group_left(llm_isvc_name)
+            (
+            accelerator_vllm_inference_identity
+            unless on(namespace,pod)
+            (accelerator_vllm_inference_identity_count > 1)
+            )
+          labels:
+            vendor: nvidia
+        # Apply rate to the original exporter counters so ECC resets are
+        # handled before any enrichment/aggregation. These diagnostics express
+        # errors per second over five minutes; the *_total records remain totals.
+        - record: accelerator_gpu_ecc_sbe_errors_per_second
+          expr: rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])
+          labels:
+            vendor: nvidia
+        - record: accelerator_gpu_ecc_dbe_errors_per_second
+          expr: rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])
           labels:
             vendor: nvidia
 {{- end }}

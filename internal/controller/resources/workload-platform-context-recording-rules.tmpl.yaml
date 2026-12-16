@@ -1,0 +1,50 @@
+apiVersion: monitoring.rhobs/v1
+kind: PrometheusRule
+metadata:
+  name: data-science-workload-platform-context-recording-rules
+  namespace: {{.Namespace}}
+  labels:
+    platform.opendatahub.io/part-of: monitoring
+spec:
+  groups:
+    # Only namespace/pod-linked placement is promoted to the tenant lane.
+    # Raw node conditions, capacity, allocatable, and network counters are
+    # deliberately not federated by this contract. Network counters are
+    # withdrawn until the source can exclude HostNetwork pods before they
+    # enter tenant storage.
+    - name: rhoai.workload.placement
+      interval: 30s
+      rules:
+        # kube_pod_info is the KSM placement and pod-generation source. The
+        # collector reduces its broad metadata to namespace, pod, UID, and
+        # node before it enters the tenant store. Keep the UID so pod-name
+        # reuse does not silently merge generations.
+        - record: workload_pod_node
+          expr: >-
+            (
+              max by (namespace, pod, uid, node)
+              (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", node!=""} == 1)
+            )
+            unless on (namespace, pod, uid)
+            (
+              count by (namespace, pod, uid)
+              (
+                max by (namespace, pod, uid, node)
+                (kube_pod_info{odh_federation_source="model-resources", namespace!="", pod!="", node!=""} == 1)
+              ) > 1
+            )
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # kube_pod_status_reason is filtered at federation time to Evicted.
+        # A missing series is unknown/not observed, not a zero-valued
+        # no-eviction assertion.
+        - record: workload_pod_evicted
+          expr: >-
+            max by (namespace, pod, uid)
+            (kube_pod_status_reason{odh_federation_source="model-resources", namespace!="", pod!="", reason="Evicted"} == 1)
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}

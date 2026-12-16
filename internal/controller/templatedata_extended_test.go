@@ -25,7 +25,10 @@ import (
 	"time"
 
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,7 +40,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/opendatahub-io/odh-observability/api/v1alpha1"
+	"github.com/opendatahub-io/odh-observability/internal/controller/gvk"
 )
+
+func TestMain(m *testing.M) {
+	// Reconcile refuses to render the method-gate sidecar without OPERATOR_IMAGE.
+	// Production sets it on the operator Deployment; tests use a stand-in.
+	if os.Getenv("OPERATOR_IMAGE") == "" {
+		os.Setenv("OPERATOR_IMAGE", "example.invalid/odh-observability:test")
+	}
+	os.Exit(m.Run())
+}
 
 // --- checkMonitoringPreconditions ---
 
@@ -50,6 +63,36 @@ func registerOperatorCondition(s *kruntime.Scheme) {
 	}, &unstructured.UnstructuredList{})
 }
 
+func TestSplitLokiStacksUseIndependentSizes(t *testing.T) {
+	s := newActionsTestScheme(t)
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.UsageLogs = &v1alpha1.UsageLogs{
+		Storage: &v1alpha1.LokiStorageConfig{Type: "s3", SecretName: "usage-secret"},
+		Size:    "1x.demo",
+	}
+	m.Spec.Logs = &v1alpha1.Logs{
+		Storage: &v1alpha1.LokiStorageConfig{Type: "s3", SecretName: "logs-secret"},
+		Size:    "1x.small",
+	}
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(kubernetesAPIServerEndpointSlice()).Build()
+	data, err := buildTemplateData(context.Background(), cli, m, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ template, name, size string }{
+		{UsageLogsLokiStackTemplate, usageLogsLokiStackResourceName, "1x.demo"},
+		{LokiStackTemplate, lokiStackResourceName, "1x.small"},
+	} {
+		stack := findRenderedResource(t, renderObservabilityTemplate(t, tt.template, data), "LokiStack", tt.name)
+		if size, _, _ := unstructured.NestedString(stack.Object, "spec", "size"); size != tt.size {
+			t.Errorf("%s size = %q, want %q", tt.name, size, tt.size)
+		}
+	}
+	if endpoint, _ := data["UsageLogsEndpoint"].(string); !strings.Contains(endpoint, usageLogsLokiStackResourceName+"-gateway-http.") {
+		t.Errorf("usage collector endpoint points at the wrong stack: %q", endpoint)
+	}
+}
+
 func registerClusterExtension(s *kruntime.Scheme) {
 	s.AddKnownTypeWithName(schema.GroupVersionKind{
 		Group: "olm.operatorframework.io", Version: "v1", Kind: "ClusterExtension",
@@ -57,6 +100,52 @@ func registerClusterExtension(s *kruntime.Scheme) {
 	s.AddKnownTypeWithName(schema.GroupVersionKind{
 		Group: "olm.operatorframework.io", Version: "v1", Kind: "ClusterExtensionList",
 	}, &unstructured.UnstructuredList{})
+}
+
+// TestClusterNamePreservesIdentityAcrossLookupFailure pins the
+// success → temporary failure → recovery sequence for the cluster identity:
+// an unavailable API is not a failed observation, so the established name
+// stands until the lookup recovers, while a confirmed absence of the
+// Infrastructure CR legitimately unsets the label. Deliberately not
+// parallel: clusterName caches the last observed identity at package scope.
+func TestClusterNamePreservesIdentityAcrossLookupFailure(t *testing.T) {
+	t.Setenv("CLUSTER_NAME", "")
+	rememberClusterName("")
+	t.Cleanup(func() { rememberClusterName("") })
+
+	s := kruntime.NewScheme()
+	s.AddKnownTypeWithName(gvk.Infrastructure, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(gvk.Infrastructure.GroupVersion().WithKind("InfrastructureList"), &unstructured.UnstructuredList{})
+
+	infrastructure := func(name string) *unstructured.Unstructured {
+		infra := &unstructured.Unstructured{}
+		infra.SetGroupVersionKind(gvk.Infrastructure)
+		infra.SetName("cluster")
+		require.NoError(t, unstructured.SetNestedField(infra.Object, name, "status", "infrastructureName"))
+		return infra
+	}
+
+	// Success: the identity is established.
+	established := fake.NewClientBuilder().WithScheme(s).WithObjects(infrastructure("prod-a")).Build()
+	assert.Equal(t, "prod-a", clusterName(context.Background(), established))
+
+	// Temporary failure: the API is unavailable, not absent — the
+	// established identity stands instead of unlabeling published series.
+	unavailable := fake.NewClientBuilder().WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				return k8serr.NewServiceUnavailable("apiserver restarting")
+			},
+		}).Build()
+	assert.Equal(t, "prod-a", clusterName(context.Background(), unavailable))
+
+	// Recovery: the lookup works again, and a changed name is adopted.
+	recovered := fake.NewClientBuilder().WithScheme(s).WithObjects(infrastructure("prod-b")).Build()
+	assert.Equal(t, "prod-b", clusterName(context.Background(), recovered))
+
+	// Confirmed absence: the CR is gone, so the label is legitimately unset.
+	absent := fake.NewClientBuilder().WithScheme(s).Build()
+	assert.Empty(t, clusterName(context.Background(), absent))
 }
 
 func newOperatorCondition(name string) *unstructured.Unstructured {
@@ -148,6 +237,26 @@ func TestCheckPreconditions_MetricsRequiresOTelAndCOO(t *testing.T) {
 	if !strings.Contains(errStr, "Cluster Observability Operator") {
 		t.Errorf("expected COO error, got: %s", errStr)
 	}
+	if !strings.Contains(errStr, "cert-manager Operator") {
+		t.Errorf("expected cert-manager error, got: %s", errStr)
+	}
+}
+
+func TestCheckPreconditions_MetricsRequiresCertManager(t *testing.T) {
+	s := newTestScheme(t)
+	registerOperatorCondition(s)
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		newOperatorCondition("opentelemetry-operator.v0.158.0-1"),
+		newOperatorCondition("cluster-observability-operator.v1.5.2"),
+	).Build()
+	err := checkMonitoringPreconditions(context.Background(), cli, m)
+	if err == nil || !strings.Contains(err.Error(), "cert-manager Operator") {
+		t.Fatalf("expected missing cert-manager error, got: %v", err)
+	}
 }
 
 func TestCheckPreconditions_ExportersOnlyMetricsDoesNotRequireCOO(t *testing.T) {
@@ -163,6 +272,7 @@ func TestCheckPreconditions_ExportersOnlyMetricsDoesNotRequireCOO(t *testing.T) 
 
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(
 		newOperatorCondition("opentelemetry-operator.v0.158.0-1"),
+		newOperatorCondition("cert-manager-operator.v1.20.1"),
 	).Build()
 	if err := checkMonitoringPreconditions(context.Background(), cli, m); err != nil {
 		t.Fatalf("exporters-only metrics should not require COO, got: %v", err)
@@ -227,8 +337,9 @@ func TestCheckPreconditions_AllOperatorsPresent(t *testing.T) {
 	otel := newOperatorCondition("opentelemetry-operator.v0.100.0")
 	coo := newOperatorCondition("cluster-observability-operator.v1.0.0")
 	tempo := newOperatorCondition("tempo-operator.v2.0.0")
+	certManager := newOperatorCondition("cert-manager-operator.v1.20.1")
 
-	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(otel, coo, tempo).Build()
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(otel, coo, tempo, certManager).Build()
 	err := checkMonitoringPreconditions(context.Background(), cli, m)
 	if err != nil {
 		t.Fatalf("expected no error when all operators present, got: %v", err)
@@ -252,6 +363,7 @@ func TestCheckPreconditions_OLMv1OperatorsPresent(t *testing.T) {
 		newInstalledClusterExtension("otel", opentelemetryOperator),
 		newInstalledClusterExtension("coo", clusterObservabilityOperator),
 		newInstalledClusterExtension("tempo", tempoOperator),
+		newInstalledClusterExtension("cert-manager", certManagerOperator),
 	}
 	cli := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objects...).Build()
 
@@ -346,6 +458,35 @@ func TestCheckPreconditions_UsageLogsRequiresOTelAndLoki(t *testing.T) {
 	}
 }
 
+// Forwarding alone still runs a collector, so the OpenTelemetry operator is still
+// required — but nothing is stored locally, so the Loki operator is not. Reporting Loki
+// here would send an operator installing one for no reason.
+func TestCheckPreconditions_ForwardingOnlyRequiresOTelNotLoki(t *testing.T) {
+	s := newTestScheme(t)
+	registerOperatorCondition(s)
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.UsageLogs = &v1alpha1.UsageLogs{
+		Exporters: map[string]kruntime.RawExtension{
+			"otlphttp/hub": {Raw: []byte(`{"endpoint":"https://hub.example.com/api/logs/v1/infrastructure/otlp"}`)},
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(s).Build()
+	err := checkMonitoringPreconditions(context.Background(), cli, m)
+	if err == nil {
+		t.Fatal("expected error when the OpenTelemetry operator is missing")
+	}
+
+	errStr := err.Error()
+	if !strings.Contains(errStr, "Red Hat build of OpenTelemetry") {
+		t.Errorf("forwarding still needs the OpenTelemetry operator, got: %s", errStr)
+	}
+	if strings.Contains(errStr, "Loki Operator") {
+		t.Errorf("forwarding alone must not require the Loki Operator, got: %s", errStr)
+	}
+}
+
 func TestCheckPreconditions_LogsRequiresLokiAndOpenShiftLogging(t *testing.T) {
 	s := newTestScheme(t)
 	registerOperatorCondition(s)
@@ -406,6 +547,7 @@ func TestCheckPreconditions_AllFeaturesAndOperatorsPresent(t *testing.T) {
 		newOperatorCondition("opentelemetry-operator.v0.158.0-1"),
 		newOperatorCondition("cluster-observability-operator.v1.5.2"),
 		newOperatorCondition("tempo-operator.v0.22.0-2"),
+		newOperatorCondition("cert-manager-operator.v1.20.1"),
 		newOperatorCondition("loki-operator.v6.6.1"),
 		newOperatorCondition("cluster-logging.v6.6.1"),
 	).Build()
@@ -439,6 +581,7 @@ func TestCheckPreconditions_AllFeaturesReportEachMissingOperatorOnce(t *testing.
 	for _, operatorName := range []string{
 		"Red Hat build of OpenTelemetry",
 		"Cluster Observability Operator",
+		"cert-manager Operator",
 		"Tempo Operator",
 		"Loki Operator",
 		"Red Hat OpenShift Logging Operator",
@@ -605,6 +748,102 @@ func TestAddStorageData_EmptyRetention(t *testing.T) {
 	}
 }
 
+// --- addLokiStorageData ---
+
+// TestAddLokiStorageData covers the prefix keeping the two LokiStacks' storage
+// apart. The usage logs stack and the log forwarding stack are separate CRs
+// rendered from the same shaped template, so a key written under the wrong
+// prefix would silently point one stack at the other's storage.
+func TestAddLokiStorageData(t *testing.T) {
+	tests := []struct {
+		name    string
+		prefix  string
+		storage *v1alpha1.LokiStorageConfig
+		want    map[string]any
+	}{
+		{
+			name:   "log forwarding storage lands under the Loki prefix",
+			prefix: "Loki",
+			storage: &v1alpha1.LokiStorageConfig{
+				Type:             "s3",
+				SecretName:       "logs-secret",
+				CredentialMode:   "static",
+				StorageClassName: "logs-sc",
+			},
+			want: map[string]any{
+				"LokiStorageType":           "s3",
+				"LokiStorageSecretName":     "logs-secret",
+				"LokiStorageCredentialMode": "static",
+				"LokiStorageClassName":      "logs-sc",
+			},
+		},
+		{
+			name:   "usage logs storage lands under the UsageLogsLoki prefix",
+			prefix: "UsageLogsLoki",
+			storage: &v1alpha1.LokiStorageConfig{
+				Type:             "s3",
+				SecretName:       "usage-logs-secret",
+				CredentialMode:   "token",
+				StorageClassName: "usage-logs-sc",
+			},
+			want: map[string]any{
+				"UsageLogsLokiStorageType":           "s3",
+				"UsageLogsLokiStorageSecretName":     "usage-logs-secret",
+				"UsageLogsLokiStorageCredentialMode": "token",
+				"UsageLogsLokiStorageClassName":      "usage-logs-sc",
+			},
+		},
+		{
+			name:   "an unset storage class falls back to the default",
+			prefix: "Loki",
+			storage: &v1alpha1.LokiStorageConfig{
+				Type:       "s3",
+				SecretName: "logs-secret",
+			},
+			want: map[string]any{"LokiStorageClassName": defaultLokiStorageClassName},
+		},
+		{
+			// Templates render with missingkey=error, so the keys must exist even
+			// when the stack is not configured — and must be blank rather than
+			// carrying over whatever the other stack set.
+			name:    "an unconfigured stack gets blank keys, not the other stack's",
+			prefix:  "Loki",
+			storage: nil,
+			want: map[string]any{
+				"LokiStorageType":           "",
+				"LokiStorageSecretName":     "",
+				"LokiStorageCredentialMode": "",
+				"LokiStorageClassName":      "",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := make(map[string]any)
+			addLokiStorageData(tt.prefix, tt.storage, data)
+
+			for key, want := range tt.want {
+				got, found := data[key]
+				if !found {
+					t.Errorf("%s was not set", key)
+					continue
+				}
+				if got != want {
+					t.Errorf("%s: want %q, got %v", key, want, got)
+				}
+			}
+
+			// Nothing may be written outside this stack's own prefix.
+			for key := range data {
+				if !strings.HasPrefix(key, tt.prefix+"Storage") {
+					t.Errorf("prefix %q must not write %q", tt.prefix, key)
+				}
+			}
+		})
+	}
+}
+
 // --- addReplicasData ---
 
 func TestAddReplicasData_ExplicitWithStorage(t *testing.T) {
@@ -679,10 +918,17 @@ func TestAddTracesTemplateData_PVBackend(t *testing.T) {
 	if data["SampleRatio"] != "0.5" {
 		t.Errorf("SampleRatio: want '0.5', got %v", data["SampleRatio"])
 	}
+	if data["OtlpEndpoint"] != "https://data-science-collector-collector-headless.test-ns.svc.cluster.local:4317" {
+		t.Errorf("OtlpEndpoint: want collector headless Service endpoint, got %v", data["OtlpEndpoint"])
+	}
 
 	endpoint, ok := data["TempoEndpoint"].(string)
-	if !ok || !strings.Contains(endpoint, "tempomonolithic") {
-		t.Errorf("TempoEndpoint should reference tempomonolithic for PV backend, got: %v", data["TempoEndpoint"])
+	wantMonolithic := "tempo-data-science-tempomonolithic-gateway.test-ns.svc.cluster.local:4317"
+	if !ok || endpoint != wantMonolithic {
+		t.Errorf("TempoEndpoint: want %q, got %v", wantMonolithic, data["TempoEndpoint"])
+	}
+	if data["TempoGatewayService"] != "tempo-data-science-tempomonolithic-gateway" {
+		t.Errorf("TempoGatewayService: want %q, got %v", "tempo-data-science-tempomonolithic-gateway", data["TempoGatewayService"])
 	}
 	if data["Size"] != "10Gi" {
 		t.Errorf("Size: want '10Gi', got %v", data["Size"])
@@ -725,9 +971,13 @@ func TestAddTracesTemplateData_S3Backend(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	want := "tempo-data-science-tempostack-gateway.test-ns.svc.cluster.local:8090"
 	endpoint, ok := data["TempoEndpoint"].(string)
-	if !ok || !strings.Contains(endpoint, "tempostack") {
-		t.Errorf("TempoEndpoint should reference tempostack for S3 backend, got: %v", data["TempoEndpoint"])
+	if !ok || endpoint != want {
+		t.Errorf("TempoEndpoint: want %q, got %v", want, data["TempoEndpoint"])
+	}
+	if data["TempoGatewayService"] != "tempo-data-science-tempostack-gateway" {
+		t.Errorf("TempoGatewayService: want %q, got %v", "tempo-data-science-tempostack-gateway", data["TempoGatewayService"])
 	}
 	if data["Secret"] != "my-s3-secret" {
 		t.Errorf("Secret: want 'my-s3-secret', got %v", data["Secret"])
@@ -747,9 +997,13 @@ func TestAddTracesTemplateData_GCSBackend(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	want := "tempo-data-science-tempostack-gateway.my-ns.svc.cluster.local:8090"
 	endpoint, ok := data["TempoEndpoint"].(string)
-	if !ok || !strings.Contains(endpoint, "tempostack") {
-		t.Errorf("TempoEndpoint should reference tempostack for GCS, got: %v", data["TempoEndpoint"])
+	if !ok || endpoint != want {
+		t.Errorf("TempoEndpoint: want %q, got %v", want, data["TempoEndpoint"])
+	}
+	if data["TempoGatewayService"] != "tempo-data-science-tempostack-gateway" {
+		t.Errorf("TempoGatewayService: want %q, got %v", "tempo-data-science-tempostack-gateway", data["TempoGatewayService"])
 	}
 	if data["Secret"] != "my-gcs-secret" {
 		t.Errorf("Secret: want 'my-gcs-secret', got %v", data["Secret"])
@@ -903,11 +1157,15 @@ func TestAddResourceData(t *testing.T) {
 // --- addImageURLs ---
 
 func TestAddImageURLs_Defaults(t *testing.T) {
-	os.Unsetenv("RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE")
-	os.Unsetenv("RELATED_IMAGE_OSE_PROM_LABEL_PROXY_IMAGE")
+	t.Setenv("RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE", "")
+	t.Setenv("RELATED_IMAGE_OSE_PROM_LABEL_PROXY_IMAGE", "")
+	t.Setenv("OPERATOR_IMAGE", "")
 
 	data := make(map[string]any)
-	addImageURLs(data)
+	err := addImageURLs(data)
+	if err == nil || !strings.Contains(err.Error(), "OPERATOR_IMAGE is empty") {
+		t.Fatalf("empty OPERATOR_IMAGE must fail the reconcile, got %v", err)
+	}
 
 	if data["KubeRBACProxyImage"] == "" {
 		t.Error("KubeRBACProxyImage should have a default")
@@ -920,15 +1178,21 @@ func TestAddImageURLs_Defaults(t *testing.T) {
 func TestAddImageURLs_OverriddenByEnv(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_ODH_KUBE_RBAC_PROXY_IMAGE", "custom-proxy:latest")
 	t.Setenv("RELATED_IMAGE_OSE_PROM_LABEL_PROXY_IMAGE", "custom-prom-proxy:latest")
+	t.Setenv("OPERATOR_IMAGE", "custom-method-gate:latest")
 
 	data := make(map[string]any)
-	addImageURLs(data)
+	if err := addImageURLs(data); err != nil {
+		t.Fatalf("addImageURLs: %v", err)
+	}
 
 	if data["KubeRBACProxyImage"] != "custom-proxy:latest" {
 		t.Errorf("KubeRBACProxyImage: want custom-proxy:latest, got %v", data["KubeRBACProxyImage"])
 	}
 	if data["PromLabelProxyImage"] != "custom-prom-proxy:latest" {
 		t.Errorf("PromLabelProxyImage: want custom-prom-proxy:latest, got %v", data["PromLabelProxyImage"])
+	}
+	if data["HTTPMethodGateImage"] != "custom-method-gate:latest" {
+		t.Errorf("HTTPMethodGateImage: want custom-method-gate:latest, got %v", data["HTTPMethodGateImage"])
 	}
 }
 
@@ -963,7 +1227,7 @@ func TestGetPersesImage_Override(t *testing.T) {
 
 func TestGetKorrel8rImage_Default(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_KORREL8R_IMAGE", "")
-	if got := getKorrel8rImage(); got != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a" {
+	if got := getKorrel8rImage(); got != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3" {
 		t.Errorf("unexpected default Korrel8r image: %q", got)
 	}
 }
@@ -993,11 +1257,49 @@ func TestBuildTemplateData_BasicNoFeatures(t *testing.T) {
 	if data["Metrics"] != false {
 		t.Errorf("Metrics: want false, got %v", data["Metrics"])
 	}
+	if data["BuiltinDCGMScrapeEnabled"] != false {
+		t.Errorf("BuiltinDCGMScrapeEnabled: want false without metrics, got %v", data["BuiltinDCGMScrapeEnabled"])
+	}
 	if data["Traces"] != false {
 		t.Errorf("Traces: want false, got %v", data["Traces"])
 	}
 	if data["PersesAPIVersion"] != "v1alpha2" {
 		t.Errorf("PersesAPIVersion: want 'v1alpha2', got %v", data["PersesAPIVersion"])
+	}
+}
+
+func TestBuildTemplateData_UsesConfiguredGatewayNamespace(t *testing.T) {
+	t.Setenv("GATEWAY_NAMESPACE", "redhat-ods-applications")
+
+	s := newTestScheme(t)
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	cli := fake.NewClientBuilder().WithScheme(s).Build()
+
+	data, err := buildTemplateData(context.Background(), cli, m, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if data["GatewayNamespace"] != "redhat-ods-applications" {
+		t.Fatalf("GatewayNamespace: want %q, got %v", "redhat-ods-applications", data["GatewayNamespace"])
+	}
+}
+
+func TestBuildTemplateData_RejectsInvalidGatewayNamespace(t *testing.T) {
+	tests := map[string]string{
+		"yaml-injection": "openshift-ingress\n- {}",
+		"uppercase":      "UPPERCASE",
+		"too-long":       strings.Repeat("a", 64),
+	}
+	for name, gatewayNamespace := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GATEWAY_NAMESPACE", gatewayNamespace)
+
+			m := newMonitoring(v1alpha1.MonitoringInstanceName)
+			_, err := buildTemplateData(context.Background(), nil, m, "")
+			if err == nil || !strings.Contains(err.Error(), "invalid GATEWAY_NAMESPACE") {
+				t.Fatalf("expected invalid GATEWAY_NAMESPACE error, got %v", err)
+			}
+		})
 	}
 }
 
@@ -1018,7 +1320,7 @@ func TestBuildTemplateData_UsesEffectiveMonitoringNamespace(t *testing.T) {
 	if data["Namespace"] != defaultMonitoringNamespace {
 		t.Errorf("Namespace: want %q, got %v", defaultMonitoringNamespace, data["Namespace"])
 	}
-	if data["UsageLogsEndpoint"] != "https://data-science-lokistack-gateway-http.opendatahub.svc.cluster.local:8080/api/logs/v1/application/otlp" {
+	if data["UsageLogsEndpoint"] != "https://data-science-usage-logs-lokistack-gateway-http.opendatahub.svc.cluster.local:8080/api/logs/v1/application/otlp" {
 		t.Errorf("UsageLogsEndpoint: unexpected effective namespace endpoint %v", data["UsageLogsEndpoint"])
 	}
 }
@@ -1043,7 +1345,7 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	if data["Logs"] != true {
 		t.Error("Logs: want true")
 	}
-	if data["Korrel8rImage"] != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a" {
+	if data["Korrel8rImage"] != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3" {
 		t.Errorf("unexpected Korrel8r image: %v", data["Korrel8rImage"])
 	}
 	if data["Korrel8rRequestTimeout"] != "30s" || data["Korrel8rSessionTimeout"] != "5m" {
@@ -1052,8 +1354,8 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	if data["Korrel8rMemoryLimit"] != "512Mi" {
 		t.Errorf("Korrel8r memory limit: want 512Mi, got %v", data["Korrel8rMemoryLimit"])
 	}
-	if data["ThanosQuerierEndpoint"] != "http://thanos-querier-data-science-thanos-querier.test-ns.svc.cluster.local:10902" {
-		t.Errorf("unexpected Thanos endpoint: %v", data["ThanosQuerierEndpoint"])
+	if data["ThanosQuerierProxyEndpoint"] != "https://data-science-thanos-querier-proxy.test-ns.svc:8443" {
+		t.Errorf("unexpected Thanos proxy endpoint: %v", data["ThanosQuerierProxyEndpoint"])
 	}
 	if data["LokiTenant"] != "application" {
 		t.Errorf("unexpected Loki tenant: %v", data["LokiTenant"])
@@ -1107,6 +1409,9 @@ func TestBuildTemplateData_WithMetrics(t *testing.T) {
 	if data["Metrics"] != true {
 		t.Error("Metrics: want true")
 	}
+	if data["BuiltinDCGMScrapeEnabled"] != true {
+		t.Error("BuiltinDCGMScrapeEnabled: omitted setting must default to enabled")
+	}
 	if data["MetricsStorage"] != true {
 		t.Error("MetricsStorage: want true")
 	}
@@ -1122,6 +1427,47 @@ func TestBuildTemplateData_WithMetrics(t *testing.T) {
 		FS: resourcesFS, Path: Korrel8rConfigTemplate,
 	}}, data); err != nil {
 		t.Fatalf("Korrel8r config must render for metrics-only Monitoring: %v", err)
+	}
+}
+
+func TestBuildTemplateData_BuiltinDCGMScrapeOverride(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "explicitly enabled", enabled: true},
+		{name: "explicitly disabled", enabled: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newTestScheme(t)
+			m := newMonitoring(v1alpha1.MonitoringInstanceName)
+			enabled := test.enabled
+			m.Spec.Metrics = &v1alpha1.Metrics{
+				Storage:                  &v1alpha1.MetricsStorage{},
+				BuiltinDCGMScrapeEnabled: &enabled,
+			}
+
+			cli := fake.NewClientBuilder().WithScheme(s).WithObjects(kubernetesAPIServerEndpointSlice()).Build()
+			data, err := buildTemplateData(context.Background(), cli, m, "")
+			if err != nil {
+				t.Fatalf("build template data: %v", err)
+			}
+			if data["BuiltinDCGMScrapeEnabled"] != test.enabled {
+				t.Errorf("BuiltinDCGMScrapeEnabled: want %t, got %v", test.enabled, data["BuiltinDCGMScrapeEnabled"])
+			}
+			if data["AcceleratorMetrics"] != true {
+				t.Errorf("AcceleratorMetrics must remain enabled when only the built-in scrape is disabled, got %v", data["AcceleratorMetrics"])
+			}
+			rules, err := rendertemplate.Render(context.Background(), nil, []rendertemplate.TemplateSource{{
+				FS: resourcesFS, Path: AcceleratorRecordingRulesTemplate,
+			}}, data)
+			if err != nil {
+				t.Fatalf("render accelerator recording rules with built-in DCGM scrape %t: %v", test.enabled, err)
+			}
+			if len(rules) != 1 {
+				t.Errorf("accelerator recording rules must remain rendered with built-in DCGM scrape %t, got %d resources", test.enabled, len(rules))
+			}
+		})
 	}
 }
 

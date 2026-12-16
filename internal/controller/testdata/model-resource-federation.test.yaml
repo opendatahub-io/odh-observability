@@ -1,0 +1,293 @@
+rule_files: []
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate{namespace="team",pod="model",container="inference"}'
+        values: '0.5 0.5'
+      - series: 'node_namespace_pod_container:container_memory_working_set_bytes{cluster="cluster-a",node="worker-1",namespace="team",pod="model",container="inference"}'
+        values: '100 100'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="hard"}'
+        values: '8 8'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="used"}'
+        values: '2 2'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.cpu",type="hard"}'
+        values: '16 16'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.cpu",type="used"}'
+        values: '4 4'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="hard"}'
+        values: '12 12'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="used"}'
+        values: '3 3'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="hard"}'
+        values: '1024 1024'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="used"}'
+        values: '64 64'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-c",resource="requests.cpu",type="hard"}'
+        values: '6 6'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="hard"}'
+        values: '100 100'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="used"}'
+        values: '60 60'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="hard"}'
+        values: '200 200'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="used"}'
+        values: '120 120'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requestsXcpu",type="hard"}'
+        values: '100 100'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limitsXmemory",type="hard"}'
+        values: '100 100'
+      - series: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="cpu",type="other"}'
+        values: '100 100'
+      - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+        values: '2 2'
+      - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="sidecar",resource="cpu",unit="core"}'
+        values: '1 1'
+      - series: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+        values: '0.5 0.5'
+      - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="byte"}'
+        values: '100 100'
+      - series: 'kube_pod_container_resource_requests{cluster="cluster-a",namespace="team",pod="model",container="inference",node="worker-1",uid="pod-1",resource="memory",unit="byte"}'
+        values: '64 64'
+      - series: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="memory",unit="wrong"}'
+        values: '100 100'
+      - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="cpu",unit="wrong"}'
+        values: '100 100'
+      - series: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="wrong"}'
+        values: '100 100'
+      # Init-container resource families are intentionally not part of the
+      # regular-container contract and must not be admitted by its selectors.
+      - series: 'kube_pod_init_container_resource_requests{namespace="team",pod="model",container="init",resource="memory",unit="byte"}'
+        values: '64 64'
+      - series: 'kube_pod_init_container_resource_limits{namespace="team",pod="model",container="init",resource="memory",unit="byte"}'
+        values: '128 128'
+      # Kueue-managed pod labels: selected for the GPU-hours attribution join.
+      - series: 'kube_pod_labels{namespace="team",pod="model",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a"}'
+        values: '1 1'
+      # Queueless pod labels: must NOT match the Kueue-filtered matcher.
+      - series: 'kube_pod_labels{namespace="other",pod="plain",label_app="x"}'
+        values: '1 1'
+      - series: 'kube_pod_labels{namespace="team",pod="queue-model",label_kueue_x_k8s_io_queue_name="lq-a"}'
+        values: '1 1'
+      # Application and KServe labels are selected by dedicated federation
+      # matchers. The app.kubernetes.io/name fallback is intentionally broad;
+      # the recording rule narrows billing output by joining to GPU Pods.
+      - series: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+        values: '1 1'
+      - series: 'kube_pod_labels{namespace="team",pod="llm-model",label_serving_kserve_io_llminferenceservice="llama-llm"}'
+        values: '1 1'
+      - series: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true"}'
+        values: '1 1'
+      - series: 'kube_pod_owner{namespace="other",pod="irrelevant",owner_kind="ReplicaSet",owner_name="rs-1"}'
+        values: '1 1'
+      # Curated lifecycle families; exact names only.
+      - series: 'kube_deployment_spec_replicas{namespace="team",deployment="model"}'
+        values: '2 2'
+      - series: 'kube_deployment_status_replicas_ready{namespace="team",deployment="model"}'
+        values: '1 1'
+      - series: 'kube_deployment_status_condition{namespace="team",deployment="model",condition="Available",status="true"}'
+        values: '1 1'
+      - series: 'kube_statefulset_replicas{namespace="team",statefulset="worker"}'
+        values: '3 3'
+      # Must not match the anchored StatefulSet matcher.
+      - series: 'kube_statefulset_status_replicas{namespace="team",statefulset="worker"}'
+        values: '3 3'
+      - series: 'kube_statefulset_status_current_revision{namespace="team",statefulset="worker",revision="worker-abc"}'
+        values: '1 1'
+      - series: 'kube_pod_status_phase{namespace="team",pod="model",phase="Pending"}'
+        values: '1 1'
+      - series: 'kube_pod_container_status_restarts_total{namespace="team",pod="model",container="inference"}'
+        values: '2 2'
+      - series: 'kube_pod_container_status_running{namespace="team",pod="model",container="inference"}'
+        values: '1 1'
+      - series: 'kube_pod_start_time{namespace="team",pod="model"}'
+        values: '100 100'
+      - series: 'kube_pod_status_scheduled_time{namespace="team",pod="model"}'
+        values: '50 50'
+      - series: 'kube_pod_status_unschedulable{namespace="team",pod="model"}'
+        values: '1 1'
+      - series: 'kube_pod_container_status_last_terminated_reason{namespace="team",pod="model",container="inference",reason="Error"}'
+        values: '1 1'
+      - series: 'kube_replicaset_owner{namespace="team",replicaset="model-abc",owner_kind="Deployment",owner_name="model"}'
+        values: '1 1'
+      - series: 'kube_node_status_capacity{node="worker-1",resource="cpu",unit="core"}'
+        values: '8 8'
+      # KubeRay metadata: only RayClusters created by a RayJob are needed for
+      # following RayCluster-owned worker Pods to the workload dimension.
+      - series: 'kuberay_cluster_info{name="ray-cluster",namespace="team",owner_kind="RayJob"}'
+        values: '1 1'
+      - series: 'kuberay_cluster_info{name="standalone-cluster",namespace="team",owner_kind="None"}'
+        values: '1 1'
+      - series: 'kueue_local_queue_admission_fair_sharing_usage{name="lq-a",namespace="team",cluster_queue="cq-a"}'
+        values: '1 1'
+      - series: 'kueue_local_queue_resource_usage{name="lq-a",namespace="team",flavor="nvidia-a100-priority",resource="nvidia.com/gpu"}'
+        values: '4 4'
+      - series: 'kueue_cluster_queue_resource_usage{cohort="training-cohort",cluster_queue="cq-a",flavor="nvidia-a100-priority",resource="nvidia.com/gpu"}'
+        values: '4 4'
+      - series: 'kueue_cluster_queue_nominal_quota{cohort="training-cohort",cluster_queue="cq-a",flavor="nvidia-a100-priority",resource="nvidia.com/gpu"}'
+        values: '4 4'
+      - series: 'kueue_local_queue_unadmitted_workloads{name="lq-a",namespace="team",cluster_queue="cq-a",reason="QuotaReserved",underlying_cause=""}'
+        values: '0 0'
+    promql_expr_test:
+      - expr: '@@CPU_USAGE_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate{namespace="team",pod="model",container="inference"}'
+            value: 0.5
+      - expr: '@@MEMORY_USAGE_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'node_namespace_pod_container:container_memory_working_set_bytes{cluster="cluster-a",node="worker-1",namespace="team",pod="model",container="inference"}'
+            value: 100
+      - expr: '@@QUOTA_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="hard"}'
+            value: 8
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.cpu",type="used"}'
+            value: 2
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="hard"}'
+            value: 100
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="requests.memory",type="used"}'
+            value: 60
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.cpu",type="hard"}'
+            value: 16
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.cpu",type="used"}'
+            value: 4
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="hard"}'
+            value: 200
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-a",resource="limits.memory",type="used"}'
+            value: 120
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="hard"}'
+            value: 12
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="cpu",type="used"}'
+            value: 3
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="hard"}'
+            value: 1024
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-b",resource="memory",type="used"}'
+            value: 64
+          - labels: 'kube_resourcequota{namespace="team",resourcequota="quota-c",resource="requests.cpu",type="hard"}'
+            value: 6
+      - expr: '@@CONTAINER_LIMIT_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+            value: 2
+          - labels: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="sidecar",resource="cpu",unit="core"}'
+            value: 1
+      - expr: '@@CPU_REQUEST_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_requests{namespace="team",pod="model",container="inference",resource="cpu",unit="core"}'
+            value: 0.5
+      - expr: '@@MEMORY_REQUEST_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_requests{cluster="cluster-a",namespace="team",pod="model",container="inference",node="worker-1",uid="pod-1",resource="memory",unit="byte"}'
+            value: 64
+      - expr: '@@MEMORY_LIMIT_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_resource_limits{namespace="team",pod="model",container="inference",resource="memory",unit="byte"}'
+            value: 100
+      # Only Kueue-managed pod labels are federated; queueless pods stay out.
+      - expr: '@@POD_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="model",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a"}'
+            value: 1
+      - expr: '@@POD_LOCAL_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="model",label_kueue_x_k8s_io_cluster_queue_name="cq-a",label_kueue_x_k8s_io_local_queue_name="lq-a"}'
+            value: 1
+      - expr: '@@POD_QUEUE_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="queue-model",label_kueue_x_k8s_io_queue_name="lq-a"}'
+            value: 1
+      - expr: '@@POD_APP_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+            value: 1
+      - expr: '@@POD_RHOAI_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+            value: 1
+      - expr: '@@POD_KSERVE_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="app-model",label_app_kubernetes_io_name="catalog",label_rhoai_opendatahub_io_application="catalog-rhoai",label_serving_kserve_io_inferenceservice="catalog"}'
+            value: 1
+      - expr: '@@POD_LLM_KSERVE_LABELS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_labels{namespace="team",pod="llm-model",label_serving_kserve_io_llminferenceservice="llama-llm"}'
+            value: 1
+      # Pod ownership is federated cluster-wide; recording rules scope it.
+      - expr: '@@POD_OWNER_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_owner{namespace="team",pod="model",owner_kind="Job",owner_name="train",owner_is_controller="true"}'
+            value: 1
+          - labels: 'kube_pod_owner{namespace="other",pod="irrelevant",owner_kind="ReplicaSet",owner_name="rs-1"}'
+            value: 1
+      # Each lifecycle selector admits only its curated families.
+      - expr: '@@DEPLOYMENT_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_deployment_spec_replicas{namespace="team",deployment="model"}'
+            value: 2
+          - labels: 'kube_deployment_status_replicas_ready{namespace="team",deployment="model"}'
+            value: 1
+      - expr: '@@STATEFULSET_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_statefulset_replicas{namespace="team",statefulset="worker"}'
+            value: 3
+      - expr: '@@POD_STATUS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_status_phase{namespace="team",pod="model",phase="Pending"}'
+            value: 1
+          - labels: 'kube_pod_status_unschedulable{namespace="team",pod="model"}'
+            value: 1
+          - labels: 'kube_pod_status_scheduled_time{namespace="team",pod="model"}'
+            value: 50
+      - expr: '@@POD_CONTAINER_STATUS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_container_status_restarts_total{namespace="team",pod="model",container="inference"}'
+            value: 2
+          - labels: 'kube_pod_container_status_last_terminated_reason{namespace="team",pod="model",container="inference",reason="Error"}'
+            value: 1
+      - expr: '@@POD_START_TIME_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_start_time{namespace="team",pod="model"}'
+            value: 100
+      - expr: '@@REPLICASET_OWNER_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_replicaset_owner{namespace="team",replicaset="model-abc",owner_kind="Deployment",owner_name="model"}'
+            value: 1
+      - expr: '@@KUBERAY_CLUSTER_INFO_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kuberay_cluster_info{name="ray-cluster",namespace="team",owner_kind="RayJob"}'
+            value: 1
+      - expr: '@@KUEUE_METRICS_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kueue_cluster_queue_nominal_quota{cohort="training-cohort",cluster_queue="cq-a",flavor="nvidia-a100-priority",resource="nvidia.com/gpu"}'
+            value: 4
+          - labels: 'kueue_cluster_queue_resource_usage{cohort="training-cohort",cluster_queue="cq-a",flavor="nvidia-a100-priority",resource="nvidia.com/gpu"}'
+            value: 4
+          - labels: 'kueue_local_queue_admission_fair_sharing_usage{cluster_queue="cq-a",name="lq-a",namespace="team"}'
+            value: 1
+          - labels: 'kueue_local_queue_resource_usage{flavor="nvidia-a100-priority",name="lq-a",namespace="team",resource="nvidia.com/gpu"}'
+            value: 4
+          - labels: 'kueue_local_queue_unadmitted_workloads{cluster_queue="cq-a",name="lq-a",namespace="team",reason="QuotaReserved",underlying_cause=""}'
+            value: 0

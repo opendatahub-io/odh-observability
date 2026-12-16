@@ -1,23 +1,38 @@
 package e2e_test
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	gTypes "github.com/onsi/gomega/types"
 	common "github.com/opendatahub-io/odh-platform-utilities/api/common"
+	configv1 "github.com/openshift/api/config/v1"
+	ocpcrypto "github.com/openshift/library-go/pkg/crypto"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/remotecommand"
+	ctrlcfg "sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"github.com/opendatahub-io/odh-observability/internal/controller/conditions"
 	"github.com/opendatahub-io/odh-observability/internal/controller/gvk"
@@ -41,19 +56,36 @@ func monitoringTestSuite(t *testing.T) {
 
 	monitoringServiceCtx.ensurePrerequisites(t)
 
-	t.Run("Base Configuration", monitoringServiceCtx.runBaseConfigurationTests)
-	t.Run("Metrics & MonitoringStack", monitoringServiceCtx.runMetricsAndMonitoringStackTests)
-	t.Run("Korrel8r", monitoringServiceCtx.runKorrel8rTests)
-	t.Run("OpenTelemetry Collector", monitoringServiceCtx.runCollectorTests)
-	t.Run("Target Allocator", monitoringServiceCtx.runTargetAllocatorTests)
-	t.Run("Thanos Querier", monitoringServiceCtx.runThanosQuerierTests)
+	t.Run("Baseline without metrics", func(t *testing.T) {
+		phaseCtx := monitoringServiceCtx.WithT(t)
+		t.Cleanup(phaseCtx.resetMonitoringConfigToManaged)
+		phaseCtx.resetMonitoringConfigToManaged()
+		t.Run("Base Configuration", phaseCtx.runBaseConfigurationTests)
+		t.Run("Negative Conditions", phaseCtx.runNegativeConditionTests)
+		t.Run("Target Allocator absent", phaseCtx.ValidateTargetAllocatorNotDeployedWithoutMetrics)
+		t.Run("Thanos Querier absent", phaseCtx.ValidateThanosQuerierNotDeployedWithoutMetrics)
+		t.Run("Perses absent", phaseCtx.ValidatePersesNotDeployedWithoutMetricsOrTraces)
+	})
+	// Modes before cloud Tempo/Loki so Mode 2 absence checks are not fighting leftover heavy operands.
+	t.Run("Observability Modes", monitoringServiceCtx.runObservabilityModesTests)
+	t.Run("Metrics ready", func(t *testing.T) {
+		phaseCtx := monitoringServiceCtx.WithT(t)
+		t.Cleanup(func() { phaseCtx.cleanupGroup(t, "") })
+		phaseCtx.resetMonitoringConfigToManaged()
+		phaseCtx.setupMetrics(t)
+		t.Run("Metrics & MonitoringStack", phaseCtx.runMetricsAndMonitoringStackTests)
+		t.Run("Korrel8r", phaseCtx.runKorrel8rTests)
+		t.Run("OpenTelemetry Collector", phaseCtx.runCollectorTests)
+		t.Run("Target Allocator", phaseCtx.runTargetAllocatorTests)
+		t.Run("Thanos Querier", phaseCtx.runThanosQuerierTests)
+		t.Run("Networking and RBAC", phaseCtx.runNetworkingTests)
+	})
 	t.Run("Traces with PV Backend", monitoringServiceCtx.runTracesWithPVBackendTests)
 	t.Run("Traces with Cloud Storage", monitoringServiceCtx.runTracesWithCloudStorageTests)
 	t.Run("Perses", monitoringServiceCtx.runPersesTests)
-	t.Run("Networking and RBAC", monitoringServiceCtx.runNetworkingTests)
 	t.Run("Webhooks", monitoringServiceCtx.runWebhookTests)
 	t.Run("Usage Logs Collection", monitoringServiceCtx.runUsageLogsCollectionTests)
-	t.Run("Negative Conditions", monitoringServiceCtx.runNegativeConditionTests)
+	t.Run("Lifecycle", monitoringServiceCtx.runMonitoringLifecycleTests)
 	t.Run("Disabled", monitoringServiceCtx.runDisabledTests)
 }
 
@@ -69,11 +101,8 @@ func (tc *MonitoringTestCtx) runBaseConfigurationTests(t *testing.T) {
 		tc = tc.WithT(t)
 		tc.setupBaseMonitoring(t)
 
-		t.Cleanup(func() {
-			tc.cleanupGroup(t, "")
-		})
-
 		t.Run("Test Traces default content", tc.ValidateMonitoringCRDefaultTracesContent)
+		t.Run("Test active operand namespace and readiness contract", tc.ValidateMonitoringOperandNamespaceContract)
 	})
 }
 
@@ -104,16 +133,9 @@ func (tc *MonitoringTestCtx) runMetricsAndMonitoringStackTests(t *testing.T) {
 
 	t.Run("Group 2: Metrics & MonitoringStack", func(t *testing.T) {
 		tc = tc.WithT(t)
-		tc.setupMetrics(t)
-
-		t.Cleanup(func() {
-			tc.cleanupGroup(t, "")
-		})
 
 		t.Run("Test Metrics MonitoringStack CR Creation", tc.ValidateMonitoringStackCRMetricsWhenSet)
 		t.Run("Test Metrics MonitoringStack CR Configuration", tc.ValidateMonitoringStackCRMetricsConfiguration)
-		t.Run("Test Metrics Replicas Configuration", tc.ValidateMonitoringStackCRMetricsReplicasUpdate)
-		t.Run("Test Prometheus rules lifecycle", tc.ValidatePrometheusRulesLifecycle)
 		t.Run("Test Prometheus Self ServiceMonitor TLS Fix", tc.ValidatePrometheusSelfServiceMonitorTLSFix)
 		t.Run("Test ownerReference and resourceVersion stability", tc.ValidateReconciliationStability)
 	})
@@ -211,7 +233,7 @@ func (tc *MonitoringTestCtx) ValidatePrometheusRulesLifecycle(t *testing.T) {
 func (tc *MonitoringTestCtx) ValidatePrometheusSelfServiceMonitorTLSFix(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
+	t.Cleanup(tc.resetMonitoringConfigToMetrics)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -247,6 +269,11 @@ func (tc *MonitoringTestCtx) ValidatePrometheusSelfServiceMonitorTLSFix(t *testi
 			jq.Match(`.metadata.annotations."service.beta.openshift.io/inject-cabundle" == "true"`),
 		),
 		WithCustomErrorMsg("prometheus-web-tls-ca ConfigMap should exist with CA injection annotation"),
+	)
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.Secret, types.NamespacedName{Name: "prometheus-web-tls-ca", Namespace: tc.MonitoringNamespace}),
+		WithCondition(jq.Match(`.data."service-ca.crt" != null`)),
+		WithCustomErrorMsg("prometheus-web-tls-ca Secret should contain the injected service CA"),
 	)
 
 	tc.EnsureResourceExists(
@@ -299,7 +326,9 @@ func (tc *MonitoringTestCtx) ValidateReconciliationStability(t *testing.T) {
 		{gvk.MonitoringStack, MonitoringStackName, tc.MonitoringNamespace, "MonitoringStack", true, false},
 		{gvk.ClusterRoleBinding, "data-science-monitoringstack-alertmanager-prometheus-metrics-reader", "", "alertmanager ClusterRoleBinding", true, true},
 		{gvk.ClusterRoleBinding, "generate-processors-collector-rolebinding", "", "collector ClusterRoleBinding", false, true},
-		{gvk.ClusterRoleBinding, "generate-processors-targetallocator-rolebinding", "", "TargetAllocator ClusterRoleBinding", false, true},
+		{gvk.ClusterRoleBinding, "generate-processors-targetallocator-rolebinding", "", "legacy TargetAllocator ClusterRoleBinding", false, true},
+		{gvk.ClusterRole, "generate-processors-targetallocator-role", "", "TargetAllocator ClusterRole", false, true},
+		{gvk.ClusterRoleBinding, "generate-processors-targetallocator-discovery-rolebinding", "", "TargetAllocator discovery ClusterRoleBinding", false, true},
 		{gvk.Service, "data-science-collector-prometheus", tc.MonitoringNamespace, "collector prometheus Service", true, true},
 		{gvk.ConfigMap, "prometheus-web-tls-ca", tc.MonitoringNamespace, "prometheus TLS CA ConfigMap", true, true},
 	}
@@ -389,17 +418,109 @@ func (tc *MonitoringTestCtx) runCollectorTests(t *testing.T) {
 
 	t.Run("Group 3: OpenTelemetry Collector", func(t *testing.T) {
 		tc = tc.WithT(t)
-		tc.setupMetrics(t)
-
-		t.Cleanup(func() {
-			tc.cleanupGroup(t, "")
-		})
 
 		t.Run("Test OpenTelemetry Collector Configurations", tc.ValidateOpenTelemetryCollectorConfigurations)
+		// The configuration subtests reset optional Monitoring fields after each
+		// case, so restore metrics before validating the signal-specific contract.
+		tc.setupMetrics(t)
+		t.Run("Test signal-specific collector contract", tc.ValidateSignalSpecificCollectorContract)
 		t.Run("Test OpenTelemetry Collector replicas", tc.ValidateMonitoringCRCollectorReplicas)
+		t.Run("Test OTLP receiver TLS is always enabled", tc.ValidateOTLPTLSAlwaysEnabled)
 		t.Run("Test Metrics TLS is always enabled for Prometheus exporter", tc.ValidateMetricsTLSAlwaysEnabled)
 		t.Run("Test Monitoring TLS is always enabled for internal telemetry exporter", tc.ValidateMonitoringTLSAlwaysEnabled)
 	})
+}
+
+// ValidateOTLPTLSAlwaysEnabled validates the TLS contract for the main OTLP receiver.
+func (tc *MonitoringTestCtx) ValidateOTLPTLSAlwaysEnabled(t *testing.T) {
+	t.Helper()
+	tc = tc.WithT(t)
+
+	tc.updateMonitoringConfig(
+		withManagementState(common.Managed),
+		tc.withMetricsConfig(),
+	)
+
+	tc.ensureOpenTelemetryCollectorReady(t)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.Service, types.NamespacedName{
+			Name:      OpenTelemetryCollectorServiceName,
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(And(
+			jq.Match(`[.spec.ports[] | select(.port == 4317 or .port == 4318)] | length == 2`),
+		)),
+		WithCustomErrorMsg("OTLP Service should expose gRPC and HTTP"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.Service, types.NamespacedName{
+			Name:      OpenTelemetryCollectorServiceName + "-headless",
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(jq.Match(`.metadata.annotations."service.beta.openshift.io/serving-cert-secret-name" == "data-science-collector-collector-headless-tls"`)),
+		WithCustomErrorMsg("OTLP headless Service should own the service-ca serving certificate"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.Secret, types.NamespacedName{
+			Name:      "data-science-collector-collector-headless-tls",
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(And(
+			jq.Match(`.type == "kubernetes.io/tls"`),
+			jq.Match(`.data."tls.crt" != null`),
+			jq.Match(`.data."tls.key" != null`),
+		)),
+		WithCustomErrorMsg("service-ca should issue the OTLP headless Service certificate and key"),
+	)
+	tc.assertServiceCACertificateOriginMatchesService(
+		t,
+		OpenTelemetryCollectorServiceName+"-headless",
+		"data-science-collector-collector-headless-tls",
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.OpenTelemetryCollector, types.NamespacedName{
+			Name:      OpenTelemetryCollectorName,
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(And(
+			jq.Match(`.metadata.annotations."service.beta.openshift.io/serving-cert-secret-name" == null`),
+			jq.Match(`[.spec.volumeMounts[] | select(.name == "otlp-tls-certs" and .mountPath == "/etc/otel-collector/otlp-tls" and .readOnly == true)] | length > 0`),
+			jq.Match(`.spec.volumes[] | select(.name == "otlp-tls-certs") | .secret.secretName == "data-science-collector-collector-headless-tls"`),
+			jq.Match(`.spec.config.receivers.otlp.protocols.grpc.tls.cert_file == "/etc/otel-collector/otlp-tls/tls.crt"`),
+			jq.Match(`.spec.config.receivers.otlp.protocols.grpc.tls.key_file == "/etc/otel-collector/otlp-tls/tls.key"`),
+			jq.Match(`.spec.config.receivers.otlp.protocols.http.tls.cert_file == "/etc/otel-collector/otlp-tls/tls.crt"`),
+			jq.Match(`.spec.config.receivers.otlp.protocols.http.tls.key_file == "/etc/otel-collector/otlp-tls/tls.key"`),
+		)),
+		WithCustomErrorMsg("OpenTelemetryCollector should mount the service-ca certificate and enable TLS on both OTLP receivers"),
+	)
+}
+
+func (tc *MonitoringTestCtx) assertServiceCACertificateOriginMatchesService(t *testing.T, serviceName, secretName string) {
+	t.Helper()
+
+	service, err := tc.fetchResource(t, gvk.Service, types.NamespacedName{
+		Name: serviceName, Namespace: tc.MonitoringNamespace,
+	})
+	require.NoError(t, err, "failed to fetch serving-certificate Service %s", serviceName)
+
+	secret, err := tc.fetchResource(t, gvk.Secret, types.NamespacedName{
+		Name: secretName, Namespace: tc.MonitoringNamespace,
+	})
+	require.NoError(t, err, "failed to fetch serving-certificate Secret %s", secretName)
+
+	originServiceName, found, err := unstructured.NestedString(secret.Object, "metadata", "annotations", "service.beta.openshift.io/originating-service-name")
+	require.NoError(t, err)
+	require.True(t, found, "service-ca Secret must identify its originating Service")
+	require.Equal(t, serviceName, originServiceName)
+
+	originServiceUID, found, err := unstructured.NestedString(secret.Object, "metadata", "annotations", "service.beta.openshift.io/originating-service-uid")
+	require.NoError(t, err)
+	require.True(t, found, "service-ca Secret must identify its originating Service UID")
+	require.Equal(t, string(service.GetUID()), originServiceUID)
 }
 
 // ValidateOpenTelemetryCollectorConfigurations consolidates all OpenTelemetry Collector configuration tests.
@@ -444,8 +565,9 @@ func (tc *MonitoringTestCtx) ValidateOpenTelemetryCollectorConfigurations(t *tes
 			monitoringCondition: jq.Match(`.spec.metrics != null`),
 			validation: jq.Match(`
 				(.spec.config.exporters | has("prometheus") and has("debug") and has("%s")) and
-				(.spec.config.service.pipelines.metrics.exporters | length == 3 and contains(["prometheus", "debug", "%s"]))
-			`, OtlpCustomExporter, OtlpCustomExporter),
+				(.spec.config.service.pipelines."metrics/scrape".exporters | length == 3 and contains(["prometheus", "debug", "%s"])) and
+				(.spec.config.service.pipelines."metrics/otlp".exporters | length == 3 and contains(["prometheus", "debug", "%s"]))
+			`, OtlpCustomExporter, OtlpCustomExporter, OtlpCustomExporter),
 		},
 		{
 			name: "Custom Traces Exporters",
@@ -466,7 +588,7 @@ func (tc *MonitoringTestCtx) ValidateOpenTelemetryCollectorConfigurations(t *tes
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Helper()
 			tc = tc.WithT(t)
-			t.Cleanup(tc.resetMonitoringConfigToManaged)
+			t.Cleanup(tc.resetMonitoringConfigToMetrics)
 
 			tc.updateMonitoringConfig(testCase.transforms...)
 
@@ -671,21 +793,12 @@ func (tc *MonitoringTestCtx) runTargetAllocatorTests(t *testing.T) {
 
 	t.Run("Group 4: Target Allocator", func(t *testing.T) {
 		tc = tc.WithT(t)
-		tc.cleanupGroup(t, "")
-
-		t.Cleanup(func() {
-			tc.cleanupGroup(t, "")
-		})
-
-		t.Run("Test Target Allocator not deployed without metrics", tc.ValidateTargetAllocatorNotDeployedWithoutMetrics)
 
 		t.Run("With Metrics", func(t *testing.T) {
 			tc = tc.WithT(t)
-			tc.setupMetrics(t)
 
 			t.Run("Test Target Allocator deployment with metrics", tc.ValidateTargetAllocatorDeploymentWithMetrics)
 			t.Run("Test Target Allocator Service and ConfigMap", tc.ValidateTargetAllocatorServiceAndConfigMap)
-			t.Run("Test Target Allocator lifecycle", tc.ValidateTargetAllocatorLifecycle)
 			t.Run("Test Target Allocator RBAC configuration", tc.ValidateTargetAllocatorRBACConfiguration)
 		})
 	})
@@ -695,7 +808,6 @@ func (tc *MonitoringTestCtx) runTargetAllocatorTests(t *testing.T) {
 func (tc *MonitoringTestCtx) ValidateTargetAllocatorNotDeployedWithoutMetrics(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -739,7 +851,7 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorNotDeployedWithoutMetrics(t 
 func (tc *MonitoringTestCtx) ValidateTargetAllocatorDeploymentWithMetrics(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
+	t.Cleanup(tc.resetMonitoringConfigToMetrics)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -763,7 +875,9 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorDeploymentWithMetrics(t *tes
 		WithCondition(And(
 			jq.Match(`.spec.targetAllocator.enabled == true`),
 			jq.Match(`.spec.targetAllocator.serviceAccount == "%s"`, TargetAllocatorServiceAccount),
-			jq.Match(`.spec.targetAllocator.mtls == null`),
+			jq.Match(`.spec.targetAllocator.mtls.enabled == true`),
+			jq.Match(`.spec.targetAllocator.mtls.useCertManager == true`),
+			jq.Match(`.spec.targetAllocator.allowInsecureAuthSecrets == false`),
 			jq.Match(`.spec.targetAllocator.prometheusCR.enabled == true`),
 			jq.Match(`.spec.targetAllocator.prometheusCR.denyFSAccessThroughSMs == true`),
 			jq.Match(`.spec.targetAllocator.prometheusCR.secretNamespaces | contains(["%s"])`, tc.MonitoringNamespace),
@@ -784,13 +898,28 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorDeploymentWithMetrics(t *tes
 		)),
 		WithCustomErrorMsg("Target Allocator Deployment should be created and available"),
 	)
+
+	for _, certificateName := range []string{
+		TargetAllocatorCACertificateName,
+		TargetAllocatorClientCertificateName,
+		TargetAllocatorServerCertificateName,
+	} {
+		tc.EnsureResourceExists(
+			WithMinimalObject(gvk.CertManagerCertificate, types.NamespacedName{
+				Name:      certificateName,
+				Namespace: tc.MonitoringNamespace,
+			}),
+			WithCondition(jq.Match(`[.status.conditions[] | select(.type == "Ready" and .status == "True")] | length == 1`)),
+			WithCustomErrorMsg(fmt.Sprintf("Target Allocator certificate %s should be Ready", certificateName)),
+		)
+	}
 }
 
 // ValidateTargetAllocatorServiceAndConfigMap tests that the Target Allocator Service and ConfigMap are created correctly.
 func (tc *MonitoringTestCtx) ValidateTargetAllocatorServiceAndConfigMap(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
+	t.Cleanup(tc.resetMonitoringConfigToMetrics)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -803,7 +932,10 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorServiceAndConfigMap(t *testi
 			Namespace: tc.MonitoringNamespace,
 		}),
 		WithCondition(
-			jq.Match(`.spec.ports[] | select(.name == "targetallocation") | .port == 80`),
+			And(
+				jq.Match(`.spec.ports[] | select(.name == "targetallocation") | .port == 80`),
+				jq.Match(`.spec.ports[] | select(.name == "targetallocation-https") | .port == 443`),
+			),
 		),
 		WithCustomErrorMsg("Target Allocator Service should be created"),
 	)
@@ -815,13 +947,50 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorServiceAndConfigMap(t *testi
 		}),
 		WithCustomErrorMsg("Target Allocator ConfigMap should be created by OpenTelemetry Operator"),
 	)
+
+	tc.g.Eventually(func() error {
+		configMap := &corev1.ConfigMap{}
+		if err := tc.Client().Get(tc.Context(), types.NamespacedName{
+			Name:      TargetAllocatorDeploymentName,
+			Namespace: tc.MonitoringNamespace,
+		}, configMap); err != nil {
+			return err
+		}
+		configYAML := configMap.Data["targetallocator.yaml"]
+		if configYAML == "" {
+			return errors.New("TargetAllocator config is not populated yet")
+		}
+		var config map[string]any
+		if err := yaml.Unmarshal([]byte(configYAML), &config); err != nil {
+			return fmt.Errorf("decode generated TargetAllocator config: %w", err)
+		}
+		prometheusConfig, ok := config["config"].(map[string]any)
+		if !ok {
+			return errors.New("generated TargetAllocator config has no Prometheus config")
+		}
+		scrapeConfigs, ok := prometheusConfig["scrape_configs"].([]any)
+		if !ok {
+			return errors.New("generated TargetAllocator config has no scrape_configs")
+		}
+		for _, rawScrapeConfig := range scrapeConfigs {
+			scrapeConfig, ok := rawScrapeConfig.(map[string]any)
+			if !ok || scrapeConfig["job_name"] != "dcgm-exporter-accelerator-metrics" {
+				continue
+			}
+			if scrapeConfig["scheme"] != "http" {
+				return fmt.Errorf("TargetAllocator-generated DCGM job scheme=%v, want http", scrapeConfig["scheme"])
+			}
+			return nil
+		}
+		return errors.New("TargetAllocator-generated config is missing the built-in DCGM job")
+	}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
+		"TargetAllocator must preserve the built-in DCGM scrape job in generated config")
 }
 
 // ValidateTargetAllocatorLifecycle tests the complete lifecycle of Target Allocator deployment and cleanup.
 func (tc *MonitoringTestCtx) ValidateTargetAllocatorLifecycle(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -855,6 +1024,7 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorLifecycle(t *testing.T) {
 			Namespace: tc.MonitoringNamespace,
 		}),
 	)
+	tc.waitForPrometheusPodsGone(t)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -875,7 +1045,7 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorLifecycle(t *testing.T) {
 func (tc *MonitoringTestCtx) ValidateTargetAllocatorRBACConfiguration(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
+	t.Cleanup(tc.resetMonitoringConfigToMetrics)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -895,13 +1065,13 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorRBACConfiguration(t *testing
 			Name: "generate-processors-role",
 		}),
 		WithCondition(And(
-			jq.Match(`.rules[] | select(.apiGroups[] == "monitoring.coreos.com") | .resources | contains(["podmonitors", "servicemonitors"])`),
-			jq.Match(`.rules[] | select(.apiGroups[] == "monitoring.coreos.com") | .verbs | contains(["get", "list", "watch"])`),
-			jq.Match(`[.rules[] | select(.apiGroups[] == "") | select(.resources | contains(["secrets"]))] | length == 0`),
-			jq.Match(`.rules[] | select(.apiGroups[] == "") | .resources | contains(["endpoints"])`),
-			jq.Match(`.rules[] | select(.apiGroups[] == "") | .verbs | contains(["get", "list", "watch"])`),
-			jq.Match(`.rules[] | select(.apiGroups[] == "discovery.k8s.io") | .resources | contains(["endpointslices"])`),
-			jq.Match(`.rules[] | select(.apiGroups[] == "discovery.k8s.io") | .verbs | contains(["get", "list", "watch"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["monitoring.coreos.com"])) | .resources | contains(["podmonitors", "servicemonitors"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["monitoring.coreos.com"])) | .verbs | contains(["get", "list", "watch"])`),
+			jq.Match(`[.rules[] | select((.apiGroups // []) | contains([""])) | select(.resources | contains(["secrets"]))] | length == 0`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains([""])) | .resources | contains(["endpoints"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains([""])) | .verbs | contains(["get", "list", "watch"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["discovery.k8s.io"])) | .resources | contains(["endpointslices"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["discovery.k8s.io"])) | .verbs | contains(["get", "list", "watch"])`),
 		)),
 		WithCustomErrorMsg("collector discovery ClusterRole should not grant Secret access"),
 	)
@@ -915,7 +1085,38 @@ func (tc *MonitoringTestCtx) ValidateTargetAllocatorRBACConfiguration(t *testing
 			jq.Match(`.subjects[0].name == "%s"`, TargetAllocatorServiceAccount),
 			jq.Match(`.subjects[0].namespace == "%s"`, tc.MonitoringNamespace),
 		)),
-		WithCustomErrorMsg("ClusterRoleBinding should bind discovery permissions to the TargetAllocator ServiceAccount"),
+		WithCustomErrorMsg("legacy TargetAllocator ClusterRoleBinding should retain its original role"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.ClusterRoleBinding, types.NamespacedName{
+			Name: "generate-processors-targetallocator-discovery-rolebinding",
+		}),
+		WithCondition(And(
+			jq.Match(`.roleRef.name == "generate-processors-targetallocator-role"`),
+			jq.Match(`.subjects[0].name == "%s"`, TargetAllocatorServiceAccount),
+			jq.Match(`.subjects[0].namespace == "%s"`, tc.MonitoringNamespace),
+		)),
+		WithCustomErrorMsg("TargetAllocator discovery ClusterRoleBinding should grant the dedicated role"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.ClusterRole, types.NamespacedName{
+			Name: "generate-processors-targetallocator-role",
+		}),
+		WithCondition(And(
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["monitoring.coreos.com"])) | .resources | contains(["podmonitors", "servicemonitors", "scrapeconfigs"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["monitoring.coreos.com"])) | .verbs | contains(["get", "list", "watch"])`),
+			jq.Match(`[.rules[] | select((.apiGroups // []) | contains(["monitoring.coreos.com"])) | .resources | contains(["probes"])] | any`),
+			jq.Match(`[.rules[] | select((.apiGroups // []) | contains(["monitoring.coreos.com"])) | .verbs | contains(["get", "list", "watch"])] | any`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains([""])) | .resources | contains(["nodes", "nodes/metrics", "services", "endpoints", "pods", "namespaces"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains([""])) | .verbs | contains(["get", "list", "watch"])`),
+			jq.Match(`[.rules[] | select((.apiGroups // []) | contains([""])) | .resources | contains(["configmaps"])] | any`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["discovery.k8s.io"])) | .resources | contains(["endpointslices"])`),
+			jq.Match(`.rules[] | select((.apiGroups // []) | contains(["networking.k8s.io"])) | .resources | contains(["ingresses"])`),
+			jq.Match(`.rules[] | select(.nonResourceURLs != null) | .nonResourceURLs | contains(["/metrics", "/api", "/api/*", "/apis", "/apis/*"])`),
+		)),
+		WithCustomErrorMsg("TargetAllocator ClusterRole should grant the OpenTelemetry Operator discovery permissions"),
 	)
 
 	tc.EnsureResourceExists(
@@ -951,16 +1152,10 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 
 	t.Run("Group 5: Thanos Querier", func(t *testing.T) {
 		tc = tc.WithT(t)
-		tc.cleanupGroup(t, "")
-
-		t.Cleanup(func() {
-			tc.cleanupGroup(t, "")
-		})
-
-		t.Run("Test ThanosQuerier not deployed without metrics", tc.ValidateThanosQuerierNotDeployedWithoutMetrics)
 		t.Run("Test ThanosQuerier deployment with metrics", tc.ValidateThanosQuerierDeployment)
 		t.Run("Test ThanosQuerier route authorization boundary", tc.ValidateThanosQuerierRouteAuthorizationBoundary)
 		t.Run("Test ThanosQuerier route namespace isolation", tc.ValidateThanosQuerierRouteNamespaceIsolation)
+		t.Run("Test federated data delivery through the Thanos namespace proxy", tc.ValidateFederatedDataDelivery)
 		t.Run("Test Prometheus NetworkPolicy allows Thanos Querier on gRPC port", tc.ValidatePrometheusNetworkPolicyAllowsThanosQuerier)
 
 		t.Run("Component Isolation — Thanos", func(t *testing.T) {
@@ -970,6 +1165,8 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 		})
 
 		t.Run("Integration — Thanos ⇄ Perses datasource wiring", tc.ValidateThanosPersesDatasourceIntegration)
+		t.Run("Integration — Perses datasource proxy namespace scoping", tc.ValidatePersesDatasourceProxyNamespaceScoping)
+		t.Run("Integration — Perses cluster-wide datasource authorization", tc.ValidatePersesClusterWideDatasourceAuthorization)
 	})
 }
 
@@ -977,7 +1174,6 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 func (tc *MonitoringTestCtx) ValidateThanosQuerierNotDeployedWithoutMetrics(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -1016,7 +1212,6 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierNotDeployedWithoutMetrics(t *t
 func (tc *MonitoringTestCtx) ValidateThanosQuerierDeployment(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -1068,7 +1263,6 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierDeployment(t *testing.T) {
 func (tc *MonitoringTestCtx) ValidateThanosQuerierRouteAuthorizationBoundary(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
 		tc.withMetricsConfig(),
@@ -1083,6 +1277,8 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierRouteAuthorizationBoundary(t *
 			jq.Match(`.status.readyReplicas == 1`),
 			jq.Match(`.spec.template.spec.serviceAccountName == "%s"`, ThanosQuerierProxyName),
 			jq.Match(`.spec.template.spec.containers | map(.name) | contains(["kube-rbac-proxy", "prom-label-proxy"])`),
+			// Perses Project=All sends namespace=a&namespace=b; --regex-match rejects that.
+			jq.Match(`[.spec.template.spec.containers[]? | select(.name == "prom-label-proxy") | select(.args | index("--regex-match"))] | length == 0`),
 		)),
 		WithCustomErrorMsg("Thanos Querier proxy deployment should be ready with both authorization containers"),
 	)
@@ -1148,6 +1344,9 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierRouteAuthorizationBoundary(t *
 			jq.Match(`.spec.podSelector.matchLabels.app == "%s"`, ThanosQuerierProxyName),
 			jq.Match(`.spec.ingress[0].from[0].namespaceSelector.matchLabels["policy-group.network.openshift.io/ingress"] == ""`),
 			jq.Match(`.spec.ingress[0].ports[0].port == 8443`),
+			jq.Match(`.spec.ingress[1].from[0].podSelector.matchLabels.instance == "%s"`, PersesName),
+			jq.Match(`.spec.ingress[1].from[0].podSelector.matchLabels["app.kubernetes.io/name"] == "%s"`, PersesName),
+			jq.Match(`.spec.ingress[1].ports[0].port == 8443`),
 		)),
 	)
 }
@@ -1157,7 +1356,6 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierRouteAuthorizationBoundary(t *
 func (tc *MonitoringTestCtx) ValidatePrometheusNetworkPolicyAllowsThanosQuerier(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -1237,19 +1435,25 @@ func (tc *MonitoringTestCtx) assertThanosPromQLResponds(t *testing.T, query stri
 	}).ShouldNot(BeEmpty(),
 		"Component=Thanos Assertion=promql-response: Route %s has no ingress host", ThanosQuerierRouteName)
 
-	token := getAuthToken(tc.TestContext)
-	g.Expect(token).NotTo(BeEmpty(),
-		"Component=Thanos Assertion=promql-response: no bearer token available for query %q (set OC_TOKEN or use a token-auth kubeconfig)", query)
+	token := authorizedThanosProbeToken(t, tc,
+		"thanos-baseline-"+strconv.FormatInt(time.Now().UnixNano(), 10), true)
 
-	endpoint := fmt.Sprintf("https://%s/api/v1/query?query=%s", host, url.QueryEscape(query))
+	endpoint := url.URL{Scheme: "https", Host: host, Path: "/api/v1/query"}
+	parameters := endpoint.Query()
+	parameters.Set("query", query)
+	parameters.Set("namespace", tc.MonitoringNamespace)
+	endpoint.RawQuery = parameters.Encode()
 	httpClient := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
-		Timeout:   30 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    clusterIngressCAPool(t, tc),
+		}},
+		Timeout: 30 * time.Second,
 	}
 
 	var seriesCount int
 	g.Eventually(func() error {
-		req, err := http.NewRequestWithContext(tc.Context(), http.MethodGet, endpoint, nil)
+		req, err := http.NewRequestWithContext(tc.Context(), http.MethodGet, endpoint.String(), nil)
 		if err != nil {
 			return err
 		}
@@ -1266,6 +1470,10 @@ func (tc *MonitoringTestCtx) assertThanosPromQLResponds(t *testing.T, query stri
 			return err
 		}
 		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode == http.StatusUnauthorized {
+				logThanosTokenReview(t, tc, "baseline", token)
+				logThanosProxyAuthenticationEvidence(t, tc)
+			}
 			httpErr := fmt.Errorf("PromQL query %q returned HTTP %d (want 200)", query, resp.StatusCode)
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 				return httpErr
@@ -1329,8 +1537,9 @@ func (tc *MonitoringTestCtx) ValidateThanosComponentBaselineFixture(t *testing.T
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.Route, types.NamespacedName{Name: ThanosQuerierRouteName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
-			jq.Match(`.spec.to.name == "%s"`, thanosQuerierDeploymentName),
-			jq.Match(`.spec.tls.termination == "edge"`),
+			jq.Match(`.spec.to.name == "%s"`, ThanosQuerierProxyName),
+			jq.Match(`.spec.port.targetPort == "https"`),
+			jq.Match(`.spec.tls.termination == "reencrypt"`),
 		)),
 		WithCustomErrorMsg("Component=Thanos Assertion=promql-endpoint: Route %s does not publish the Thanos query endpoint", ThanosQuerierRouteName),
 	)
@@ -1343,9 +1552,9 @@ func (tc *MonitoringTestCtx) ValidateThanosComponentBaselineFixture(t *testing.T
 			"  • Rollout identity:   %s\n"+
 			"  • CR status:          ThanosQuerierAvailable=True\n"+
 			"  • Query readiness:    Deployment %s ready replicas up\n"+
-			"  • PromQL endpoint:    Route %s → %s (edge TLS)\n"+
+			"  • PromQL endpoint:    Route %s → %s (reencrypt TLS)\n"+
 			"  • PromQL response:    %s\n",
-		thanosRollout, thanosQuerierDeploymentName, ThanosQuerierRouteName, thanosQuerierDeploymentName, promqlResult)
+		thanosRollout, thanosQuerierDeploymentName, ThanosQuerierRouteName, ThanosQuerierProxyName, promqlResult)
 }
 
 func (tc *MonitoringTestCtx) ValidateThanosPersesDatasourceIntegration(t *testing.T) {
@@ -1354,22 +1563,25 @@ func (tc *MonitoringTestCtx) ValidateThanosPersesDatasourceIntegration(t *testin
 
 	tc.ensureMetricsManaged()
 
-	expectedThanosURL := fmt.Sprintf("http://%s.%s.svc.cluster.local:10902", thanosQuerierDeploymentName, tc.MonitoringNamespace)
+	expectedProxyURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443", ThanosQuerierProxyName, tc.MonitoringNamespace)
 
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: PersesDatasourceName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			jq.Match(`.spec.config.plugin.spec.proxy.kind == "HTTPProxy"`),
-			jq.Match(`.spec.config.plugin.spec.proxy.spec.url == "%s"`, expectedThanosURL),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url == "%s"`, expectedProxyURL),
+			jq.Match(`.spec.config.plugin.spec.queryParams.namespace == "${namespace:queryparam}"`),
+			jq.Match(`.spec.client.tls.enable == true`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.secret == "data-science-prometheus-datasource-secret"`),
 		)),
 		WithCustomErrorMsg("Integration=Thanos⇄Perses Assertion=dependent-dashboards: "+
-			"PersesDatasource %s does not route through HTTPProxy to Thanos Querier at %s", PersesDatasourceName, expectedThanosURL),
+			"PersesDatasource %s does not route through HTTPProxy to Thanos namespace proxy at %s", PersesDatasourceName, expectedProxyURL),
 	)
 
 	t.Logf(
 		"✓ THANOS ⇄ PERSES DATASOURCE WIRING OK\n"+
-			"  • Dependent dashboards: PersesDatasource %s → HTTPProxy → %s\n",
-		PersesDatasourceName, expectedThanosURL)
+			"  • Dependent dashboards: PersesDatasource %s → HTTPProxy → %s (namespace-enforcing)\n",
+		PersesDatasourceName, expectedProxyURL)
 }
 
 func (tc *MonitoringTestCtx) ValidateThanosComponentVersionBoundaryUnsupported(t *testing.T) {
@@ -1434,6 +1646,7 @@ func (tc *MonitoringTestCtx) runTracesWithPVBackendTests(t *testing.T) {
 		t.Run("Test TempoMonolithic CR Creation with PV backend", tc.ValidateTempoMonolithicCRCreation)
 		t.Run("Test Collector MLflow integration RBAC", tc.ValidateCollectorMLflowIntegrationRBAC)
 		t.Run("Test Collector Tempo trace export RBAC", tc.ValidateCollectorTempoTraceExportRBAC)
+		t.Run("Test Tempo gateway tenant and authentication wiring", tc.ValidateTempoGatewayTenantConfiguration)
 	})
 }
 
@@ -1465,6 +1678,21 @@ func (tc *MonitoringTestCtx) ValidateTempoMonolithicCRCreation(t *testing.T) {
 			jq.Match(`.spec.extraConfig.tempo.compactor.compaction.block_retention == "%s"`, FormattedRetention),
 		)),
 		WithCustomErrorMsg("TempoMonolithic CR should be created by controller when traces are configured"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.NetworkPolicy, types.NamespacedName{
+			Name:      "data-science-tempomonolithic-ingress",
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(And(
+			jq.Match(`.spec.podSelector.matchLabels."app.kubernetes.io/name" == "tempo-monolithic"`),
+			jq.Match(`.spec.podSelector.matchLabels."app.kubernetes.io/instance" == "data-science-tempomonolithic"`),
+			jq.Match(`.spec.policyTypes == ["Ingress"]`),
+			jq.Match(`[.spec.ingress[] | select((.from // []) | length == 0)] | length == 0`),
+			jq.Match(`[.spec.ingress[].ports[].port] | unique | sort == [3200, 4317, 4318, 8080, 8090]`),
+		)),
+		WithCustomErrorMsg("TempoMonolithic NetworkPolicy should expose only the collector, Prometheus, and Perses paths"),
 	)
 }
 
@@ -1603,9 +1831,15 @@ func (tc *MonitoringTestCtx) runTracesWithCloudStorageTests(t *testing.T) {
 	t.Run("Group 7: Traces with Cloud Storage", func(t *testing.T) {
 		tc = tc.WithT(t)
 		t.Cleanup(func() {
-			tc.cleanupGroup(t, "s3-secret")
-			tc.cleanupGroup(t, "gcs-secret")
+			for _, secretName := range []string{"s3-secret", "gcs-secret"} {
+				tc.DeleteResource(
+					WithMinimalObject(gvk.Secret, types.NamespacedName{Name: secretName, Namespace: tc.MonitoringNamespace}),
+					WithIgnoreNotFound(true),
+					WithWaitForDeletion(true),
+				)
+			}
 		})
+		t.Cleanup(func() { tc.cleanupGroup(t, "") })
 
 		t.Run("Test TempoStack CR Creation with Cloud Storage", tc.ValidateTempoStackCRCreationWithCloudStorage)
 		t.Run("Test Instrumentation CR Traces lifecycle", tc.ValidateInstrumentationCRTracesLifecycle)
@@ -1747,6 +1981,23 @@ func (tc *MonitoringTestCtx) validateTempoStackCreation(t *testing.T, backend, s
 		WithEventuallyTimeout(15*time.Minute),
 		WithCustomErrorMsg("Monitoring should become Ready with %s traces storage", backend),
 	)
+
+	expectedOTLPEndpoint := fmt.Sprintf("%s.%s.svc.cluster.local:%d",
+		TempoStackGatewayServiceName, tc.MonitoringNamespace, TempoStackGatewayOTLPPort)
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.OpenTelemetryCollector, types.NamespacedName{
+			Name:      OpenTelemetryCollectorName,
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(jq.Match(`.spec.config.exporters."otlp/tempo".endpoint == "%s"`, expectedOTLPEndpoint)),
+		WithCustomErrorMsg("collector must export TempoStack traces to gateway :%d", TempoStackGatewayOTLPPort),
+	)
+	// One live round-trip (S3). GCS shares the same TempoEndpoint template.
+	if backend == TracesStorageBackendS3 {
+		tc.probeTempoTraceRoundTrip(t, TempoStackGatewayServiceName, TempoStackGatewayOTLPPort,
+			fmt.Sprintf("TempoStack OTLP export via gateway :%d", TempoStackGatewayOTLPPort))
+	}
+
 	if backend == TracesStorageBackendGCS {
 		endpoint := fmt.Sprintf("http://%s.%s.svc.cluster.local:%d/storage/v1/", fakeGCSServiceName, tc.MonitoringNamespace, fakeGCSPort)
 		tc.EnsureResourceExists(
@@ -1790,6 +2041,10 @@ func (tc *MonitoringTestCtx) validatePersesDatasourceTLS(t *testing.T, backend, 
 func (tc *MonitoringTestCtx) ValidateInstrumentationCRTracesLifecycle(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
+	expectedRetention := DefaultRetention
+	if tc.ApiMode == APIModeDSC {
+		expectedRetention = FormattedRetention
+	}
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -1800,12 +2055,12 @@ func (tc *MonitoringTestCtx) ValidateInstrumentationCRTracesLifecycle(t *testing
 		WithMinimalObject(gvk.Monitoring, types.NamespacedName{Name: tc.MonitoringCRName}),
 		WithCondition(And(
 			jq.Match(`.spec.traces != null`),
-			jq.Match(`.spec.traces.storage.retention == "%s"`, DefaultRetention),
+			jq.Match(`.spec.traces.storage.retention == "%s"`, expectedRetention),
 		)),
 		WithCustomErrorMsg("Monitoring resource should be updated with traces configuration"),
 	)
 
-	expectedEndpoint := fmt.Sprintf("http://%s.%s.svc.cluster.local:4317", OpenTelemetryCollectorName, tc.MonitoringNamespace)
+	expectedEndpoint := fmt.Sprintf("https://%s-headless.%s.svc.cluster.local:4317", OpenTelemetryCollectorServiceName, tc.MonitoringNamespace)
 
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.Instrumentation, types.NamespacedName{Name: InstrumentationName, Namespace: tc.MonitoringNamespace}),
@@ -1814,6 +2069,7 @@ func (tc *MonitoringTestCtx) ValidateInstrumentationCRTracesLifecycle(t *testing
 			jq.Match(`.metadata.generation >= 1`),
 			jq.Match(`
 				(.spec.exporter.endpoint == "%s") and
+				(.spec.exporter.tls.ca_file == "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt") and
 				(.spec.sampler.type == "traceidratio") and
 				(.spec.sampler.argument == "0.1")
 			`, expectedEndpoint),
@@ -1828,7 +2084,9 @@ func (tc *MonitoringTestCtx) ValidateTracesExportersReservedNameValidation(t *te
 	t.Helper()
 	tc = tc.WithT(t)
 
-	tc.updateMonitoringConfig(
+	// The reserved exporter intentionally makes Monitoring not ready. Wait for
+	// its validation condition below instead of requiring the Ready phase.
+	tc.updateMonitoringConfigWithoutReady(
 		withManagementState(common.Managed),
 		withMonitoringTraces(TracesStorageBackendPV, "", "", ""),
 		withReservedTracesExporter(),
@@ -1856,23 +2114,34 @@ func (tc *MonitoringTestCtx) runPersesTests(t *testing.T) {
 		t.Cleanup(func() {
 			tc.cleanupGroup(t, "")
 		})
+		tc.setupMetrics(t)
 
 		t.Run("Perses Lifecycle", func(t *testing.T) {
 			tc = tc.WithT(t)
-			tc.setupMetrics(t)
 
 			t.Run("Test Perses deployment when monitoring is managed", tc.ValidatePersesCRCreation)
 			t.Run("Test Perses CR configuration", tc.ValidatePersesCRConfiguration)
-			t.Run("Test Perses lifecycle", tc.ValidatePersesLifecycle)
-			t.Run("Test Perses not deployed without metrics or traces", tc.ValidatePersesNotDeployedWithoutMetricsOrTraces)
 			t.Run("Test Perses NetworkPolicy creation", tc.ValidatePersesNetworkPolicy)
+		})
+		// The ingress probe needs a ready Perses source pod, including when this
+		// subtest is selected without the preceding Perses configuration checks.
+		t.Run("Test ThanosQuerier ingress NetworkPolicy connectivity", func(t *testing.T) {
+			probeCtx := tc.WithT(t)
+			probeCtx.EnsureResourceExists(
+				WithMinimalObject(gvk.Pod, types.NamespacedName{Name: persesPodName, Namespace: tc.MonitoringNamespace}),
+				WithCondition(And(
+					jq.Match(`.status.phase == "Running"`),
+					jq.Match(`.status.conditions[] | select(.type == "Ready") | .status == "True"`),
+				)),
+				WithEventuallyTimeout(prometheusTransitionTimeout),
+			)
+			probeCtx.ValidateThanosQuerierIngressConnectivity(t)
 		})
 
 		t.Run("Perses Datasource with Traces", func(t *testing.T) {
 			t.Run("Test Perses Datasource Creation with Traces", tc.ValidatePersesDatasourceCreationWithTraces)
 			t.Run("Test Perses Datasource Configuration", tc.ValidatePersesDatasourceConfiguration)
 			t.Run("Test PersesDatasource deployment with Prometheus", tc.ValidatePersesDatasourceWithPrometheus)
-			t.Run("Test PersesDatasource lifecycle", tc.ValidatePersesDatasourceLifecycle)
 		})
 
 		t.Run("Component Isolation — Perses", func(t *testing.T) {
@@ -2073,6 +2342,9 @@ func (tc *MonitoringTestCtx) ValidatePersesCRConfiguration(t *testing.T) {
 		WithMinimalObject(gvk.Perses, types.NamespacedName{Name: PersesName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			jq.Match(`.spec.containerPort == 8080`),
+			// Do not assert .spec.config.security == null: perses-operator
+			// defaults security on the live CR (manager=manager Update). Our
+			// template omits it; the operand fills enable_auth/authn defaults.
 			jq.Match(`.spec.config.database.file != null`),
 			jq.Match(`(.apiVersion | contains("v1alpha1") | not) or .spec.storage.size == "1Gi"`),
 			jq.Match(`.metadata.labels["platform.opendatahub.io/part-of"] == "monitoring"`),
@@ -2133,6 +2405,7 @@ func (tc *MonitoringTestCtx) ValidatePersesLifecycle(t *testing.T) {
 	tc.EnsureResourceGone(
 		WithMinimalObject(gvk.StatefulSet, types.NamespacedName{Name: PersesName, Namespace: tc.MonitoringNamespace}),
 	)
+	tc.waitForPrometheusPodsGone(t)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -2150,7 +2423,6 @@ func (tc *MonitoringTestCtx) ValidatePersesLifecycle(t *testing.T) {
 func (tc *MonitoringTestCtx) ValidatePersesNotDeployedWithoutMetricsOrTraces(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
 
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
@@ -2196,17 +2468,25 @@ func (tc *MonitoringTestCtx) ValidatePersesNetworkPolicy(t *testing.T) {
 		WithMinimalObject(gvk.NetworkPolicy, types.NamespacedName{Name: "perses-operator-access", Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			jq.Match(`.metadata.labels["platform.opendatahub.io/part-of"] == "monitoring"`),
+			jq.Match(`.spec.podSelector.matchLabels["app.kubernetes.io/instance"] == "data-science-perses"`),
 			jq.Match(`.spec.podSelector.matchLabels["app.kubernetes.io/managed-by"] == "perses-operator"`),
+			jq.Match(`.spec.podSelector.matchLabels["app.kubernetes.io/name"] == "data-science-perses"`),
 			jq.Match(`.spec.policyTypes[0] == "Ingress"`),
-			jq.Match(`.spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "openshift-cluster-observability-operator"`),
-			jq.Match(`.spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/name"] == "perses-operator"`),
-			jq.Match(`.spec.ingress[0].from[1].namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "openshift-operators"`),
-			jq.Match(`.spec.ingress[0].from[1].podSelector.matchLabels["app.kubernetes.io/name"] == "perses-operator"`),
+			jq.Match(`.spec.ingress[0].from | length == 3`),
+			jq.Match(`[.spec.ingress[0].from[].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] | any(. == "openshift-cluster-observability-operator")`),
+			jq.Match(`[.spec.ingress[0].from[].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] | any(. == "openshift-operators")`),
+			jq.Match(`[.spec.ingress[0].from[].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] | any(. == "openshift-operators-redhat")`),
+			jq.Match(`[.spec.ingress[0].from[] | select(.podSelector.matchLabels["app.kubernetes.io/name"] == "perses-operator")] | length == 3`),
 			jq.Match(`.spec.ingress[0].ports[0].protocol == "TCP"`),
 			jq.Match(`.spec.ingress[0].ports[0].port == 8080`),
 		)),
 		WithCustomErrorMsg("Perses NetworkPolicy should be created with correct configuration allowing perses-operator access"),
 	)
+	tc.assertReadyPodLabels(t, "Perses", PersesName+"-", map[string]string{
+		"app.kubernetes.io/instance":   "data-science-perses",
+		"app.kubernetes.io/managed-by": "perses-operator",
+		"app.kubernetes.io/name":       "data-science-perses",
+	})
 }
 
 // ValidatePersesDatasourceCreationWithTraces tests that Perses datasource is created when traces are configured.
@@ -2316,27 +2596,69 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceWithPrometheus(t *testing.T
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: PersesDatasourceName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			tc.monitoringOwnerReferencesCondition(),
-			jq.Match(`.spec.config.default == false`),
+			jq.Match(`.status.conditions[] | select(.type == "Available") | .status == "True"`),
+			jq.Match(`.spec.config.default == true`),
 			jq.Match(`.spec.config.plugin.kind == "PrometheusDatasource"`),
 			jq.Match(`.spec.config.plugin.spec.proxy.kind == "HTTPProxy"`),
-			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains("thanos-querier-data-science-thanos-querier")`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains("data-science-thanos-querier-proxy")`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains(":8443")`),
 			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains("%s")`, tc.MonitoringNamespace),
+			jq.Match(`(.spec.config.plugin.spec.proxy.spec.url | contains(":10902")) | not`),
+			jq.Match(`.spec.config.plugin.spec.queryParams.namespace == "${namespace:queryparam}"`),
+			jq.Match(`.spec.client.tls.enable == true`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.secret == "data-science-prometheus-datasource-secret"`),
 		)),
-		WithCustomErrorMsg("Data Science PersesDatasource CR should be created with correct Thanos Querier proxy configuration"),
+		WithCustomErrorMsg("Data Science PersesDatasource CR should route through the namespace-enforcing Thanos proxy"),
 	)
 
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusDatasourceName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			tc.monitoringOwnerReferencesCondition(),
-			jq.Match(`.spec.config.default == true`),
+			jq.Match(`.status.conditions[] | select(.type == "Available") | .status == "True"`),
+			jq.Match(`.spec.config.default == false`),
 			jq.Match(`.spec.config.plugin.kind == "PrometheusDatasource"`),
 			jq.Match(`.spec.config.plugin.spec.proxy.kind == "HTTPProxy"`),
 			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains("thanos-querier.openshift-monitoring")`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains(":9091")`),
+			jq.Match(`(.spec.config.plugin.spec.queryParams // {}) | length == 0`),
 			jq.Match(`.spec.client.tls.enable == true`),
-			jq.Match(`.spec.config.plugin.spec.proxy.spec.secret == "%s"`, ClusterPrometheusDatasourceSecret),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.secret == "cluster-prometheus-datasource-secret"`),
 		)),
-		WithCustomErrorMsg("Cluster Prometheus PersesDatasource CR should be created with correct openshift-monitoring Thanos Querier configuration"),
+		WithCustomErrorMsg("Cluster PersesDatasource should use caller token on :9091 (no shared SA, not default)"),
+	)
+
+	// If a K8s Secret still exists under the shared name, it must not be an SA token.
+	var clusterDSSecret corev1.Secret
+	err := tc.Client().Get(tc.Context(), types.NamespacedName{
+		Name:      "cluster-prometheus-datasource-secret",
+		Namespace: tc.MonitoringNamespace,
+	}, &clusterDSSecret)
+	if err == nil {
+		if clusterDSSecret.Type == corev1.SecretTypeServiceAccountToken {
+			t.Fatal("cluster-prometheus-datasource-secret must not be a shared service-account token")
+		}
+		if clusterDSSecret.Annotations["kubernetes.io/service-account.name"] == "data-science-prometheus-cluster-proxy" {
+			t.Fatal("cluster-prometheus-datasource-secret must not reference the cluster-proxy SA")
+		}
+	} else if !k8serr.IsNotFound(err) {
+		t.Fatalf("reading cluster-prometheus-datasource-secret: %v", err)
+	}
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusTenancyDatasourceName, Namespace: tc.MonitoringNamespace}),
+		WithCondition(And(
+			tc.monitoringOwnerReferencesCondition(),
+			jq.Match(`.spec.config.default == false`),
+			jq.Match(`.spec.config.plugin.kind == "PrometheusDatasource"`),
+			jq.Match(`.spec.config.plugin.spec.proxy.kind == "HTTPProxy"`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains("thanos-querier.openshift-monitoring")`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains(":9092")`),
+			jq.Match(`.spec.config.plugin.spec.queryParams.namespace == "${namespace:queryparam}"`),
+			jq.Match(`.spec.client.tls.enable == true`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.secret == "cluster-prometheus-tenancy-datasource-secret"`),
+		)),
+		WithCustomErrorMsg("Cluster tenancy PersesDatasource should use caller token on :9092 with namespace="),
 	)
 }
 
@@ -2359,7 +2681,13 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceLifecycle(t *testing.T) {
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusDatasourceName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(jq.Match(`.metadata.name == "%s"`, ClusterPrometheusDatasourceName)),
-		WithCustomErrorMsg("Cluster Prometheus PersesDatasource should exist when metrics are configured"),
+		WithCustomErrorMsg("Cluster PersesDatasource should exist when metrics are configured"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusTenancyDatasourceName, Namespace: tc.MonitoringNamespace}),
+		WithCondition(jq.Match(`.metadata.name == "%s"`, ClusterPrometheusTenancyDatasourceName)),
+		WithCustomErrorMsg("Cluster tenancy PersesDatasource should exist when metrics are configured"),
 	)
 
 	tc.updateMonitoringConfig(
@@ -2383,6 +2711,11 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceLifecycle(t *testing.T) {
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusDatasourceName, Namespace: tc.MonitoringNamespace}),
 	)
 
+	tc.EnsureResourceGone(
+		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusTenancyDatasourceName, Namespace: tc.MonitoringNamespace}),
+	)
+	tc.waitForPrometheusPodsGone(t)
+
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
 		tc.withMetricsConfig(),
@@ -2397,7 +2730,13 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceLifecycle(t *testing.T) {
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusDatasourceName, Namespace: tc.MonitoringNamespace}),
 		WithCondition(jq.Match(`.metadata.name == "%s"`, ClusterPrometheusDatasourceName)),
-		WithCustomErrorMsg("Cluster Prometheus PersesDatasource should be recreated when metrics are re-enabled"),
+		WithCustomErrorMsg("Cluster PersesDatasource should be recreated when metrics are re-enabled"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: ClusterPrometheusTenancyDatasourceName, Namespace: tc.MonitoringNamespace}),
+		WithCondition(jq.Match(`.metadata.name == "%s"`, ClusterPrometheusTenancyDatasourceName)),
+		WithCustomErrorMsg("Cluster tenancy PersesDatasource should be recreated when metrics are re-enabled"),
 	)
 }
 
@@ -2411,16 +2750,25 @@ func (tc *MonitoringTestCtx) runNetworkingTests(t *testing.T) {
 
 	t.Run("Group 9: Networking and RBAC", func(t *testing.T) {
 		tc = tc.WithT(t)
-		tc.setupMetrics(t)
-
-		t.Cleanup(func() {
-			tc.cleanupGroup(t, "")
-		})
 
 		t.Run("Prometheus restricted resource configuration", tc.ValidatePrometheusRestrictedResourceConfiguration)
 		t.Run("Prometheus secure proxy authentication", tc.ValidatePrometheusSecureProxyAuthentication)
+		t.Run("Monitoring proxy TLS profile rollout", tc.ValidateMonitoringProxyTLSProfileRollout)
+		t.Run("Tenant workload metrics namespace restriction", tc.ValidateTenantWorkloadMetricsNamespaceRestriction)
+		t.Run("Model CPU and memory resource federation", tc.ValidateModelResourceFederation)
+		t.Run("Workload lifecycle and scheduling signals", tc.ValidateWorkloadLifecycleSignals)
+		t.Run("Trusted DCGM workload attribution", tc.ValidateTrustedDCGMAttribution)
+		t.Run("Trusted DCGM HTTPS workload attribution", tc.ValidateTrustedDCGMTLSAttribution)
+		t.Run("Built-in DCGM opt-out with verified HTTPS monitor", tc.ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor)
+		t.Run("Accelerator GPU-hours recording", tc.ValidateAcceleratorGPUHoursRecording)
+		t.Run("OTLP metric identity cannot be spoofed", tc.ValidateOTLPMetricIdentityCannotBeSpoofed)
 		t.Run("Node metrics endpoint deployment", tc.ValidateNodeMetricsEndpointDeployment)
 		t.Run("Node metrics endpoint RBAC configuration", tc.ValidateNodeMetricsEndpointRBACConfiguration)
+		t.Run("Namespace isolation POST form bypass", tc.ValidateNamespaceIsolationPostFormBypass)
+		t.Run("Operator metrics authentication and authorization", tc.ValidateOperatorMetricsAuthenticationAndAuthorization)
+		t.Run("Operand NetworkPolicies and lifecycle", tc.ValidateOperandNetworkPolicies)
+		t.Run("Collector and TargetAllocator NetworkPolicy contract", tc.ValidateCollectorNetworkPolicyContract)
+		t.Run("Collector OTLP namespace authorization", tc.ValidateCollectorOTLPNamespaceBoundary)
 	})
 }
 
@@ -2453,7 +2801,8 @@ func (tc *MonitoringTestCtx) validatePrometheusNamespaceProxyResourcesCommon(t *
 		}),
 		WithCondition(And(
 			jq.Match(`.status.readyReplicas == 1`),
-			jq.Match(`.spec.template.spec.containers | length == 2`),
+			jq.Match(`.spec.template.spec.containers | length == 3`),
+			jq.Match(`[.spec.template.spec.containers[].name] | contains(["kube-rbac-proxy", "method-gate", "prom-label-proxy"])`),
 		)),
 		WithCustomErrorMsg("data-science-prometheus-namespace-proxy deployment should be created and ready"),
 	)
@@ -2571,7 +2920,8 @@ func (tc *MonitoringTestCtx) ValidatePrometheusSecureProxyAuthentication(t *test
 		}),
 		WithCondition(And(
 			jq.Match(`.spec.template.spec.containers[0].args | map(select(contains("--upstream="))) | length == 1`),
-			jq.Match(`.spec.template.spec.containers[0].args | map(select(contains("--upstream=http://127.0.0.1:9091/"))) | length == 1`),
+			// kube-rbac-proxy forwards to the method gate (:9092), not directly to prom-label-proxy (:9091).
+			jq.Match(`.spec.template.spec.containers[0].args | map(select(contains("--upstream=http://127.0.0.1:9092/"))) | length == 1`),
 			jq.Match(`.spec.template.spec.containers[0].args | map(select(contains("--secure-listen-address=0.0.0.0:8443"))) | length == 1`),
 		)),
 		WithCustomErrorMsg("kube-rbac-proxy should be configured with correct upstream and secure listen address"),
@@ -2587,6 +2937,233 @@ func (tc *MonitoringTestCtx) ValidatePrometheusSecureProxyAuthentication(t *test
 		)),
 		WithCustomErrorMsg("ClusterRoleBinding should reference system:auth-delegator for authentication and authorization"),
 	)
+}
+
+func (tc *MonitoringTestCtx) ValidateMonitoringProxyTLSProfileRollout(t *testing.T) {
+	t.Helper()
+	tc = tc.WithT(t)
+	tc.setupMetrics(t)
+
+	proxyDeployments := []string{
+		"data-science-prometheus-namespace-proxy",
+		"data-science-prometheus-cluster-proxy",
+		ThanosQuerierProxyName,
+	}
+
+	for _, deploymentName := range proxyDeployments {
+		deploymentKey := types.NamespacedName{
+			Name:      deploymentName,
+			Namespace: tc.MonitoringNamespace,
+		}
+		tc.EnsureDeploymentReady(WithMinimalObject(gvk.Deployment, deploymentKey))
+
+		deployment := tc.FetchResource(WithMinimalObject(gvk.Deployment, deploymentKey))
+		containers, found, err := unstructured.NestedSlice(
+			deployment.Object, "spec", "template", "spec", "containers",
+		)
+		require.NoError(t, err)
+		require.True(t, found)
+
+		var proxyContainer map[string]any
+		for _, rawContainer := range containers {
+			container, ok := rawContainer.(map[string]any)
+			require.True(t, ok)
+			if container["name"] == "kube-rbac-proxy" {
+				proxyContainer = container
+				break
+			}
+		}
+		require.NotNil(t, proxyContainer, "kube-rbac-proxy container not found in %s", deploymentName)
+
+		args, found, err := unstructured.NestedStringSlice(proxyContainer, "args")
+		require.NoError(t, err)
+		require.True(t, found)
+
+		expected := tc.expectedKubeRBACProxyTLSArgs(t)
+
+		minVersion, found := findProxyArg(args, "--tls-min-version=")
+		require.True(t, found, "%s must set --tls-min-version", deploymentName)
+		require.Equal(t, expected.minVersion, minVersion)
+
+		cipherSuites, found := findProxyArg(args, "--tls-cipher-suites=")
+		if expected.cipherSuites == "" {
+			require.False(t, found, "TLS 1.3 must not restrict cipher suites in %s", deploymentName)
+		} else {
+			require.True(t, found, "TLS 1.2 must set cipher suites in %s", deploymentName)
+			require.Equal(t, expected.cipherSuites, cipherSuites)
+		}
+
+		curvePreferences, found := findProxyArg(args, "--tls-curve-preferences=")
+		if expected.curvePreferences == "" {
+			require.False(t, found, "%s must omit curve preferences when no usable groups are configured", deploymentName)
+		} else {
+			require.True(t, found, "%s must set curve preferences", deploymentName)
+			require.Equal(t, expected.curvePreferences, curvePreferences)
+		}
+
+		_, found = findProxyArg(args, "--tls-cipher-suite=")
+		require.False(t, found, "%s uses kube-rbac-proxy and must use the plural cipher flag", deploymentName)
+	}
+}
+
+type expectedProxyTLSArgs struct {
+	minVersion       string
+	cipherSuites     string
+	curvePreferences string
+}
+
+func (tc *MonitoringTestCtx) expectedKubeRBACProxyTLSArgs(t *testing.T) expectedProxyTLSArgs {
+	t.Helper()
+
+	profile := tc.expectedClusterTLSProfile(t)
+	spec := expectedProxyTLSProfileSpec(t, profile)
+	minVersion := expectedProxyTLSMinVersion(t, spec.MinTLSVersion)
+
+	cipherSuites := ""
+	if minVersion == "VersionTLS12" {
+		cipherSuites = expectedProxyTLSCipherSuites(spec.Ciphers)
+	}
+
+	return expectedProxyTLSArgs{
+		minVersion:       minVersion,
+		cipherSuites:     cipherSuites,
+		curvePreferences: tc.expectedProxyTLSCurvePreferences(t, spec.Groups),
+	}
+}
+
+func (tc *MonitoringTestCtx) expectedClusterTLSProfile(t *testing.T) *configv1.TLSSecurityProfile {
+	t.Helper()
+
+	apiServer := &configv1.APIServer{}
+	err := tc.Client().Get(tc.Context(), types.NamespacedName{Name: "cluster"}, apiServer)
+	if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	require.NoError(t, err, "failed to get cluster APIServer configuration")
+
+	switch apiServer.Spec.TLSAdherence {
+	case configv1.TLSAdherencePolicyNoOpinion, configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly:
+		return nil
+	default:
+		return apiServer.Spec.TLSSecurityProfile
+	}
+}
+
+func expectedProxyTLSProfileSpec(t *testing.T, profile *configv1.TLSSecurityProfile) configv1.TLSProfileSpec {
+	t.Helper()
+
+	if profile == nil || profile.Type == "" {
+		return *configv1.TLSProfiles[configv1.TLSProfileIntermediateType]
+	}
+	if profile.Type == configv1.TLSProfileCustomType {
+		require.NotNil(t, profile.Custom, "strict custom TLS profile must define a specification")
+		return profile.Custom.TLSProfileSpec
+	}
+
+	spec, ok := configv1.TLSProfiles[profile.Type]
+	require.True(t, ok, "unsupported strict TLS profile type %q", profile.Type)
+	return *spec
+}
+
+func expectedProxyTLSMinVersion(t *testing.T, minVersion configv1.TLSProtocolVersion) string {
+	t.Helper()
+
+	switch minVersion {
+	case configv1.VersionTLS12:
+		return "VersionTLS12"
+	case configv1.VersionTLS13:
+		return "VersionTLS13"
+	default:
+		t.Fatalf("kube-rbac-proxy cannot represent minimum TLS version %q", minVersion)
+		return ""
+	}
+}
+
+func expectedProxyTLSCipherSuites(ciphers []string) string {
+	ianaCiphers := ocpcrypto.OpenSSLToIANACipherSuites(ciphers)
+	filtered := make([]string, 0, len(ianaCiphers))
+	for _, cipher := range ianaCiphers {
+		code, err := ocpcrypto.CipherSuite(cipher)
+		if err != nil || code&0xff00 == 0x1300 {
+			continue
+		}
+		filtered = append(filtered, cipher)
+	}
+	if len(filtered) == 0 {
+		filtered = ocpcrypto.OpenSSLToIANACipherSuites(
+			configv1.TLSProfiles[configv1.TLSProfileIntermediateType].Ciphers,
+		)
+	}
+	return strings.Join(filtered, ",")
+}
+
+func (tc *MonitoringTestCtx) expectedProxyTLSCurvePreferences(t *testing.T, groups []configv1.TLSGroup) string {
+	t.Helper()
+
+	if len(groups) == 0 {
+		return ""
+	}
+
+	curves, _ := ocpcrypto.TLSGroupsToCurveIDs(groups)
+	fipsEnabled := tc.expectedClusterFIPSEnabled(t)
+	allowedCurves := map[int]struct{}{
+		23: {}, 24: {}, 25: {}, 29: {}, 4588: {},
+	}
+	if fipsEnabled {
+		allowedCurves = map[int]struct{}{23: {}, 24: {}, 25: {}}
+	}
+
+	seen := make(map[int]struct{}, len(curves))
+	curveIDs := make([]string, 0, len(curves))
+	for _, curve := range curves {
+		if _, ok := allowedCurves[int(curve)]; !ok {
+			continue
+		}
+		if _, ok := seen[int(curve)]; ok {
+			continue
+		}
+		seen[int(curve)] = struct{}{}
+		curveIDs = append(curveIDs, strconv.Itoa(int(curve)))
+	}
+
+	require.NotEmpty(t, curveIDs, "strict TLS profile groups contain no kube-rbac-proxy-supported curves")
+	return strings.Join(curveIDs, ",")
+}
+
+func (tc *MonitoringTestCtx) expectedClusterFIPSEnabled(t *testing.T) bool {
+	t.Helper()
+
+	configMap := &corev1.ConfigMap{}
+	err := tc.Client().Get(tc.Context(), types.NamespacedName{
+		Namespace: "kube-system",
+		Name:      "cluster-config-v1",
+	}, configMap)
+	if k8serr.IsNotFound(err) {
+		return false
+	}
+	require.NoError(t, err, "failed to get cluster install configuration")
+
+	installConfig := configMap.Data["install-config"]
+	if installConfig == "" {
+		return false
+	}
+
+	var parsedInstallConfig struct {
+		FIPS bool `yaml:"fips"`
+	}
+	if err := yaml.Unmarshal([]byte(installConfig), &parsedInstallConfig); err != nil {
+		return strings.Contains(strings.ToLower(installConfig), "fips: true")
+	}
+	return parsedInstallConfig.FIPS
+}
+
+func findProxyArg(args []string, prefix string) (string, bool) {
+	for _, arg := range args {
+		if value, found := strings.CutPrefix(arg, prefix); found {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 func (tc *MonitoringTestCtx) ValidateNodeMetricsEndpointDeployment(t *testing.T) {
@@ -2742,9 +3319,379 @@ func (tc *MonitoringTestCtx) ValidateNodeMetricsEndpointRBACConfiguration(t *tes
 	)
 }
 
+func (tc *MonitoringTestCtx) ValidateNamespaceIsolationPostFormBypass(t *testing.T) {
+	t.Helper()
+	tc = tc.WithT(t)
+
+	tc.EnsureResourceDoesNotExist(
+		WithMinimalObject(gvk.ClusterRole, types.NamespacedName{Name: "data-science-metrics-view"}),
+		WithCustomErrorMsg("ClusterRole 'data-science-metrics-view' must not exist"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.Deployment, types.NamespacedName{
+			Name:      "data-science-prometheus-namespace-proxy",
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(And(
+			jq.Match(`.spec.template.spec.containers[] | select(.name == "prom-label-proxy") | .args | contains(["--query-param=namespace"])`),
+			jq.Match(`.spec.template.spec.containers[] | select(.name == "prom-label-proxy") | .args | contains(["--error-on-replace"])`),
+			// Defense-in-depth: a method gate rejects non-GET/HEAD before prom-label-proxy,
+			// and kube-rbac-proxy forwards to it (:9092) rather than to prom-label-proxy (:9091).
+			jq.Match(`[.spec.template.spec.containers[].name] | contains(["method-gate"])`),
+			jq.Match(`.spec.template.spec.containers[] | select(.name == "kube-rbac-proxy") | .args | contains(["--upstream=http://127.0.0.1:9092/"])`),
+		)),
+		WithCustomErrorMsg("namespace proxy must have the method gate and route kube-rbac-proxy through it"),
+	)
+
+	t.Log("POST-body namespace bypass is closed: the method gate rejects non-GET/HEAD (403) before prom-label-proxy")
+
+	host := tc.routeHost(t, "data-science-prometheus-route")
+	rootCAs := clusterIngressCAPool(t, tc)
+
+	// Token authorized for "get" on pods.metrics.k8s.io. The proxy ConfigMap uses a
+	// static resourceAttributes.verb: get, so kube-rbac-proxy authorizes this POST;
+	// only the method gate can reject it. Asserting the gate body proves the 403 is
+	// not from kube-rbac-proxy.
+	getToken := tc.mintScopedMetricsGetToken(t, tc.MonitoringNamespace)
+
+	g := NewWithT(t)
+	g.Eventually(func(g Gomega) {
+		status, body, err := postPromQLForm(tc.Context(), rootCAs, host, getToken, tc.MonitoringNamespace, "openshift-monitoring")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(status).To(Equal(http.StatusForbidden),
+			"POST with a get-authorized token must be rejected with 403 by the method gate; got %d", status)
+		g.Expect(body).To(ContainSubstring("only GET and HEAD are allowed"))
+	}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+}
+
+func (tc *MonitoringTestCtx) ValidateOperatorMetricsAuthenticationAndAuthorization(t *testing.T) {
+	t.Helper()
+	tc = tc.WithT(t)
+
+	tc.verifyOperatorMetricsRBAC(t)
+
+	// The suite creates this ServiceMonitor during module-mode setup only.
+	// DSC runs the same test, and the chart leaves the CA out unless
+	// metrics.serviceMonitor.enabled is set, so create it here for both modes.
+	tc.ensureOperatorServiceMonitor(t)
+
+	// ensureOperatorDeploymentReady returns MONITORING_NAMESPACE. The metrics
+	// Service and its DNS name live in the operator Deployment namespace.
+	// NetworkPolicy accepts :8443 only from the monitoring namespace, so the
+	// probe has to run in a pod there rather than in the test process.
+	monitoringNS := tc.ensureOperatorDeploymentReady(t)
+	operatorNS := tc.operatorDeploymentNamespace(t)
+	serviceHost := fmt.Sprintf("odh-observability-metrics.%s.svc:8443", operatorNS)
+	tc.waitForOperatorMetricsCA(t, monitoringNS)
+	tc.ensureOperatorMetricsProbePod(t, monitoringNS)
+
+	t.Run("Unauthenticated request returns 401", func(t *testing.T) {
+		statusCode := tc.probeOperatorMetrics(t, monitoringNS, serviceHost, "")
+		if statusCode != http.StatusUnauthorized {
+			t.Errorf("unauthenticated request to /metrics should return 401, got %d", statusCode)
+		}
+	})
+
+	t.Run("Unauthorized request returns 403", func(t *testing.T) {
+		unauthorizedSA := tc.createServiceAccountForMetricsTest(t, operatorNS, "metrics-unauthorized-test")
+		unauthorizedToken := tc.getServiceAccountToken(t, operatorNS, unauthorizedSA)
+
+		statusCode := tc.probeOperatorMetrics(t, monitoringNS, serviceHost, unauthorizedToken)
+		if statusCode != http.StatusForbidden {
+			t.Errorf("unauthorized request to /metrics should return 403, got %d", statusCode)
+		}
+	})
+
+	t.Run("Authorized request returns 200", func(t *testing.T) {
+		prometheusSA := fmt.Sprintf("%s-prometheus", MonitoringStackName)
+		tokenNamespace := tc.MonitoringNamespace
+		if tokenNamespace == "" {
+			tokenNamespace = monitoringNS
+		}
+		authorizedToken := tc.getServiceAccountToken(t, tokenNamespace, prometheusSA)
+
+		var statusCode int
+		tc.g.Eventually(func() error {
+			statusCode = tc.probeOperatorMetrics(t, monitoringNS, serviceHost, authorizedToken)
+			if statusCode != http.StatusOK {
+				return fmt.Errorf("authorized request to /metrics should return 200, got %d", statusCode)
+			}
+			return nil
+		}).WithTimeout(30*time.Second).Should(Succeed(),
+			"Prometheus ServiceAccount should be able to scrape operator metrics")
+	})
+}
+
+func (tc *MonitoringTestCtx) verifyOperatorMetricsRBAC(t *testing.T) {
+	t.Helper()
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.ClusterRole, types.NamespacedName{
+			Name: "odh-observability-metrics-reader",
+		}),
+		WithCondition(And(
+			jq.Match(`[.rules[] | select(.nonResourceURLs[]? == "/metrics")] | any`),
+			jq.Match(`[.rules[] | select(.verbs[]? == "get")] | any`),
+		)),
+		WithCustomErrorMsg("ClusterRole odh-observability-metrics-reader should grant GET on /metrics"),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.ClusterRoleBinding, types.NamespacedName{
+			Name: "odh-observability-metrics-reader",
+		}),
+		WithCondition(And(
+			jq.Match(`.roleRef.name == "odh-observability-metrics-reader"`),
+			jq.Match(`[.subjects[] | select(.kind == "ServiceAccount" and .name == "%s")] | any`, fmt.Sprintf("%s-prometheus", MonitoringStackName)),
+			jq.Match(`[.subjects[] | select(.namespace == "%s")] | any`, tc.MonitoringNamespace),
+		)),
+		WithCustomErrorMsg("ClusterRoleBinding should bind Prometheus SA to metrics-reader role"),
+	)
+
+	t.Logf("Operator metrics RBAC resources verified")
+}
+
+func (tc *MonitoringTestCtx) createServiceAccountForMetricsTest(t *testing.T, namespace, name string) string {
+	t.Helper()
+
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+		},
+	}
+	if err := tc.Client().Create(tc.Context(), sa); err != nil && !k8serr.IsAlreadyExists(err) {
+		t.Fatalf("failed to create test ServiceAccount %s/%s: %v", namespace, name, err)
+	}
+	t.Cleanup(func() {
+		if err := tc.Client().Delete(tc.Context(), sa); err != nil && !k8serr.IsNotFound(err) {
+			t.Logf("failed to clean up test ServiceAccount %s/%s: %v", namespace, name, err)
+		}
+	})
+	return name
+}
+
+func (tc *MonitoringTestCtx) getServiceAccountToken(t *testing.T, namespace, serviceAccountName string) string {
+	t.Helper()
+
+	config, err := ctrlcfg.GetConfig()
+	if err != nil {
+		t.Fatalf("failed to load Kubernetes config for token: %v", err)
+	}
+	clientset, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		t.Fatalf("failed to create Kubernetes client for token: %v", err)
+	}
+
+	tokenRequest, err := clientset.CoreV1().ServiceAccounts(namespace).CreateToken(
+		tc.Context(),
+		serviceAccountName,
+		&authenticationv1.TokenRequest{},
+		metav1.CreateOptions{},
+	)
+	if err != nil {
+		t.Fatalf("failed to create token for ServiceAccount %s/%s: %v", namespace, serviceAccountName, err)
+	}
+	if tokenRequest.Status.Token == "" {
+		t.Fatalf("TokenRequest for ServiceAccount %s/%s returned empty token", namespace, serviceAccountName)
+	}
+	return tokenRequest.Status.Token
+}
+
+const (
+	operatorMetricsProbePodName = "operator-metrics-auth-probe"
+	operatorMetricsCAConfigMap  = "odh-observability-metrics-ca"
+)
+
+func (tc *MonitoringTestCtx) waitForOperatorMetricsCA(t *testing.T, monitoringNS string) {
+	t.Helper()
+
+	tc.g.Eventually(func() error {
+		caConfigMap := &corev1.ConfigMap{}
+		if err := tc.Client().Get(tc.Context(), types.NamespacedName{
+			Name:      operatorMetricsCAConfigMap,
+			Namespace: monitoringNS,
+		}, caConfigMap); err != nil {
+			return err
+		}
+		if caConfigMap.Data["service-ca.crt"] == "" {
+			return fmt.Errorf("service-ca.crt is not injected into %s/%s yet", monitoringNS, operatorMetricsCAConfigMap)
+		}
+		return nil
+	}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
+		"operator metrics CA ConfigMap should exist in the monitoring namespace")
+}
+
+func (tc *MonitoringTestCtx) ensureOperatorMetricsProbePod(t *testing.T, monitoringNS string) {
+	t.Helper()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      operatorMetricsProbePodName,
+			Namespace: monitoringNS,
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy:   corev1.RestartPolicyAlways,
+			SecurityContext: fixturePodSecurityContext(),
+			Containers: []corev1.Container{{
+				Name:            "curl",
+				Image:           fakeGCSClientImage,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Command:         []string{"sleep", "3600"},
+				SecurityContext: fixtureContainerSecurityContext(),
+				VolumeMounts: []corev1.VolumeMount{{
+					Name:      "metrics-ca",
+					MountPath: "/ca",
+					ReadOnly:  true,
+				}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "metrics-ca",
+				VolumeSource: corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: operatorMetricsCAConfigMap},
+					},
+				},
+			}},
+		},
+	}
+	if err := tc.Client().Create(tc.Context(), pod); err != nil && !k8serr.IsAlreadyExists(err) {
+		t.Fatalf("failed to create operator metrics probe pod: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := tc.Client().Delete(tc.Context(), pod); err != nil && !k8serr.IsNotFound(err) {
+			t.Logf("failed to delete operator metrics probe pod: %v", err)
+		}
+	})
+
+	tc.g.Eventually(func() error {
+		current := &corev1.Pod{}
+		if err := tc.Client().Get(tc.Context(), types.NamespacedName{
+			Name:      operatorMetricsProbePodName,
+			Namespace: monitoringNS,
+		}, current); err != nil {
+			return err
+		}
+		if current.Status.Phase != corev1.PodRunning {
+			return fmt.Errorf("probe pod is %s", current.Status.Phase)
+		}
+		for _, container := range current.Status.ContainerStatuses {
+			if container.Name == "curl" && container.Ready {
+				return nil
+			}
+		}
+		return errors.New("curl container is not ready")
+	}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
+		"operator metrics probe pod should be running in the monitoring namespace")
+}
+
+func (tc *MonitoringTestCtx) probeOperatorMetrics(t *testing.T, monitoringNS, serviceHost, token string) int {
+	t.Helper()
+
+	args := []string{
+		"curl", "--noproxy", "*", "-sS",
+		"--connect-timeout", "5", "--max-time", "10",
+		"--cacert", "/ca/service-ca.crt",
+		"-o", "/dev/null", "-w", "%{http_code}",
+	}
+	if token != "" {
+		args = append(args, "-H", "Authorization: Bearer "+token)
+	}
+	args = append(args, "https://"+serviceHost+"/metrics")
+
+	stdout, stderr, err := tc.execOperatorMetricsProbe(t, monitoringNS, args)
+	statusCode, convErr := strconv.Atoi(strings.TrimSpace(stdout))
+	if err != nil || convErr != nil || statusCode == 0 {
+		t.Logf("operator metrics probe from %s/%s failed: status=%q err=%v stderr=%s",
+			monitoringNS, operatorMetricsProbePodName, strings.TrimSpace(stdout), err, strings.TrimSpace(stderr))
+		return 0
+	}
+	t.Logf("operator metrics probe from %s: status=%d", monitoringNS, statusCode)
+	return statusCode
+}
+
+func (tc *MonitoringTestCtx) execOperatorMetricsProbe(t *testing.T, monitoringNS string, command []string) (string, string, error) {
+	t.Helper()
+
+	cfg, err := ctrlcfg.GetConfig()
+	if err != nil {
+		return "", "", fmt.Errorf("load kubeconfig for pod exec: %w", err)
+	}
+	clientset, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return "", "", fmt.Errorf("create Kubernetes client for pod exec: %w", err)
+	}
+	request := clientset.CoreV1().RESTClient().Post().
+		Resource("pods").Name(operatorMetricsProbePodName).
+		Namespace(monitoringNS).SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: "curl",
+			Command:   command,
+			Stdout:    true,
+			Stderr:    true,
+		}, clientgoscheme.ParameterCodec)
+	executor, err := remotecommand.NewSPDYExecutor(cfg, http.MethodPost, request.URL())
+	if err != nil {
+		return "", "", fmt.Errorf("create Kubernetes pod exec stream: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(tc.Context(), 30*time.Second)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	err = executor.StreamWithContext(ctx, remotecommand.StreamOptions{
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	return stdout.String(), stderr.String(), err
+}
+
 // ========================================================================
-// Disabled / Cleanup
+// Lifecycle transitions and final cleanup
 // ========================================================================
+
+// Keep disruptive off/on checks after the steady-state integrations. Each
+// lifecycle case starts with ready metrics, so a focused -run selection still
+// has its own fixture and the full suite never tears down Prometheus between
+// Target Allocator and Thanos route checks.
+func (tc *MonitoringTestCtx) runMonitoringLifecycleTests(t *testing.T) {
+	t.Helper()
+	tc = tc.WithT(t)
+
+	t.Run("Group 13: Lifecycle", func(t *testing.T) {
+		tc = tc.WithT(t)
+		t.Run("Metrics replicas", func(t *testing.T) {
+			caseCtx := tc.WithT(t)
+			caseCtx.setupMetrics(t)
+			caseCtx.ValidateMonitoringStackCRMetricsReplicasUpdate(t)
+		})
+		t.Run("Target Allocator", func(t *testing.T) {
+			caseCtx := tc.WithT(t)
+			caseCtx.setupMetrics(t)
+			caseCtx.ValidateTargetAllocatorLifecycle(t)
+		})
+		t.Run("Perses", func(t *testing.T) {
+			caseCtx := tc.WithT(t)
+			caseCtx.setupMetrics(t)
+			caseCtx.ValidatePersesLifecycle(t)
+		})
+		t.Run("Perses datasource", func(t *testing.T) {
+			caseCtx := tc.WithT(t)
+			caseCtx.setupMetrics(t)
+			caseCtx.ValidatePersesDatasourceLifecycle(t)
+		})
+		t.Run("Prometheus rules", func(t *testing.T) {
+			caseCtx := tc.WithT(t)
+			caseCtx.setupMetrics(t)
+			caseCtx.ValidatePrometheusRulesLifecycle(t)
+		})
+		t.Run("Webhook when monitoring disabled", func(t *testing.T) {
+			caseCtx := tc.WithT(t)
+			caseCtx.setupMetrics(t)
+			caseCtx.ValidateWebhookSkipsWhenMonitoringDisabled(t)
+		})
+	})
+}
 
 func (tc *MonitoringTestCtx) runDisabledTests(t *testing.T) {
 	t.Helper()
@@ -2763,11 +3710,7 @@ func (tc *MonitoringTestCtx) ValidateMonitoringServiceDisabled(t *testing.T) {
 
 	tc.resetMonitoringConfigToRemoved()
 
-	tc.EnsureResourceExists(
-		WithMinimalObject(gvk.Monitoring, types.NamespacedName{Name: tc.MonitoringCRName}),
-		WithCondition(jq.Match(`.status.phase == "%s"`, common.PhaseNotReady)),
-		WithCustomErrorMsg("Monitoring CR should be in Not Ready phase after setting managementState=Removed"),
-	)
+	tc.ensureMonitoringDisabled()
 
 	for _, resource := range []struct {
 		gvk       schema.GroupVersionKind
@@ -2783,6 +3726,9 @@ func (tc *MonitoringTestCtx) ValidateMonitoringServiceDisabled(t *testing.T) {
 		{gvk: gvk.Perses, name: PersesName, namespace: tc.MonitoringNamespace},
 		{gvk: gvk.PersesDatasource, name: PersesDatasourceName, namespace: tc.MonitoringNamespace},
 		{gvk: gvk.PersesDatasource, name: ClusterPrometheusDatasourceName, namespace: tc.MonitoringNamespace},
+		{gvk: gvk.PersesDatasource, name: ClusterPrometheusTenancyDatasourceName, namespace: tc.MonitoringNamespace},
+		{gvk: gvk.NetworkPolicy, name: UsageLogsCollectorNetworkPolicyName, namespace: tc.MonitoringNamespace},
+		{gvk: gvk.NetworkPolicy, name: UsageLogsLokiStackNetworkPolicyName, namespace: tc.MonitoringNamespace},
 	} {
 		tc.EnsureResourceGone(
 			WithMinimalObject(resource.gvk, types.NamespacedName{

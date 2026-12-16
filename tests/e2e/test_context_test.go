@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	configv1 "github.com/openshift/api/config/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +18,7 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcfg "sigs.k8s.io/controller-runtime/pkg/client/config"
 
@@ -63,7 +65,15 @@ func NewTestContext(t *testing.T) (*TestContext, error) {
 		return nil, fmt.Errorf("error creating the config object: %w", err)
 	}
 
-	ctrlCli, err := client.New(cfg, client.Options{})
+	scheme := k8sruntime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("failed to register Kubernetes API types: %w", err)
+	}
+	if err := configv1.Install(scheme); err != nil {
+		return nil, fmt.Errorf("failed to register OpenShift config API types: %w", err)
+	}
+
+	ctrlCli, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize client: %w", err)
 	}
@@ -524,7 +534,20 @@ func (tc *TestContext) EnsureDeploymentReady(opts ...ResourceOpts) {
 			replicas = 1
 		}
 
-		return readyReplicas >= replicas, nil
+		observedGeneration, _, _ := unstructured.NestedInt64(u.Object, "status", "observedGeneration")
+		statusReplicas, _, _ := unstructured.NestedInt64(u.Object, "status", "replicas")
+		updatedReplicas, _, _ := unstructured.NestedInt64(u.Object, "status", "updatedReplicas")
+		availableReplicas, _, _ := unstructured.NestedInt64(u.Object, "status", "availableReplicas")
+
+		// Ready replicas alone can include pods from the old ReplicaSet while a
+		// rolling update is still in progress. Require the current generation
+		// to be observed and the rollout to have converged before callers use a
+		// pod as a stable fixture.
+		return observedGeneration >= u.GetGeneration() &&
+			statusReplicas == replicas &&
+			updatedReplicas == replicas &&
+			availableReplicas >= replicas &&
+			readyReplicas >= replicas, nil
 	})
 
 	ro.applyEventuallyTimeouts(eventually)
@@ -588,6 +611,18 @@ func (tc *TestContext) WithT(t *testing.T) *TestContext {
 	}
 }
 
+// MonitoringTestCtx is the context for tests that own the Monitoring CR.
+//
+// Every e2e test in this repo is a monitoring test — this operator has nothing else to
+// reconcile — so the receiver split is not "monitoring vs. not". It is write access:
+//
+//   - A helper that mutates the Monitoring CR or the DSCI belongs here. Those tests share a
+//     single cluster-scoped default-monitoring CR, and mutating it is only safe for a test
+//     that registered registerMonitoringRestore to put it back.
+//   - A helper that installs dependencies, provisions fixtures or asserts on conditions
+//     belongs on TestContext, whatever it happens to be about. A test that declares its
+//     config in a manifest (TestLLMInferenceService) needs those and must never reach the
+//     mutators.
 type MonitoringTestCtx struct {
 	*TestContext
 
@@ -673,6 +708,23 @@ func (tc *TestContext) ensureOperatorDeploymentReady(t *testing.T) string {
 	}).WithTimeout(5*time.Minute).Should(Succeed(),
 		"odh-observability operator must be deployed before monitoring e2e tests")
 	return monitoringNamespace
+}
+
+// operatorDeploymentNamespace is the namespace of the odh-observability
+// Deployment. The metrics Service is created there. It is not
+// MONITORING_NAMESPACE, which ensureOperatorDeploymentReady returns and which
+// is where the MonitoringStack Prometheus runs.
+func (tc *TestContext) operatorDeploymentNamespace(t *testing.T) string {
+	t.Helper()
+
+	deployments := &appsv1.DeploymentList{}
+	if err := tc.client.List(tc.ctx, deployments, client.MatchingFields{"metadata.name": "odh-observability"}); err != nil {
+		t.Fatalf("listing odh-observability Deployments: %v", err)
+	}
+	if len(deployments.Items) != 1 {
+		t.Fatalf("expected one odh-observability Deployment, found %d", len(deployments.Items))
+	}
+	return deployments.Items[0].Namespace
 }
 
 // ensureCRDExists verifies that a CRD is registered on the cluster and fails
@@ -875,18 +927,34 @@ func (tc *TestContext) ensureCSVSucceeded(namespace string, subscriptionNN types
 }
 
 func installPlanMatchesSource(installPlan *unstructured.Unstructured, source, csvName string) bool {
-	planSource, found, err := unstructured.NestedString(installPlan.Object, "spec", "source")
-	if err != nil || !found || planSource != source {
-		return false
-	}
-
 	phase, found, err := unstructured.NestedString(installPlan.Object, "status", "phase")
 	if err != nil || !found || phase != "Complete" {
 		return false
 	}
 
 	csvNames, found, err := unstructured.NestedStringSlice(installPlan.Object, "spec", "clusterServiceVersionNames")
-	return err == nil && found && slices.Contains(csvNames, csvName)
+	if err != nil || !found || !slices.Contains(csvNames, csvName) {
+		return false
+	}
+
+	steps, found, err := unstructured.NestedSlice(installPlan.Object, "status", "plan")
+	if err != nil || !found {
+		return false
+	}
+	// OLM leaves spec.source unset; the CSV step records its catalog source.
+	for _, step := range steps {
+		stepMap, ok := step.(map[string]any)
+		if !ok {
+			continue
+		}
+		kind, _, _ := unstructured.NestedString(stepMap, "resource", "kind")
+		name, _, _ := unstructured.NestedString(stepMap, "resource", "name")
+		planSource, _, _ := unstructured.NestedString(stepMap, "resource", "sourceName")
+		if kind == "ClusterServiceVersion" && name == csvName && planSource == source {
+			return true
+		}
+	}
+	return false
 }
 
 func (tc *TestContext) EnsureOperatorInstalled(namespace, name, channel string) {
