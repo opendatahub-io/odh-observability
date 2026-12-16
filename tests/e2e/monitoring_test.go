@@ -1155,6 +1155,7 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 		t.Run("Test ThanosQuerier deployment with metrics", tc.ValidateThanosQuerierDeployment)
 		t.Run("Test ThanosQuerier route authorization boundary", tc.ValidateThanosQuerierRouteAuthorizationBoundary)
 		t.Run("Test ThanosQuerier route namespace isolation", tc.ValidateThanosQuerierRouteNamespaceIsolation)
+		t.Run("Test federated data delivery through the Thanos namespace proxy", tc.ValidateFederatedDataDelivery)
 		t.Run("Test Prometheus NetworkPolicy allows Thanos Querier on gRPC port", tc.ValidatePrometheusNetworkPolicyAllowsThanosQuerier)
 
 		t.Run("Component Isolation — Thanos", func(t *testing.T) {
@@ -1165,6 +1166,7 @@ func (tc *MonitoringTestCtx) runThanosQuerierTests(t *testing.T) {
 
 		t.Run("Integration — Thanos ⇄ Perses datasource wiring", tc.ValidateThanosPersesDatasourceIntegration)
 		t.Run("Integration — Perses datasource proxy namespace scoping", tc.ValidatePersesDatasourceProxyNamespaceScoping)
+		t.Run("Integration — Perses cluster-wide datasource authorization", tc.ValidatePersesClusterWideDatasourceAuthorization)
 	})
 }
 
@@ -1979,6 +1981,23 @@ func (tc *MonitoringTestCtx) validateTempoStackCreation(t *testing.T, backend, s
 		WithEventuallyTimeout(15*time.Minute),
 		WithCustomErrorMsg("Monitoring should become Ready with %s traces storage", backend),
 	)
+
+	expectedOTLPEndpoint := fmt.Sprintf("%s.%s.svc.cluster.local:%d",
+		TempoStackGatewayServiceName, tc.MonitoringNamespace, TempoStackGatewayOTLPPort)
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.OpenTelemetryCollector, types.NamespacedName{
+			Name:      OpenTelemetryCollectorName,
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(jq.Match(`.spec.config.exporters."otlp/tempo".endpoint == "%s"`, expectedOTLPEndpoint)),
+		WithCustomErrorMsg("collector must export TempoStack traces to gateway :%d", TempoStackGatewayOTLPPort),
+	)
+	// One live round-trip (S3). GCS shares the same TempoEndpoint template.
+	if backend == TracesStorageBackendS3 {
+		tc.probeTempoTraceRoundTrip(t, TempoStackGatewayServiceName, TempoStackGatewayOTLPPort,
+			fmt.Sprintf("TempoStack OTLP export via gateway :%d", TempoStackGatewayOTLPPort))
+	}
+
 	if backend == TracesStorageBackendGCS {
 		endpoint := fmt.Sprintf("http://%s.%s.svc.cluster.local:%d/storage/v1/", fakeGCSServiceName, tc.MonitoringNamespace, fakeGCSPort)
 		tc.EnsureResourceExists(
@@ -2736,10 +2755,12 @@ func (tc *MonitoringTestCtx) runNetworkingTests(t *testing.T) {
 		t.Run("Prometheus secure proxy authentication", tc.ValidatePrometheusSecureProxyAuthentication)
 		t.Run("Monitoring proxy TLS profile rollout", tc.ValidateMonitoringProxyTLSProfileRollout)
 		t.Run("Tenant workload metrics namespace restriction", tc.ValidateTenantWorkloadMetricsNamespaceRestriction)
-		t.Run("Model CPU resource federation", tc.ValidateModelResourceFederation)
+		t.Run("Model CPU and memory resource federation", tc.ValidateModelResourceFederation)
+		t.Run("Workload lifecycle and scheduling signals", tc.ValidateWorkloadLifecycleSignals)
 		t.Run("Trusted DCGM workload attribution", tc.ValidateTrustedDCGMAttribution)
 		t.Run("Trusted DCGM HTTPS workload attribution", tc.ValidateTrustedDCGMTLSAttribution)
 		t.Run("Built-in DCGM opt-out with verified HTTPS monitor", tc.ValidateBuiltinDCGMScrapeOptOutUsesVerifiedHTTPSMonitor)
+		t.Run("Accelerator GPU-hours recording", tc.ValidateAcceleratorGPUHoursRecording)
 		t.Run("OTLP metric identity cannot be spoofed", tc.ValidateOTLPMetricIdentityCannotBeSpoofed)
 		t.Run("Node metrics endpoint deployment", tc.ValidateNodeMetricsEndpointDeployment)
 		t.Run("Node metrics endpoint RBAC configuration", tc.ValidateNodeMetricsEndpointRBACConfiguration)

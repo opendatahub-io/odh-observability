@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Perses GPU health dashboard",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/v1alpha1Dashboard"
+    },
+    {
+      "$ref": "#/$defs/v1alpha2Dashboard"
+    }
+  ],
+  "$defs": {
+    "v1alpha1Dashboard": {
+      "type": "object",
+      "properties": {
+        "apiVersion": { "const": "perses.dev/v1alpha1" },
+        "kind": { "const": "PersesDashboard" },
+        "metadata": { "$ref": "#/$defs/metadata" },
+        "spec": { "$ref": "#/$defs/dashboardConfig" }
+      },
+      "required": ["apiVersion", "kind", "metadata", "spec"],
+      "additionalProperties": false
+    },
+    "v1alpha2Dashboard": {
+      "type": "object",
+      "properties": {
+        "apiVersion": { "const": "perses.dev/v1alpha2" },
+        "kind": { "const": "PersesDashboard" },
+        "metadata": { "$ref": "#/$defs/metadata" },
+        "spec": {
+          "type": "object",
+          "properties": {
+            "config": { "$ref": "#/$defs/dashboardConfig" }
+          },
+          "required": ["config"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["apiVersion", "kind", "metadata", "spec"],
+      "additionalProperties": false
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^dashboard-[0-9]+-[a-z0-9-]+(-admin)?$"
+        },
+        "namespace": { "type": "string", "minLength": 1 },
+        "labels": {
+          "type": "object",
+          "properties": {
+            "platform.opendatahub.io/part-of": { "const": "monitoring" }
+          },
+          "required": ["platform.opendatahub.io/part-of"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["name", "namespace", "labels"],
+      "additionalProperties": false
+    },
+    "dashboardConfig": {
+      "type": "object",
+      "properties": {
+        "display": { "$ref": "#/$defs/display" },
+        "duration": { "$ref": "#/$defs/duration" },
+        "layouts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/gridLayout" },
+          "minItems": 1
+        },
+        "panels": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$" },
+          "additionalProperties": { "$ref": "#/$defs/panel" }
+        }
+      },
+      "required": ["display", "duration", "layouts", "panels"],
+      "additionalProperties": false
+    },
+    "display": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "duration": {
+      "type": "string",
+      "pattern": "^[0-9]+(?:\\.[0-9]+)?(?:ms|s|m|h|d|w|y)$"
+    },
+    "gridLayout": {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "Grid" },
+        "spec": {
+          "type": "object",
+          "properties": {
+            "display": {
+              "type": "object",
+              "properties": {
+                "title": { "type": "string", "minLength": 1 },
+                "collapse": {
+                  "type": "object",
+                  "properties": {
+                    "open": { "type": "boolean" }
+                  },
+                  "required": ["open"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["title", "collapse"],
+              "additionalProperties": false
+            },
+            "items": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/gridItem" },
+              "minItems": 1
+            }
+          },
+          "required": ["display", "items"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["kind", "spec"],
+      "additionalProperties": false
+    },
+    "gridItem": {
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "content": {
+          "type": "object",
+          "properties": {
+            "$ref": {
+              "type": "string",
+              "pattern": "^#/spec/panels/[a-zA-Z][a-zA-Z0-9_-]*$"
+            }
+          },
+          "required": ["$ref"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["x", "y", "width", "height", "content"],
+      "additionalProperties": false
+    },
+    "panel": {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "Panel" },
+        "spec": { "$ref": "#/$defs/panelSpec" }
+      },
+      "required": ["kind", "spec"],
+      "additionalProperties": false
+    },
+    "panelSpec": {
+      "type": "object",
+      "properties": {
+        "display": { "$ref": "#/$defs/display" },
+        "plugin": {
+          "oneOf": [
+            { "$ref": "#/$defs/statChartPlugin" },
+            { "$ref": "#/$defs/timeSeriesChartPlugin" }
+          ]
+        },
+        "queries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/query" },
+          "minItems": 1
+        }
+      },
+      "required": ["display", "plugin", "queries"],
+      "additionalProperties": false
+    },
+    "statChartPlugin": {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "StatChart" },
+        "spec": {
+          "type": "object",
+          "properties": {
+            "calculation": { "enum": ["last-number", "mean"] },
+            "format": { "$ref": "#/$defs/format" }
+          },
+          "required": ["calculation", "format"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["kind", "spec"],
+      "additionalProperties": false
+    },
+    "timeSeriesChartPlugin": {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "TimeSeriesChart" },
+        "spec": {
+          "type": "object",
+          "properties": {
+            "legend": {
+              "type": "object",
+              "properties": {
+                "mode": { "enum": ["list", "table"] },
+                "position": { "enum": ["bottom", "right"] },
+                "values": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                }
+              },
+              "required": ["mode", "position", "values"],
+              "additionalProperties": false
+            },
+            "visual": {
+              "type": "object",
+              "properties": {
+                "areaOpacity": { "type": "number", "minimum": 0, "maximum": 1 },
+                "connectNulls": { "type": "boolean" },
+                "display": { "enum": ["line", "bar"] },
+                "lineWidth": { "type": "number", "minimum": 0.25, "maximum": 3 }
+              },
+              "required": ["areaOpacity", "connectNulls", "display", "lineWidth"],
+              "additionalProperties": false
+            },
+            "yAxis": {
+              "type": "object",
+              "properties": {
+                "format": { "$ref": "#/$defs/format" },
+                "min": { "type": "number" }
+              },
+              "required": ["format", "min"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["legend", "visual", "yAxis"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["kind", "spec"],
+      "additionalProperties": false
+    },
+    "format": {
+      "type": "object",
+      "properties": {
+        "unit": { "enum": ["decimal", "percent", "bytes"] },
+        "decimalPlaces": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["unit"],
+      "additionalProperties": false
+    },
+    "query": {
+      "type": "object",
+      "properties": {
+        "kind": { "const": "TimeSeriesQuery" },
+        "spec": {
+          "type": "object",
+          "properties": {
+            "plugin": {
+              "type": "object",
+              "properties": {
+                "kind": { "const": "PrometheusTimeSeriesQuery" },
+                "spec": {
+                  "type": "object",
+                  "properties": {
+                    "datasource": {
+                      "type": "object",
+                      "properties": {
+                        "kind": { "const": "PrometheusDatasource" },
+                        "name": { "type": "string", "minLength": 1 }
+                      },
+                      "required": ["kind", "name"],
+                      "additionalProperties": false
+                    },
+                    "query": { "type": "string", "minLength": 1 },
+                    "seriesNameFormat": { "type": "string" }
+                  },
+                  "required": ["datasource", "query"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["kind", "spec"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["plugin"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["kind", "spec"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -2,6 +2,7 @@
 # Ingress to the Thanos namespace-enforcing proxy:
 # - OpenShift router / configured gateway (external Route traffic)
 # - Perses (in-cluster dashboard queries with forwarded user tokens)
+# - Korrel8r (metric correlation with forwarded caller tokens)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -37,3 +38,23 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+    # Namespaced lane only: Korrel8r never reaches the cluster-wide :8444 lane.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: korrel8r
+              app.kubernetes.io/component: correlation
+              app.kubernetes.io/part-of: monitoring
+      ports:
+        - protocol: TCP
+          port: 8443
+    # Cluster-wide lane. Perses only: the Route publishes :8443 alone, so this
+    # port is never reachable from outside the cluster.
+    - from:
+        - podSelector:
+            matchLabels:
+              instance: data-science-perses
+              app.kubernetes.io/name: data-science-perses
+      ports:
+        - protocol: TCP
+          port: 8444

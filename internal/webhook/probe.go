@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -70,20 +71,55 @@ func init() {
 // It exposes Prometheus metrics that the MonitoringWebhookAdmissionPathDown alert
 // uses to detect webhook failures.
 type AdmissionProbe struct {
-	client       client.Client
-	namespace    string
-	interval     time.Duration
-	retryTimeout time.Duration
-	log          logr.Logger
+	client    client.Reader
+	writer    client.Client
+	namespace string
+	interval  time.Duration
+	log       logr.Logger
+
+	// writeRetryTimeout is how long a steady-state probe retries a write the API
+	// server rejected because the webhook was unreachable.
+	writeRetryTimeout time.Duration
+
+	// readBackTimeout is how long a steady-state probe polls for the scrape label
+	// after the write. The first probe uses startupTimeout instead: endpoint
+	// publication can outlast this value when failurePolicy=Ignore admits the
+	// object unmutated.
+	readBackTimeout time.Duration
+
+	// startupTimeout is the first probe's budget for both the write retry and the
+	// read-back poll. The webhook server's local :9443 listener is up before this
+	// runnable starts, but the webhook Service has no endpoints until the pod passes
+	// its readiness probe (initialDelaySeconds + periodSeconds) and the endpoints are
+	// published. Until then, failurePolicy=Fail rejects the write with
+	// "no endpoints available", and failurePolicy=Ignore admits it unmutated.
+	// writeRetryTimeout and readBackTimeout are shorter than that window.
+	startupTimeout time.Duration
 }
 
-func NewAdmissionProbe(client client.Client, namespace string, interval time.Duration) *AdmissionProbe {
+func NewAdmissionProbe(writer client.Client, namespace string, interval time.Duration) *AdmissionProbe {
+	return NewAdmissionProbeWithReader(writer, writer, namespace, interval)
+}
+
+// NewAdmissionProbeWithReader creates a probe that writes through the supplied
+// client and reads back through the supplied reader. The live reader avoids
+// stale or unavailable optional-resource informer caches while preserving the
+// manager client for create and update operations.
+func NewAdmissionProbeWithReader(
+	writer client.Client,
+	reader client.Reader,
+	namespace string,
+	interval time.Duration,
+) *AdmissionProbe {
 	return &AdmissionProbe{
-		client:       client,
-		namespace:    namespace,
-		interval:     interval,
-		retryTimeout: 10 * time.Second,
-		log:          ctrl.Log.WithName("webhook-probe"),
+		client:            reader,
+		writer:            writer,
+		namespace:         namespace,
+		interval:          interval,
+		writeRetryTimeout: 10 * time.Second,
+		readBackTimeout:   10 * time.Second,
+		startupTimeout:    2 * time.Minute,
+		log:               ctrl.Log.WithName("webhook-probe"),
 	}
 }
 
@@ -93,7 +129,10 @@ func (p *AdmissionProbe) Start(ctx context.Context) error {
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
 
-	p.runProbe(ctx)
+	// First probe: endpoints are not published until this pod is Ready. Both the
+	// write retry and the read-back use startupTimeout. writeRetryTimeout and
+	// readBackTimeout expire before that window.
+	p.runProbe(ctx, p.startupTimeout, p.startupTimeout)
 
 	for {
 		select {
@@ -101,14 +140,71 @@ func (p *AdmissionProbe) Start(ctx context.Context) error {
 			p.log.Info("stopping webhook admission probe")
 			return nil
 		case <-ticker.C:
-			p.runProbe(ctx)
+			p.runProbe(ctx, p.writeRetryTimeout, p.readBackTimeout)
 		}
 	}
 }
 
+// writeWithRetry performs a create/update and retries while the only problem is that
+// the webhook is still unreachable (endpoints not yet published after the server
+// started). Each attempt uses a context that expires with the budget, so an in-flight
+// write cannot run past it. The parent context is only the shutdown signal: cancelling
+// it returns without a probe failure, while reaching the budget returns the last error
+// so the caller records one failure. Any other error — or still-unreachable after
+// budget — is returned.
+func (p *AdmissionProbe) writeWithRetry(ctx context.Context, budget time.Duration, write func(context.Context) error) error {
+	deadline := time.Now().Add(budget)
+	var err error
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A retry whose wait ran out the budget must not start another write.
+		if err != nil && !time.Now().Before(deadline) {
+			return err
+		}
+		remaining := max(time.Until(deadline), 0)
+		writeCtx, cancel := context.WithTimeout(ctx, remaining)
+		err = write(writeCtx)
+		cancel()
+		if err == nil || !isWebhookUnavailable(err) {
+			return err
+		}
+		wait := 500 * time.Millisecond
+		if until := time.Until(deadline); until < wait {
+			wait = until
+		}
+		if wait <= 0 {
+			return err
+		}
+		p.log.V(1).Info("webhook not reachable yet, retrying probe write", "reason", err.Error())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// isWebhookUnavailable reports whether err is the API server rejecting the write
+// because the mutating webhook could not be reached (startup / endpoint lag),
+// rather than a genuine admission or validation failure.
+func isWebhookUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "no endpoints available") ||
+		strings.Contains(msg, "failed calling webhook") ||
+		strings.Contains(msg, "connection refused")
+}
+
 // runProbe executes one probe cycle: create/patch a test PodMonitor without the scrape label,
-// wait for webhook mutation, verify the label was added.
-func (p *AdmissionProbe) runProbe(ctx context.Context) {
+// wait for webhook mutation, verify the label was added. writeBudget bounds how long a
+// webhook-unreachable write is retried before it counts as a failure. readBackTimeout
+// bounds the poll for the scrape label. The first probe passes startupTimeout for both;
+// later probes pass writeRetryTimeout and readBackTimeout.
+func (p *AdmissionProbe) runProbe(ctx context.Context, writeBudget, readBackTimeout time.Duration) {
 	now := time.Now()
 	webhookProbeLastAttemptTimestamp.SetToCurrentTime()
 
@@ -116,6 +212,9 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 	// so a canary in an unlabeled namespace can never be mutated.
 	probeNamespace := &corev1.Namespace{}
 	if err := p.client.Get(ctx, types.NamespacedName{Name: p.namespace}, probeNamespace); err != nil {
+		if ctx.Err() != nil {
+			return // shutting down, not a probe failure
+		}
 		p.log.Error(err, "failed to get probe namespace", "namespace", p.namespace)
 		webhookProbeFailuresTotal.Inc()
 		return
@@ -173,13 +272,21 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 
 	err := p.client.Get(ctx, key, existing)
 	if client.IgnoreNotFound(err) != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		p.log.Error(err, "failed to get existing probe PodMonitor")
 		webhookProbeFailuresTotal.Inc()
 		return
 	}
 
 	if err != nil {
-		if err := p.client.Create(ctx, probePodMonitor); err != nil {
+		if err := p.writeWithRetry(ctx, writeBudget, func(writeCtx context.Context) error {
+			return p.writer.Create(writeCtx, probePodMonitor)
+		}); err != nil {
+			if ctx.Err() != nil {
+				return // shutting down, not a probe failure
+			}
 			p.log.Error(err, "failed to create probe PodMonitor")
 			webhookProbeFailuresTotal.Inc()
 			return
@@ -197,7 +304,12 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 		existingAnnotations["probe-updated-at"] = now.Format(time.RFC3339)
 		existing.SetAnnotations(existingAnnotations)
 
-		if err := p.client.Update(ctx, existing); err != nil {
+		if err := p.writeWithRetry(ctx, writeBudget, func(writeCtx context.Context) error {
+			return p.writer.Update(writeCtx, existing)
+		}); err != nil {
+			if ctx.Err() != nil {
+				return // shutting down, not a probe failure
+			}
 			p.log.Error(err, "failed to update probe PodMonitor")
 			webhookProbeFailuresTotal.Inc()
 			return
@@ -205,14 +317,17 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 		p.log.V(1).Info("updated probe PodMonitor (removed scrape label, webhook should re-add it)")
 	}
 
-	// Read back and verify the webhook added the scrape label. The webhook server
-	// (which runs in this same pod) may not be serving yet right after startup, and
-	// with failurePolicy=Ignore configured, the API server silently admits the object unmutated
-	// until the webhook is reachable. Poll for a few seconds so the first probe after
-	// startup — and any transient re-admission delay — does not record a false failure.
+	// Read back and verify the webhook added the scrape label. With the shipped
+	// failurePolicy=Fail, an unreachable webhook causes the write above to be rejected
+	// (handled by writeWithRetry), not a silent unmutated admit. With
+	// failurePolicy=Ignore the API server admits the object unmutated until the
+	// webhook is reachable, and endpoint publication can outlast the steady-state
+	// readBackTimeout, so the first probe passes startupTimeout here. It also covers
+	// a transient re-admission delay where the write succeeded but the mutation has
+	// not yet settled, so it does not record a false failure.
 	var labels map[string]string
 	var lastErr error
-	deadline := time.Now().Add(p.retryTimeout)
+	deadline := time.Now().Add(readBackTimeout)
 	for {
 		current := &unstructured.Unstructured{}
 		current.SetGroupVersionKind(probePodMonitor.GroupVersionKind())
@@ -227,7 +342,7 @@ func (p *AdmissionProbe) runProbe(ctx context.Context) {
 			lastErr = errors.New("webhook did not add the scrape label")
 
 			current.SetAnnotations(mergeAnnotation(current.GetAnnotations(), "probe-retry-at", time.Now().Format(time.RFC3339Nano)))
-			if err := p.client.Update(ctx, current); err != nil && !k8serr.IsConflict(err) {
+			if err := p.writer.Update(ctx, current); err != nil && !k8serr.IsConflict(err) {
 				lastErr = fmt.Errorf("failed to re-trigger webhook admission: %w", err)
 			}
 		}

@@ -113,6 +113,33 @@ var (
 		Kind:    "ServiceMonitor",
 	}
 
+	// Kueue queueing objects (kueue.x-k8s.io/v1beta2) used by the GPU-hours
+	// e2e to exercise real workload admission.
+	ResourceFlavor = schema.GroupVersionKind{
+		Group:   "kueue.x-k8s.io",
+		Version: "v1beta2",
+		Kind:    "ResourceFlavor",
+	}
+
+	ClusterQueue = schema.GroupVersionKind{
+		Group:   "kueue.x-k8s.io",
+		Version: "v1beta2",
+		Kind:    "ClusterQueue",
+	}
+
+	LocalQueue = schema.GroupVersionKind{
+		Group:   "kueue.x-k8s.io",
+		Version: "v1beta2",
+		Kind:    "LocalQueue",
+	}
+
+	// Kueue (kueue.openshift.io/v1) — the OpenShift Kueue operator's instance CR.
+	Kueue = schema.GroupVersionKind{
+		Group:   "kueue.openshift.io",
+		Version: "v1",
+		Kind:    "Kueue",
+	}
+
 	// PodMonitor (monitoring.rhobs/v1) for RHOBS stack.
 	PodMonitor = schema.GroupVersionKind{
 		Group:   "monitoring.rhobs",
@@ -197,6 +224,13 @@ var (
 		Kind:    "ClusterLogForwarder",
 	}
 
+	// Infrastructure (config.openshift.io/v1), singleton named "cluster".
+	Infrastructure = schema.GroupVersionKind{
+		Group:   "config.openshift.io",
+		Version: "v1",
+		Kind:    "Infrastructure",
+	}
+
 	// ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1).
 	ValidatingAdmissionPolicy = schema.GroupVersionKind{
 		Group:   "admissionregistration.k8s.io",
@@ -232,6 +266,20 @@ var (
 		Kind:    "ClusterServiceVersion",
 	}
 
+	// OperatorCondition (operators.coreos.com/v2).
+	OperatorCondition = schema.GroupVersionKind{
+		Group:   "operators.coreos.com",
+		Version: "v2",
+		Kind:    "OperatorCondition",
+	}
+
+	// ClusterExtension (olm.operatorframework.io/v1).
+	ClusterExtension = schema.GroupVersionKind{
+		Group:   "olm.operatorframework.io",
+		Version: "v1",
+		Kind:    "ClusterExtension",
+	}
+
 	// InstallPlan (operators.coreos.com/v1alpha1).
 	InstallPlan = schema.GroupVersionKind{
 		Group:   "operators.coreos.com",
@@ -263,6 +311,13 @@ var (
 		Group:   "",
 		Version: "v1",
 		Kind:    "ConfigMap",
+	}
+
+	// Node (v1).
+	Node = schema.GroupVersionKind{
+		Group:   "",
+		Version: "v1",
+		Kind:    "Node",
 	}
 
 	Namespace = schema.GroupVersionKind{
