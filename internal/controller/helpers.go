@@ -59,7 +59,7 @@ func hasCRD(ctx context.Context, c client.Client, g schema.GroupVersionKind) (bo
 		Kind:    g.Kind + "List",
 	})
 
-	if err := c.List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
+	if err := uncachedReader(c).List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
 		if meta.IsNoMatchError(err) || errors.IsNotFound(err) {
 			return false, nil
 		}
@@ -121,9 +121,6 @@ func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([
 	}
 	for _, namespace := range list.Items {
 		if namespace.Name == "" || namespace.DeletionTimestamp != nil {
-			if namespace.Name == fallback {
-				fallbackFound = true
-			}
 			continue
 		}
 		if namespace.Name == fallback {
@@ -306,6 +303,9 @@ func syncThanosQuerierRouteDestinationCA(ctx context.Context, c client.Client, m
 			return nil
 		}
 		return fmt.Errorf("failed to get Thanos Querier Route: %w", err)
+	}
+	if isNotManagedByODHOperator(route) {
+		return nil
 	}
 	if route.Spec.TLS == nil || route.Spec.TLS.Termination != routev1.TLSTerminationReencrypt {
 		return nil

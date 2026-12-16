@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster"
@@ -82,6 +83,11 @@ const (
 	defaultTempoMemoryLimit   = "1Gi"
 	defaultTempoCPURequest    = "100m"
 	defaultTempoMemoryRequest = "256Mi"
+
+	tempoMonolithicGatewayServiceName = "tempo-data-science-tempomonolithic-gateway"
+	tempoMonolithicGatewayOTLPPort    = 4317
+	tempoStackGatewayServiceName      = "tempo-data-science-tempostack-gateway"
+	tempoStackGatewayOTLPPort         = 8090
 
 	defaultKorrel8rCPURequest         = "50m"
 	defaultKorrel8rMemoryRequest      = "64Mi"
@@ -139,6 +145,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	if gatewayNamespace != "" && !dns1123LabelRe.MatchString(gatewayNamespace) {
 		return nil, fmt.Errorf("invalid GATEWAY_NAMESPACE %q: expected a DNS-1123 namespace name", gatewayNamespace)
 	}
+	// The usage tenancy proxy is rendered by MaaS into the monitoring
+	// namespace beside the LokiStack, so the usage-logs gateway NetworkPolicy
+	// scopes its peer to this namespace (see the template).
 
 	isSNO, err := openshift.IsSingleNodeCluster(ctx, c)
 	if err != nil {
@@ -157,6 +166,7 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"TempoStorage":                    false,
 		"Logs":                            monitoring.Spec.Logs != nil,
 		"AcceleratorMetrics":              monitoring.Spec.Metrics != nil,
+		"ClusterName":                     clusterName(ctx, c),
 		"OperatorNamespace":               operatorNamespace,
 		"OperatorName":                    getEnvOrDefault("OPERATOR_NAME", "odh-observability"),
 		"OperatorPodPrefix":               getEnvOrDefault("OPERATOR_POD_PREFIX", "odh-observability"),
@@ -202,7 +212,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		}
 	}
 
-	templateData["ThanosQuerierEndpoint"] = fmt.Sprintf("http://thanos-querier-data-science-thanos-querier.%s.svc.cluster.local:10902", monitoringNamespace)
+	// Korrel8r reads metrics only through the namespace-gated proxy lane, never
+	// the raw Querier, so every metric query is authorized per namespace.
+	templateData["ThanosQuerierProxyEndpoint"] = fmt.Sprintf("https://data-science-thanos-querier-proxy.%s.svc:8443", monitoringNamespace)
 
 	addLokiTemplateData(monitoring, monitoringNamespace, templateData)
 	if err := addUsageLogsData(monitoring, usageLogsLokiStackResourceName, monitoringNamespace, templateData); err != nil {
@@ -323,7 +335,7 @@ func addKorrel8rConfigChecksum(templateData map[string]any) error {
 		"Traces",
 		"TempoStorage",
 		"Logs",
-		"ThanosQuerierEndpoint",
+		"ThanosQuerierProxyEndpoint",
 		"TempoQueryEndpoint",
 		"LokiQueryEndpoint",
 		"Korrel8rRequestTimeout",
@@ -831,14 +843,18 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 
 	switch backend {
 	case v1alpha1.StorageBackendPV:
-		templateData["TempoGatewayService"] = "tempo-data-science-tempomonolithic-gateway"
-		templateData["TempoEndpoint"] = fmt.Sprintf("tempo-data-science-tempomonolithic-gateway.%s.svc.cluster.local:4317", namespace)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://tempo-data-science-tempomonolithic-gateway.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo", namespace, namespace)
+		templateData["TempoGatewayService"] = tempoMonolithicGatewayServiceName
+		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
+			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayOTLPPort)
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
+			tempoMonolithicGatewayServiceName, namespace, namespace)
 		templateData["Size"] = traces.Storage.Size
 	case v1alpha1.StorageBackendS3, v1alpha1.StorageBackendGCS:
-		templateData["TempoGatewayService"] = "tempo-data-science-tempostack-gateway"
-		templateData["TempoEndpoint"] = fmt.Sprintf("tempo-data-science-tempostack-gateway.%s.svc.cluster.local:4317", namespace)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://tempo-data-science-tempostack-gateway.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo", namespace, namespace)
+		templateData["TempoGatewayService"] = tempoStackGatewayServiceName
+		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
+			tempoStackGatewayServiceName, namespace, tempoStackGatewayOTLPPort)
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
+			tempoStackGatewayServiceName, namespace, namespace)
 		templateData["Secret"] = traces.Storage.Secret
 	}
 
@@ -881,8 +897,10 @@ func addImageURLs(templateData map[string]any) error {
 // manifests to override it with the related-image environment contract.
 func getKorrel8rImage() string {
 	// Keep the default aligned with the supported Cluster Observability Operator
-	// image. This build enforces the traversal limits in the Monitoring config.
-	const defaultImage = "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a"
+	// image. COO 1.5.6 ships Korrel8r 0.13.8: it enforces the traversal limits
+	// in the Monitoring config and supports the namespaced metric URL and the
+	// "?namespace=" query suffix that the gated Thanos proxy requires (0.13.0+).
+	const defaultImage = "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3"
 	return getEnvOrDefault("RELATED_IMAGE_KORREL8R_IMAGE", defaultImage)
 }
 
@@ -891,6 +909,65 @@ func getEnvOrDefault(envVar, defaultVal string) string {
 		return v
 	}
 	return defaultVal
+}
+
+// lastClusterName preserves the last observed cluster identity across
+// transient Infrastructure lookup failures: one reconcile reads prod-a, the
+// next API call times out, and the operator must not strip the cluster label
+// from already-published recording-rule and MonitoringStack series until the
+// lookup recovers. Guarded for concurrent reconciles. The operator serves a
+// single cluster per process, so a package-level cache is the right scope.
+var lastClusterName struct {
+	sync.Mutex
+
+	name string
+}
+
+func rememberClusterName(name string) {
+	lastClusterName.Lock()
+	defer lastClusterName.Unlock()
+	lastClusterName.name = name
+}
+
+func recalledClusterName() string {
+	lastClusterName.Lock()
+	defer lastClusterName.Unlock()
+	return lastClusterName.name
+}
+
+// clusterName resolves the cluster identifier used by the accelerator
+// attribution recording rules and the MonitoringStack external labels: the
+// CLUSTER_NAME env var overrides, otherwise the OpenShift Infrastructure CR's
+// status.infrastructureName. A confirmed absence of the CRD or CR (vanilla
+// Kubernetes, or the CR not yet created) leaves the cluster label unset. An
+// unavailable API, in contrast, is not a failed observation: the last
+// successfully observed identity is preserved so a temporary lookup failure
+// cannot unlabel already-published series.
+func clusterName(ctx context.Context, c client.Client) string {
+	if name := getEnvOrDefault("CLUSTER_NAME", ""); name != "" {
+		return name
+	}
+
+	infra := &unstructured.Unstructured{}
+	infra.SetGroupVersionKind(gvk.Infrastructure)
+
+	if err := c.Get(ctx, client.ObjectKey{Name: "cluster"}, infra); err != nil {
+		// A missing CRD or CR just means no cluster label; anything else is
+		// an unavailable API, not a failed observation, so the established
+		// identity stands until the lookup recovers. Either way the
+		// reconcile must never fail.
+		if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) {
+			rememberClusterName("")
+			return ""
+		}
+		logf.FromContext(ctx).Error(err, "Failed to read Infrastructure CR, keeping last observed cluster name",
+			"lastObserved", recalledClusterName())
+		return recalledClusterName()
+	}
+
+	name, _, _ := unstructured.NestedString(infra.Object, "status", "infrastructureName")
+	rememberClusterName(name)
+	return name
 }
 
 // getPersesImage returns the Perses image from environment variable or default.
@@ -939,7 +1016,7 @@ func hasCRDWithVersion(ctx context.Context, c client.Client, gk schema.GroupKind
 		Version: version,
 		Kind:    gk.Kind + "List",
 	})
-	if err := c.List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
+	if err := uncachedReader(c).List(ctx, list, &client.ListOptions{Limit: 1}); err != nil {
 		if k8serr.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return false, nil
 		}

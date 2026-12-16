@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/opendatahub-io/odh-observability/api/v1alpha1"
+	controllergvk "github.com/opendatahub-io/odh-observability/internal/controller/gvk"
 )
 
 func rawExt(yaml string) runtime.RawExtension {
@@ -334,6 +335,77 @@ func TestAddTLSDataDropsNonFIPSApprovedCurvesOnFIPSCluster(t *testing.T) {
 
 	templateData := map[string]any{}
 	require.NoError(t, addTLSData(context.Background(), cli, templateData))
+	assert.Equal(t, "23", templateData["TLSCurvePreferences"])
+}
+
+func TestAddTLSDataUsesLiveReaderForClusterConfig(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, configv1.Install(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	apiServer := &configv1.APIServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: configv1.APIServerSpec{
+			TLSAdherence: configv1.TLSAdherencePolicyStrictAllComponents,
+			TLSSecurityProfile: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{
+					TLSProfileSpec: configv1.TLSProfileSpec{
+						MinTLSVersion: configv1.VersionTLS12,
+						Ciphers:       []string{"ECDHE-RSA-AES128-GCM-SHA256"},
+						Groups: []configv1.TLSGroup{
+							configv1.TLSGroupX25519,
+							configv1.TLSGroupSecP256r1,
+						},
+					},
+				},
+			},
+		},
+	}
+	cachedClusterConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-config-v1",
+			Namespace: "kube-system",
+		},
+		Data: map[string]string{"install-config": "fips: false"},
+	}
+	liveClusterConfig := cachedClusterConfig.DeepCopy()
+	liveClusterConfig.Data["install-config"] = "fips: true"
+
+	cachedClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(apiServer, cachedClusterConfig).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(
+				ctx context.Context,
+				c client.WithWatch,
+				key client.ObjectKey,
+				obj client.Object,
+				opts ...client.GetOption,
+			) error {
+				if key.Namespace == "kube-system" && key.Name == "cluster-config-v1" {
+					return errors.New("cached reader used")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	liveClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(apiServer, liveClusterConfig).
+		Build()
+	uncachedClient := &targetedCacheClient{
+		Client:     cachedClient,
+		liveReader: liveClient,
+		targets: map[schema.GroupVersionKind]struct{}{
+			controllergvk.ConfigMap: {},
+		},
+	}
+
+	templateData := map[string]any{}
+	require.NoError(t, addTLSData(context.Background(), uncachedClient, templateData))
 	assert.Equal(t, "23", templateData["TLSCurvePreferences"])
 }
 

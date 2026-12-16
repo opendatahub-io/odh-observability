@@ -221,6 +221,139 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceProxyNamespaceScoping(t *te
 	}
 }
 
+// ValidatePersesClusterWideDatasourceAuthorization proves the :8444 lane
+// performs the configured SubjectAccessReview rather than trusting broad
+// node-metrics access. A node-metrics-only identity must be denied, while an
+// identity explicitly allowed to get the k8s Prometheus API must succeed.
+func (tc *MonitoringTestCtx) ValidatePersesClusterWideDatasourceAuthorization(t *testing.T) {
+	t.Helper()
+	tc = tc.WithT(t)
+	tc.updateMonitoringConfig(
+		withManagementState(common.Managed),
+		tc.withMetricsConfig(),
+	)
+
+	tc.EnsureResourceExists(
+		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{
+			Name:      DataScienceClusterPersesDatasourceName,
+			Namespace: tc.MonitoringNamespace,
+		}),
+		WithCondition(And(
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains("data-science-thanos-querier-proxy")`),
+			jq.Match(`.spec.config.plugin.spec.proxy.spec.url | contains(":8444")`),
+		)),
+		WithCustomErrorMsg("cluster-wide DS PersesDatasource must point at the Thanos proxy admin lane"),
+	)
+
+	persesPod := resolvePersesPodName(t, tc)
+	identitySuffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	registerCleanup := func(object client.Object) {
+		t.Cleanup(func() {
+			if err := tc.Client().Delete(tc.Context(), object); err != nil && !k8serr.IsNotFound(err) {
+				t.Logf("failed to clean up %T %s: %v", object, object.GetName(), err)
+			}
+		})
+	}
+
+	nodeOnlyName := "perses-cluster-node-only-" + identitySuffix
+	nodeOnlySA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: nodeOnlyName, Namespace: tc.MonitoringNamespace,
+	}}
+	if err := tc.Client().Create(tc.Context(), nodeOnlySA); err != nil {
+		t.Fatalf("failed to create node-metrics-only probe SA: %v", err)
+	}
+	registerCleanup(nodeOnlySA)
+	nodeOnlyToken := serviceAccountToken(t, tc, nodeOnlyName)
+
+	nodeOnlyRole := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeOnlyName},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{"metrics.k8s.io"},
+			Resources: []string{"nodes"},
+			Verbs:     []string{"get"},
+		}},
+	}
+	if err := tc.Client().Create(tc.Context(), nodeOnlyRole); err != nil {
+		t.Fatalf("failed to create node-metrics-only probe ClusterRole: %v", err)
+	}
+	registerCleanup(nodeOnlyRole)
+	nodeOnlyBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeOnlyName},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     nodeOnlyRole.Name,
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      nodeOnlyName,
+			Namespace: tc.MonitoringNamespace,
+		}},
+	}
+	if err := tc.Client().Create(tc.Context(), nodeOnlyBinding); err != nil {
+		t.Fatalf("failed to bind node-metrics-only probe ClusterRole: %v", err)
+	}
+	registerCleanup(nodeOnlyBinding)
+
+	nodeOnly := probePersesClusterWideDatasource(t, tc, persesPod, nodeOnlyToken)
+	t.Logf("perses→8444 node-metrics-only http=%d body=%q", nodeOnly.status, trimProbeBody(nodeOnly.body))
+	if nodeOnly.status != http.StatusForbidden {
+		t.Fatalf("Perses cluster-wide datasource must return 403 for node-metrics-only token, got %d body=%q",
+			nodeOnly.status, trimProbeBody(nodeOnly.body))
+	}
+
+	authorizedName := "perses-cluster-authorized-" + identitySuffix
+	authorizedSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: authorizedName, Namespace: tc.MonitoringNamespace,
+	}}
+	if err := tc.Client().Create(tc.Context(), authorizedSA); err != nil {
+		t.Fatalf("failed to create cluster-metrics probe SA: %v", err)
+	}
+	registerCleanup(authorizedSA)
+	authorizedToken := serviceAccountToken(t, tc, authorizedName)
+
+	authorizedRole := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: authorizedName},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups:     []string{"monitoring.coreos.com"},
+			Resources:     []string{"prometheuses/api"},
+			ResourceNames: []string{"k8s"},
+			Verbs:         []string{"get"},
+		}},
+	}
+	if err := tc.Client().Create(tc.Context(), authorizedRole); err != nil {
+		t.Fatalf("failed to create cluster-metrics probe ClusterRole: %v", err)
+	}
+	registerCleanup(authorizedRole)
+	authorizedBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: authorizedName},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     authorizedRole.Name,
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      authorizedName,
+			Namespace: tc.MonitoringNamespace,
+		}},
+	}
+	if err := tc.Client().Create(tc.Context(), authorizedBinding); err != nil {
+		t.Fatalf("failed to bind cluster-metrics probe ClusterRole: %v", err)
+	}
+	registerCleanup(authorizedBinding)
+
+	tc.g.Eventually(func() int {
+		return probePersesClusterWideDatasource(t, tc, persesPod, authorizedToken).status
+	}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(Equal(http.StatusOK))
+	authorized := probePersesClusterWideDatasource(t, tc, persesPod, authorizedToken)
+	t.Logf("perses→8444 cluster-metrics-authorized http=%d body=%q", authorized.status, trimProbeBody(authorized.body))
+	if authorized.status != http.StatusOK {
+		t.Fatalf("Perses cluster-wide datasource with explicit cluster-metrics access must return 200, got %d body=%q",
+			authorized.status, trimProbeBody(authorized.body))
+	}
+}
+
 type persesProxyProbe struct {
 	status int
 	body   string
@@ -291,21 +424,36 @@ func resolvePersesPodName(t *testing.T, tc *MonitoringTestCtx) string {
 // Pass zero namespaces to omit namespace=; one or more for repeated namespace= params.
 func probePersesDatasourceProxy(t *testing.T, tc *MonitoringTestCtx, pod, token string, namespaces ...string) persesProxyProbe {
 	t.Helper()
-	return probePersesDatasourceProxyRequest(t, tc, pod, token, false, "", namespaces...)
+	return probePersesDatasourceProxyRequestForDatasource(
+		t, tc, pod, token, PersesDatasourceName, false, "", namespaces...)
 }
 
 func probePersesDatasourceProxyPost(t *testing.T, tc *MonitoringTestCtx, pod, token, formNamespace string, namespaces ...string) persesProxyProbe {
 	t.Helper()
-	return probePersesDatasourceProxyRequest(t, tc, pod, token, true, formNamespace, namespaces...)
+	return probePersesDatasourceProxyRequestForDatasource(
+		t, tc, pod, token, PersesDatasourceName, true, formNamespace, namespaces...)
 }
 
-func probePersesDatasourceProxyRequest(t *testing.T, tc *MonitoringTestCtx, pod, token string, post bool, formNamespace string, namespaces ...string) persesProxyProbe {
+func probePersesClusterWideDatasource(t *testing.T, tc *MonitoringTestCtx, pod, token string) persesProxyProbe {
+	t.Helper()
+	return probePersesDatasourceProxyRequestForDatasource(
+		t, tc, pod, token, DataScienceClusterPersesDatasourceName, false, "")
+}
+
+func probePersesDatasourceProxyRequestForDatasource(
+	t *testing.T,
+	tc *MonitoringTestCtx,
+	pod, token, datasource string,
+	post bool,
+	formNamespace string,
+	namespaces ...string,
+) persesProxyProbe {
 	t.Helper()
 	var pathBuilder strings.Builder
 	fmt.Fprintf(&pathBuilder,
 		"/proxy/projects/%s/datasources/%s/api/v1/query?",
 		url.PathEscape(tc.MonitoringNamespace),
-		url.PathEscape(PersesDatasourceName),
+		url.PathEscape(datasource),
 	)
 	if !post {
 		pathBuilder.WriteString("query=" + url.QueryEscape(thanosRouteProbeQuery))

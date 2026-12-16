@@ -25,7 +25,10 @@ import (
 	"time"
 
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/opendatahub-io/odh-observability/api/v1alpha1"
+	"github.com/opendatahub-io/odh-observability/internal/controller/gvk"
 )
 
 func TestMain(m *testing.M) {
@@ -96,6 +100,52 @@ func registerClusterExtension(s *kruntime.Scheme) {
 	s.AddKnownTypeWithName(schema.GroupVersionKind{
 		Group: "olm.operatorframework.io", Version: "v1", Kind: "ClusterExtensionList",
 	}, &unstructured.UnstructuredList{})
+}
+
+// TestClusterNamePreservesIdentityAcrossLookupFailure pins the
+// success → temporary failure → recovery sequence for the cluster identity:
+// an unavailable API is not a failed observation, so the established name
+// stands until the lookup recovers, while a confirmed absence of the
+// Infrastructure CR legitimately unsets the label. Deliberately not
+// parallel: clusterName caches the last observed identity at package scope.
+func TestClusterNamePreservesIdentityAcrossLookupFailure(t *testing.T) {
+	t.Setenv("CLUSTER_NAME", "")
+	rememberClusterName("")
+	t.Cleanup(func() { rememberClusterName("") })
+
+	s := kruntime.NewScheme()
+	s.AddKnownTypeWithName(gvk.Infrastructure, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(gvk.Infrastructure.GroupVersion().WithKind("InfrastructureList"), &unstructured.UnstructuredList{})
+
+	infrastructure := func(name string) *unstructured.Unstructured {
+		infra := &unstructured.Unstructured{}
+		infra.SetGroupVersionKind(gvk.Infrastructure)
+		infra.SetName("cluster")
+		require.NoError(t, unstructured.SetNestedField(infra.Object, name, "status", "infrastructureName"))
+		return infra
+	}
+
+	// Success: the identity is established.
+	established := fake.NewClientBuilder().WithScheme(s).WithObjects(infrastructure("prod-a")).Build()
+	assert.Equal(t, "prod-a", clusterName(context.Background(), established))
+
+	// Temporary failure: the API is unavailable, not absent — the
+	// established identity stands instead of unlabeling published series.
+	unavailable := fake.NewClientBuilder().WithScheme(s).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				return k8serr.NewServiceUnavailable("apiserver restarting")
+			},
+		}).Build()
+	assert.Equal(t, "prod-a", clusterName(context.Background(), unavailable))
+
+	// Recovery: the lookup works again, and a changed name is adopted.
+	recovered := fake.NewClientBuilder().WithScheme(s).WithObjects(infrastructure("prod-b")).Build()
+	assert.Equal(t, "prod-b", clusterName(context.Background(), recovered))
+
+	// Confirmed absence: the CR is gone, so the label is legitimately unset.
+	absent := fake.NewClientBuilder().WithScheme(s).Build()
+	assert.Empty(t, clusterName(context.Background(), absent))
 }
 
 func newOperatorCondition(name string) *unstructured.Unstructured {
@@ -873,8 +923,12 @@ func TestAddTracesTemplateData_PVBackend(t *testing.T) {
 	}
 
 	endpoint, ok := data["TempoEndpoint"].(string)
-	if !ok || !strings.Contains(endpoint, "tempomonolithic") {
-		t.Errorf("TempoEndpoint should reference tempomonolithic for PV backend, got: %v", data["TempoEndpoint"])
+	wantMonolithic := "tempo-data-science-tempomonolithic-gateway.test-ns.svc.cluster.local:4317"
+	if !ok || endpoint != wantMonolithic {
+		t.Errorf("TempoEndpoint: want %q, got %v", wantMonolithic, data["TempoEndpoint"])
+	}
+	if data["TempoGatewayService"] != "tempo-data-science-tempomonolithic-gateway" {
+		t.Errorf("TempoGatewayService: want %q, got %v", "tempo-data-science-tempomonolithic-gateway", data["TempoGatewayService"])
 	}
 	if data["Size"] != "10Gi" {
 		t.Errorf("Size: want '10Gi', got %v", data["Size"])
@@ -917,9 +971,13 @@ func TestAddTracesTemplateData_S3Backend(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	want := "tempo-data-science-tempostack-gateway.test-ns.svc.cluster.local:8090"
 	endpoint, ok := data["TempoEndpoint"].(string)
-	if !ok || !strings.Contains(endpoint, "tempostack") {
-		t.Errorf("TempoEndpoint should reference tempostack for S3 backend, got: %v", data["TempoEndpoint"])
+	if !ok || endpoint != want {
+		t.Errorf("TempoEndpoint: want %q, got %v", want, data["TempoEndpoint"])
+	}
+	if data["TempoGatewayService"] != "tempo-data-science-tempostack-gateway" {
+		t.Errorf("TempoGatewayService: want %q, got %v", "tempo-data-science-tempostack-gateway", data["TempoGatewayService"])
 	}
 	if data["Secret"] != "my-s3-secret" {
 		t.Errorf("Secret: want 'my-s3-secret', got %v", data["Secret"])
@@ -939,9 +997,13 @@ func TestAddTracesTemplateData_GCSBackend(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	want := "tempo-data-science-tempostack-gateway.my-ns.svc.cluster.local:8090"
 	endpoint, ok := data["TempoEndpoint"].(string)
-	if !ok || !strings.Contains(endpoint, "tempostack") {
-		t.Errorf("TempoEndpoint should reference tempostack for GCS, got: %v", data["TempoEndpoint"])
+	if !ok || endpoint != want {
+		t.Errorf("TempoEndpoint: want %q, got %v", want, data["TempoEndpoint"])
+	}
+	if data["TempoGatewayService"] != "tempo-data-science-tempostack-gateway" {
+		t.Errorf("TempoGatewayService: want %q, got %v", "tempo-data-science-tempostack-gateway", data["TempoGatewayService"])
 	}
 	if data["Secret"] != "my-gcs-secret" {
 		t.Errorf("Secret: want 'my-gcs-secret', got %v", data["Secret"])
@@ -1165,7 +1227,7 @@ func TestGetPersesImage_Override(t *testing.T) {
 
 func TestGetKorrel8rImage_Default(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_KORREL8R_IMAGE", "")
-	if got := getKorrel8rImage(); got != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a" {
+	if got := getKorrel8rImage(); got != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3" {
 		t.Errorf("unexpected default Korrel8r image: %q", got)
 	}
 }
@@ -1283,7 +1345,7 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	if data["Logs"] != true {
 		t.Error("Logs: want true")
 	}
-	if data["Korrel8rImage"] != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a" {
+	if data["Korrel8rImage"] != "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3" {
 		t.Errorf("unexpected Korrel8r image: %v", data["Korrel8rImage"])
 	}
 	if data["Korrel8rRequestTimeout"] != "30s" || data["Korrel8rSessionTimeout"] != "5m" {
@@ -1292,8 +1354,8 @@ func TestBuildTemplateData_Korrel8rConfiguration(t *testing.T) {
 	if data["Korrel8rMemoryLimit"] != "512Mi" {
 		t.Errorf("Korrel8r memory limit: want 512Mi, got %v", data["Korrel8rMemoryLimit"])
 	}
-	if data["ThanosQuerierEndpoint"] != "http://thanos-querier-data-science-thanos-querier.test-ns.svc.cluster.local:10902" {
-		t.Errorf("unexpected Thanos endpoint: %v", data["ThanosQuerierEndpoint"])
+	if data["ThanosQuerierProxyEndpoint"] != "https://data-science-thanos-querier-proxy.test-ns.svc:8443" {
+		t.Errorf("unexpected Thanos proxy endpoint: %v", data["ThanosQuerierProxyEndpoint"])
 	}
 	if data["LokiTenant"] != "application" {
 		t.Errorf("unexpected Loki tenant: %v", data["LokiTenant"])

@@ -38,8 +38,17 @@ make build
 ### Run Locally
 
 ```bash
-POD_NAMESPACE=opendatahub make run
+POD_NAMESPACE=opendatahub MONITORING_NAMESPACE=opendatahub make run
 ```
+
+`MONITORING_NAMESPACE` should match the namespace your `Monitoring` resource
+renders into; without it the operator falls back to unscoped cluster-wide
+caches, which can use excessive memory and cannot read opted-out unlabeled
+resources (see [Environment Variables](#environment-variables)).
+
+High-volume unstructured reads use explicit per-resource informer caches. CRD
+existence probes and other unstructured lookups outside that target set remain
+live API-server reads rather than enabling a global unstructured cache.
 
 ### Deploy to a Cluster
 
@@ -94,7 +103,51 @@ spec:
 | `alerting` | Enables PrometheusRules (requires `metrics.storage`) |
 | `collectorReplicas` | OTel Collector replica count (requires metrics or traces) |
 
+### Standalone and split-namespace installs
+
+When you run the operator without the OpenShift AI Helm chart and render
+monitoring resources into a namespace other than `opendatahub`, set
+`MONITORING_NAMESPACE` to that namespace and set the same namespace in
+`Monitoring.spec.namespace`:
+
+- `make deploy` — pass `MONITORING_NAMESPACE=<namespace>`; the Helm chart
+  renders it onto the operator Deployment.
+- `make run` — set `MONITORING_NAMESPACE` in the shell environment, for example
+  `POD_NAMESPACE=<operator-ns> MONITORING_NAMESPACE=<monitoring-ns> make run`
+  (see [Run Locally](#run-locally)).
+
+Reconcile compares the two values before provisioning. If they differ it sets
+`MonitoringNamespaceMismatch` on `Ready`, `ProvisioningSucceeded`,
+`MonitoringAvailable`, and `Korrel8rAvailable`, and creates no operand
+resources. The gate only runs for `Managed`: with `managementState: Removed`
+the operator deletes owned resources and reports `Removed` conditions instead.
+
+`spec.namespace` is immutable, so correct the operator's `MONITORING_NAMESPACE`
+setting to match the CR (or delete and recreate the CR) instead of editing the
+field. On Helm installs, change it through the chart value
+(`make deploy MONITORING_NAMESPACE=<namespace>`) rather than editing the
+Deployment: the metrics NetworkPolicy, the `/metrics` ClusterRoleBinding
+subject, and the Tempo write RBAC are rendered from the same value, and an
+upgrade overwrites direct edits.
+
 ## Development
+
+### Trace query skill
+
+The read-only [`observability-traces-query`](skills/observability-traces-query/SKILL.md)
+skill queries bounded RHOAI Tempo searches and trace IDs through the validated
+endpoints returned by `observability-endpoint-discovery`. Its documentation
+covers the required inventory, caller token, service CA, query, and result
+validation steps.
+
+### Logs query skill
+
+The read-only [`observability-logs-query`](skills/observability-logs-query/SKILL.md)
+skill queries bounded RHOAI forwarded application logs through the validated
+Loki endpoints returned by `observability-endpoint-discovery`. It keeps the
+historical Loki query lane separate from usage-log ingestion and direct pod-log
+fallback, and documents caller authentication, service CA, LogQL, result
+validation, and the least-privilege live-cluster setup and cleanup path.
 
 ### Testing
 
@@ -102,6 +155,7 @@ spec:
 make test              # Full pipeline: codegen + fmt + vet + unit tests
 make unit-test         # Unit tests only (fastest iteration)
 make test-verbose      # Unit tests with -v
+make logs-query-test   # Python tests for all observability skills
 
 # Single test
 go test ./internal/controller/ -run TestBuildTemplateData -v
@@ -215,6 +269,7 @@ scraping and ClusterLogForwarder-to-Loki delivery do not require this label.
 | Variable | Description |
 |----------|-------------|
 | `POD_NAMESPACE` | Operator's own namespace (required for local run) |
+| `MONITORING_NAMESPACE` | Namespace the operator renders Monitoring resources into. Required in supported deployments (set by the Helm chart) and must match `Monitoring.spec.namespace`; see [Standalone and split-namespace installs](#standalone-and-split-namespace-installs). When unset (standalone/local dev only), Secret and NetworkPolicy caches stay unfiltered cluster-wide and other caches fall back to cluster-wide label selectors — opted-out unlabeled singletons (`opendatahub.io/managed: "false"` without the `part-of` label) then become unreadable from the Deployment, Service, and Route caches |
 | `GATEWAY_NAMESPACE` | Optional namespace containing the router or gateway that reaches monitoring proxy routes |
 | `OPERATOR_VERSION` | Stamped into release status |
 | `RELATED_IMAGE_*` | Container image overrides for managed components |

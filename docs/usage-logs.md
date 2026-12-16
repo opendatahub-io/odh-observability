@@ -99,8 +99,13 @@ log attributes to OTLP resource attributes before exporting. Records missing
 either or both IDs continue through the pipeline; grouping does not supply a
 missing identity.
 
-The generated local LokiStack indexes both IDs under
-`spec.limits.tenants.application.otlp.streamLabels.resourceAttributes`. It also
+The generated local LokiStack indexes both IDs, the tenant, and the usage
+dimensions under
+`spec.limits.tenants.application.otlp.streamLabels.resourceAttributes`: the
+gateway stamps `tenant_name` as a resource attribute (the MaaS tenant
+reconciler sources it from the reconciled Tenant), and the MaaS API read
+proxy injects a `tenant_name` matcher into every query, so it must be indexed
+for tenant-scoped reads to match any streams. It also
 retains the existing application attributes and the global `service.name`
 attribute, which becomes Loki's `service_name` label.
 
@@ -170,6 +175,18 @@ and an optional `LOKI_READ_TOKEN` from the `usage-logs-loki` Secret in the MaaS
 application namespace. Configure the token required by the receiving Loki
 gateway, its read permissions, and TLS trust through the MaaS deployment.
 The proxy stays disabled when the endpoint is absent.
+
+Do not point the OpenShift console logging view at this gateway. Project
+Stage-1 RBAC plus namespace-only Stage-2 would let a project viewer query usage
+logs directly and skip the proxy's user filters. The usage
+LokiStack NetworkPolicy admits the collector, Perses, and the usage-tenancy-proxy
+only. The tenancy-proxy peer is scoped to the monitoring namespace — MaaS
+renders the proxy beside the LokiStack and points it at this gateway
+(`LOKI_GATEWAY_SERVICE=data-science-usage-logs-lokistack-gateway-http` in
+the dsci-managed MaaS deployment), and the explicit namespaceSelector
+documents that intent. Very old MaaS versions hardcoded their own `usage`
+LokiStack as the proxy upstream; on those the peer admits no traffic until
+MaaS is updated.
 
 For the locally managed store in `redhat-ods-monitoring`, the read base URL is:
 

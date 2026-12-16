@@ -17,6 +17,20 @@ import discover_endpoints  # noqa: E402
 
 
 class DiscoverEndpointsTests(unittest.TestCase):
+    @patch.object(discover_endpoints.subprocess, "run")
+    def test_run_oc_uses_bounded_client_and_subprocess_timeouts(
+        self, mock_run: object
+    ) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="{}", stderr=""
+        )  # type: ignore[attr-defined]
+        self.assertEqual(discover_endpoints.run_oc(["get", "pods", "-o", "json"]), {})
+        call = mock_run.call_args  # type: ignore[attr-defined]
+        self.assertEqual(
+            call.kwargs["timeout"], discover_endpoints.OC_COMMAND_TIMEOUT_SECONDS
+        )
+        self.assertEqual(call.args[0][:2], ["oc", "--request-timeout=20s"])
+
     def test_service_endpoint_preserves_query_base_path(self) -> None:
         output = {"query_endpoints": []}
         service = {
@@ -102,6 +116,27 @@ class DiscoverEndpointsTests(unittest.TestCase):
                 service, slices, service["spec"]["ports"][0]
             )
         )
+
+    def test_cluster_service_name_requires_full_current_namespace_dns(self) -> None:
+        self.assertEqual(
+            discover_endpoints.cluster_service_name(
+                urlsplit("https://gateway.monitoring.svc.cluster.local:8080/path"),
+                "monitoring",
+            ),
+            "gateway",
+        )
+        for hostname in (
+            "gateway.other.svc.cluster.local",
+            "gateway.monitoring.svc.cluster.local.attacker.example",
+            "gateway.extra.monitoring.svc.cluster.local",
+            "gateway.monitoring.svc",
+        ):
+            with self.subTest(hostname=hostname):
+                self.assertIsNone(
+                    discover_endpoints.cluster_service_name(
+                        urlsplit(f"https://{hostname}:8080/path"), "monitoring"
+                    )
+                )
 
     @patch.object(discover_endpoints, "discover")
     def test_dsci_unavailability_is_failure(self, mock_discover: object) -> None:

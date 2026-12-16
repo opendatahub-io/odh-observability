@@ -90,6 +90,7 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles"]
     resourceNames:
+      - data-science-application-logs-view
       - data-science-collector-mlflow-trace-export
       - data-science-collector-tempo-trace-export
       - data-science-metrics-view
@@ -190,7 +191,7 @@ rules:
   # OLMv0 installed CSV version lookup
   - apiGroups: ["operators.coreos.com"]
     resources: ["clusterserviceversions"]
-    verbs: ["list"]
+    verbs: ["list", "watch"]
   # OLMv1 operator installation status (read-only, for precondition checks)
   - apiGroups: ["olm.operatorframework.io"]
     resources: ["clusterextensions"]

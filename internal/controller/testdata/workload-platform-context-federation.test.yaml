@@ -1,0 +1,41 @@
+rule_files: []
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'kube_pod_info{namespace="team",pod="model",uid="uid-model",node="worker-1"}'
+        values: '1 1'
+      - series: 'kube_pod_info{namespace="platform",pod="host-network-pod",uid="uid-host-network",node="worker-1",host_network="true"}'
+        values: '1 1'
+      - series: 'kube_pod_info{namespace="team",node="worker-1"}'
+        values: '1 1'
+      - series: 'kube_pod_status_reason{namespace="team",pod="model",reason="Evicted"}'
+        values: '1 1'
+      - series: 'kube_pod_status_reason{namespace="team",pod="model",reason="NodeAffinity"}'
+        values: '1 1'
+      # These raw counters demonstrate the source shape that caused the
+      # HostNetwork leak. They must not be requested by the tenant federation
+      # lane until a source-side host_network=false reduction exists.
+      - series: 'container_network_receive_bytes_total{namespace="platform",pod="host-network-pod",interface="ens5"}'
+        values: '100 120'
+      - series: 'container_network_receive_bytes_total{namespace="platform",pod="host-network-pod",interface="br-ex"}'
+        values: '200 240'
+      - series: 'container_network_receive_bytes_total{namespace="platform",pod="host-network-pod",interface="ovs-system"}'
+        values: '300 360'
+      - series: 'container_network_transmit_bytes_total{namespace="platform",pod="host-network-pod",interface="ens5"}'
+        values: '400 440'
+      - series: 'container_network_receive_bytes_total{node="worker-1",interface="eth0"}'
+        values: '100 100'
+    promql_expr_test:
+      - expr: '@@POD_NODE_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_info{host_network="true",namespace="platform",node="worker-1",pod="host-network-pod",uid="uid-host-network"}'
+            value: 1
+          - labels: 'kube_pod_info{namespace="team",node="worker-1",pod="model",uid="uid-model"}'
+            value: 1
+      - expr: '@@POD_EVICTED_MATCHER@@'
+        eval_time: 30s
+        exp_samples:
+          - labels: 'kube_pod_status_reason{namespace="team",pod="model",reason="Evicted"}'
+            value: 1
