@@ -198,8 +198,8 @@ func (tc *MonitoringTestCtx) ValidateFederatedDataDelivery(t *testing.T) {
 	})
 	waitForFederatedFixtureRunning(t, tc, namespace, fixture.Name)
 
-	fixtureQuery := fmt.Sprintf(`workload_pod_start_time{pod=%q}`, fixture.Name)
-	fixtureFreshnessQuery := fmt.Sprintf(`timestamp(workload_pod_start_time{pod=%q})`, fixture.Name)
+	fixtureQuery := federatedFixtureQuery(fixture.Name)
+	fixtureFreshnessQuery := federatedFixtureFreshnessQuery(fixture.Name)
 	deliveryStarted := time.Now()
 	fixtureResponse := waitForFederatedFixtureDelivery(t, tc, proxyClient, routeHost, viewer, namespace, fixtureQuery)
 	t.Logf("federated fixture delivery latency from pod creation to first query result: %s", time.Since(fixtureCreated))
@@ -216,6 +216,31 @@ func (tc *MonitoringTestCtx) ValidateFederatedDataDelivery(t *testing.T) {
 	validateWithdrawnNetworkFamilies(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
 	waitForFederatedSourceExpiration(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name, fixtureQuery)
 	validateAbsentFederatedSource(t, tc, proxyClient, routeHost, viewer, namespace, fixture.Name)
+}
+
+func TestFederatedFixtureQueriesUseFixtureName(t *testing.T) {
+	const podName = "fixture-pod"
+
+	require.Equal(t, `workload_pod_start_time{pod="fixture-pod"}`, federatedFixtureQuery(podName))
+	require.Equal(t, `timestamp(workload_pod_start_time{pod="fixture-pod"})`, federatedFixtureFreshnessQuery(podName))
+	require.Equal(t, `kube_pod_start_time{pod="fixture-pod",odh_federation_source="model-resources"}`, federatedFixtureRawQuery(podName))
+	require.Equal(t, `count by (namespace,pod,uid) (kube_pod_start_time{odh_federation_source="model-resources",pod="fixture-pod"})`, federatedFixtureDuplicateQuery(podName))
+}
+
+func federatedFixtureQuery(podName string) string {
+	return fmt.Sprintf(`workload_pod_start_time{pod=%q}`, podName)
+}
+
+func federatedFixtureFreshnessQuery(podName string) string {
+	return fmt.Sprintf(`timestamp(workload_pod_start_time{pod=%q})`, podName)
+}
+
+func federatedFixtureRawQuery(podName string) string {
+	return fmt.Sprintf(`kube_pod_start_time{pod=%q,odh_federation_source="model-resources"}`, podName)
+}
+
+func federatedFixtureDuplicateQuery(podName string) string {
+	return fmt.Sprintf(`count by (namespace,pod,uid) (kube_pod_start_time{odh_federation_source="model-resources",pod=%q})`, podName)
 }
 
 func waitForFederatedFixtureRunning(t *testing.T, tc *MonitoringTestCtx, namespace, name string) {
@@ -275,11 +300,10 @@ func validateFederatedFixtureProvenanceAndDeduplication(
 	t *testing.T,
 	tc *MonitoringTestCtx,
 	proxyClient *http.Client,
-	routeHost, token, namespace string,
-	podName string,
+	routeHost, token, namespace, podName string,
 ) {
 	t.Helper()
-	rawQuery := fmt.Sprintf(`kube_pod_start_time{pod=%q,odh_federation_source="model-resources"}`, podName)
+	rawQuery := federatedFixtureRawQuery(podName)
 	status, rawResponse, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, rawQuery)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -290,7 +314,7 @@ func validateFederatedFixtureProvenanceAndDeduplication(
 	}
 	require.NotEmpty(t, rawResponse.Data.Result, "raw federated fixture must be visible through the supported proxy")
 
-	duplicateQuery := fmt.Sprintf(`count by (namespace,pod,uid) (kube_pod_start_time{odh_federation_source="model-resources",pod=%q})`, podName)
+	duplicateQuery := federatedFixtureDuplicateQuery(podName)
 	status, duplicateResponse, err := queryMetricsViaNamespaceProxyWithClient(tc.Context(), proxyClient, routeHost, token, namespace, duplicateQuery)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
