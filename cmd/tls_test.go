@@ -301,7 +301,7 @@ func TestResolveWebhookTLSWithClient(t *testing.T) {
 		result, err := evaluateWebhookTLS(context.Background(), cli)
 		require.NoError(t, err)
 		assert.Empty(t, result.TLSOpts)
-		assert.False(t, result.Watchable)
+		assert.True(t, result.Watchable)
 		assert.False(t, result.Degraded)
 		assert.Equal(t, configv1.TLSAdherencePolicyNoOpinion, result.AdherencePolicy)
 	})
