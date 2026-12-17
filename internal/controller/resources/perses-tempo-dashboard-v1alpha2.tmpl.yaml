@@ -1,7 +1,7 @@
 apiVersion: perses.dev/v1alpha2
 kind: PersesDashboard
 metadata:
-  name: data-science-tempo-traces
+  name: dashboard-data-science-tempo-traces
   namespace: {{.Namespace}}
 spec:
   config:

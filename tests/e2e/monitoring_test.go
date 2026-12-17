@@ -1644,6 +1644,7 @@ func (tc *MonitoringTestCtx) runTracesWithPVBackendTests(t *testing.T) {
 		})
 
 		t.Run("Test TempoMonolithic CR Creation with PV backend", tc.ValidateTempoMonolithicCRCreation)
+		t.Run("Test Tempo project traces RBAC and namespace isolation", tc.ValidateTracesProjectRBAC)
 		t.Run("Test Collector MLflow integration RBAC", tc.ValidateCollectorMLflowIntegrationRBAC)
 		t.Run("Test Collector Tempo trace export RBAC", tc.ValidateCollectorTempoTraceExportRBAC)
 		t.Run("Test Tempo gateway tenant and authentication wiring", tc.ValidateTempoGatewayTenantConfiguration)
@@ -2540,8 +2541,8 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceConfiguration(t *testing.T)
 		withMonitoringTraces(TracesStorageBackendPV, "", "", ""),
 	)
 
-	expectedTempoEndpoint := fmt.Sprintf("https://tempo-data-science-tempomonolithic-gateway.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
-		tc.MonitoringNamespace, tc.MonitoringNamespace)
+	expectedTempoEndpoint := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/api/traces/v1/%s/tempo",
+		tempoQueryProxyServiceName, tc.MonitoringNamespace, tc.MonitoringNamespace)
 
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: "tempo-datasource", Namespace: tc.MonitoringNamespace}),

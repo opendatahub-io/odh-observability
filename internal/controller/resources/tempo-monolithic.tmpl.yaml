@@ -17,6 +17,13 @@ spec:
     authentication:
       - tenantId: {{.Namespace}}
         tenantName: {{.Namespace}}
+  # Defense-in-depth: Observatorium gateway --traces.query-rbac redacts span
+  # attributes by k8s.namespace.name. The user-facing isolation layer is the
+  # data-science-tempo-query-proxy; this keeps the gateway itself from
+  # returning unredacted attributes on its direct Route.
+  query:
+    rbac:
+      enabled: true
   storage:
     traces:
       backend: pv
