@@ -41,17 +41,30 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+# Cluster-free DCGM fixture guards that share the e2e package: run them in CI
+# even though the live e2e suite itself needs an OpenShift cluster.
+E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseFixtureName)$$
+
 .PHONY: test
-test: manifests generate fmt vet logs-query-test ## Run tests with coverage (full pipeline).
-	go test $(shell go list ./... | grep -v /tests/e2e) -coverprofile cover.out
+# Keep live E2E packages excluded; explicitly include isolated AI Grid helper
+# tests and the cluster-free DCGM fixture guards that share their package.
+# Resolve packages in recipes so discovery failures stop the target.
+test: manifests generate fmt vet logs-query-test billing-csv-test ## Run tests with coverage (full pipeline).
+	packages="$$(go list ./... | grep -v /tests/e2e)"; \
+		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
+		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: unit-test
-unit-test: logs-query-test ## Run unit tests (no codegen prerequisites).
-	go test $(shell go list ./... | grep -v /tests/e2e)
+unit-test: logs-query-test billing-csv-test ## Run unit tests (no codegen prerequisites).
+	packages="$$(go list ./... | grep -v /tests/e2e)"; \
+		go test $$packages ./tests/e2e/aigrid; \
+		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: test-verbose
 test-verbose: logs-query-test ## Run unit tests with verbose output.
-	go test -v $(shell go list ./... | grep -v /tests/e2e)
+	packages="$$(go list ./... | grep -v /tests/e2e)"; \
+		go test -v $$packages ./tests/e2e/aigrid; \
+		go test -v ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: logs-query-test
 logs-query-test: ## Run the observability Python skill tests.
@@ -64,6 +77,10 @@ logs-query-test: ## Run the observability Python skill tests.
 		echo "Running tests in $$test_dir"; \
 		python3 -m unittest discover -s "$$test_dir" -v || exit 1; \
 	done
+
+.PHONY: billing-csv-test
+billing-csv-test: ## Run the billing CSV converter tests.
+	python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint against code.
@@ -80,6 +97,10 @@ e2e-test-monitoring: ## Run only the monitoring e2e suite against a cluster.
 .PHONY: e2e-test-coo-compatibility
 e2e-test-coo-compatibility: ## Run COO 1.5 / RHOAI 3.6 compatibility release-gate test (fixed CSV and Perses image contract).
 	go test ./tests/e2e/ -v -timeout 90m -count=1 $(E2E_TEST_FLAGS) -run '^TestCOOVersionCompatibility$$'
+
+.PHONY: e2e-test-ai-grid
+e2e-test-ai-grid: ## Run the opt-in AI Grid OATS suite against a prepared hub and two spokes.
+	go test ./tests/e2e/ -v -timeout 90m -count=1 $(E2E_TEST_FLAGS) -run '^TestAIGridObservability$$' -ai-grid-enabled=true
 
 .PHONY: e2e-test-olm-upgrade-survivability
 e2e-test-olm-upgrade-survivability: ## Run in-place COO/Tempo OLM upgrade survivability test (set E2E_TEST_* env vars; requires target channels).
@@ -157,6 +178,21 @@ PROMETHEUS_RULES_DIR = ./internal/controller
 PROMETHEUS_RULE_TEMPLATES = $(shell find $(PROMETHEUS_RULES_DIR) -name "*-prometheusrules.tmpl.yaml" 2>/dev/null)
 PROMETHEUS_ALERT_TESTS = $(shell find $(PROMETHEUS_RULES_DIR) -name "*-alerting.unit-tests.yaml" 2>/dev/null)
 PROMETHEUS_ALERT_RULES := $(PROMETHEUS_ALERT_TESTS:.unit-tests.yaml=.rules.yaml)
+PROMTOOL ?= promtool
+override PROMTOOL_VERSION := 3.16.0
+
+.PHONY: check-promtool
+check-promtool:
+	@promtool="$(PROMTOOL)"; \
+		command -v "$$promtool" >/dev/null || { \
+			echo "promtool is required; install Prometheus $(PROMTOOL_VERSION) or set PROMTOOL"; \
+			exit 1; \
+		}; \
+		actual_version="$$( "$$promtool" --version | awk '/^promtool, version / { print $$3; exit }' )"; \
+		if [ "$$actual_version" != "$(PROMTOOL_VERSION)" ]; then \
+			echo "promtool $(PROMTOOL_VERSION) is required, found $${actual_version:-unknown}"; \
+			exit 1; \
+		fi
 
 %.rules.yaml: %.unit-tests.yaml $(YQ)
 	@RULE_FILE=$$(dirname $<)/$$(basename $< -alerting.unit-tests.yaml)-prometheusrules.tmpl.yaml; \
@@ -171,14 +207,14 @@ PROMETHEUS_ALERT_RULES := $(PROMETHEUS_ALERT_TESTS:.unit-tests.yaml=.rules.yaml)
 		$(YQ) eval '{"groups": .}' - > $@
 
 .PHONY: validate-prometheus-rules
-validate-prometheus-rules: $(YQ) ## Validate PrometheusRule template syntax.
+validate-prometheus-rules: check-promtool $(YQ) ## Validate PrometheusRule template syntax.
 	@echo "Validating PrometheusRule templates syntax..."
 	@for tmpl_file in $(PROMETHEUS_RULE_TEMPLATES); do \
 		echo "  Checking $$tmpl_file..."; \
 		sed 's/{{\.Namespace}}/redhat-ods-monitoring/g; s/{{ \.OperatorNamespace }}/redhat-ods-operator/g; s/{{ \.OperatorPodPrefix }}/odh-observability/g; s/{{`{{`}}/{{/g; s/{{`}}`}}/}}/g' "$$tmpl_file" | \
 			$(YQ) eval '.spec.groups' - | \
 			$(YQ) eval '{"groups": .}' - | \
-			promtool check rules --lint=none /dev/stdin > /dev/null || exit 1; \
+			$(PROMTOOL) check rules --lint=none /dev/stdin > /dev/null || exit 1; \
 	done
 	@echo "All PrometheusRule templates are syntactically valid"
 
@@ -187,11 +223,21 @@ test-alerts: validate-prometheus-rules $(PROMETHEUS_ALERT_RULES) ## Run Promethe
 	@echo "Running Prometheus alert unit tests..."
 	@for test_file in $(PROMETHEUS_ALERT_TESTS); do \
 		echo "  Testing $$test_file..."; \
-		promtool test rules $$test_file || exit 1; \
+		$(PROMTOOL) test rules $$test_file || exit 1; \
 	done
 	@echo "All Prometheus alert tests passed!"
 
 CLEANFILES += $(PROMETHEUS_ALERT_RULES)
+
+.PHONY: test-promtool
+test-promtool: check-promtool ## Run rendered recording-rule promtool tests and fixture coverage checks.
+	@promtool="$(PROMTOOL)"; \
+		promtool_path="$$(command -v "$$promtool")"; \
+		if [[ "$$promtool_path" != /* ]]; then \
+			promtool_path="$$(cd "$$(dirname "$$promtool_path")" && pwd)/$$(basename "$$promtool_path")"; \
+		fi; \
+		PROMTOOL="$$promtool_path" go test ./internal/controller \
+			-run '^TestPromtool' -count=1
 
 ##@ Build
 

@@ -74,7 +74,7 @@ data:
             {{"{{"}}- $name := index . "name" {{"}}"}}
             {{"{{"}}- $kind := index . "kind" {{"}}"}}
             {{"{{"}}- $group := index . "group" {{"}}"}}
-            {{"{{"}}- if and $name (eq $kind "InferencePool") (eq $group "inference.networking.x-k8s.io") {{"}}"}}
+            {{"{{"}}- if and $name (eq $kind "InferencePool") (or (eq $group "inference.networking.k8s.io") (eq $group "inference.networking.x-k8s.io")) {{"}}"}}
             {{"{{"}}- $namespace := index . "namespace" {{"}}"}}
             k8s:InferencePool.v1.inference.networking.k8s.io:{"namespace":"{{"{{"}}if $namespace{{"}}"}}{{"{{"}}$namespace{{"}}"}}{{"{{"}}else{{"}}"}}{{"{{"}}$routeNamespace{{"}}"}}{{"{{"}}end{{"}}"}}","name":"{{"{{"}}$name{{"}}"}}"}
             {{"{{"}}- end {{"}}"}}
@@ -116,8 +116,13 @@ data:
     stores:
       - domain: k8s
 {{- if .MetricsStorage}}
+      # Both URLs target the namespace-gated proxy: queries carrying a
+      # "?namespace=NS" suffix are authorized for NS, and queries without one
+      # are refused, so there is no cluster-wide metric path.
       - domain: metric
-        metric: {{.ThanosQuerierEndpoint}}
+        metric: {{.ThanosQuerierProxyEndpoint}}
+        namespaced: {{.ThanosQuerierProxyEndpoint}}
+        certificateAuthority: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
 {{- end}}
 {{- if .TempoStorage}}
       - domain: trace
@@ -152,5 +157,5 @@ data:
           domain: metric
         result:
           query: |-
-            metric:metric:{exported_namespace="{{ "{{" }}.metadata.namespace{{ "}}" }}",exported_pod="{{ "{{" }}.metadata.name{{ "}}" }}"}
+            metric:metric:{namespace="{{ "{{" }}.metadata.namespace{{ "}}" }}",pod="{{ "{{" }}.metadata.name{{ "}}" }}"}?namespace={{ "{{" }}.metadata.namespace{{ "}}" }}
 {{- end}}

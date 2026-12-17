@@ -5,10 +5,32 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
+    groups:
+      odh-platform-utilities:
+        applies-to: version-updates
+        patterns:
+          - github.com/opendatahub-io/odh-platform-utilities*
+        update-types:
+          - minor
+          - patch
+      go-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - patch
   - package-ecosystem: docker
     directory: /
     schedule:

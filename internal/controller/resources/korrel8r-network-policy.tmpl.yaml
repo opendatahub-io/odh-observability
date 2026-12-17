@@ -51,5 +51,15 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    {{- if .MetricsStorage }}
+    # Metrics go only through the namespace-gated proxy lane; the raw
+    # Querier port is deliberately not reachable. The proxy exists only
+    # with metrics storage, so trace/log-only deployments get no rule.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: data-science-thanos-querier-proxy
+      ports:
         - protocol: TCP
-          port: 10902
+          port: 8443
+    {{- end }}

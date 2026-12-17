@@ -176,6 +176,18 @@ application namespace. Configure the token required by the receiving Loki
 gateway, its read permissions, and TLS trust through the MaaS deployment.
 The proxy stays disabled when the endpoint is absent.
 
+Do not point the OpenShift console logging view at this gateway. Project
+Stage-1 RBAC plus namespace-only Stage-2 would let a project viewer query usage
+logs directly and skip the proxy's user filters. The usage
+LokiStack NetworkPolicy admits the collector, Perses, and the usage-tenancy-proxy
+only. The tenancy-proxy peer is scoped to the monitoring namespace — MaaS
+renders the proxy beside the LokiStack and points it at this gateway
+(`LOKI_GATEWAY_SERVICE=data-science-usage-logs-lokistack-gateway-http` in
+the dsci-managed MaaS deployment), and the explicit namespaceSelector
+documents that intent. Very old MaaS versions hardcoded their own `usage`
+LokiStack as the proxy upstream; on those the peer admits no traffic until
+MaaS is updated.
+
 For the locally managed store in `redhat-ods-monitoring`, the read base URL is:
 
 ```text

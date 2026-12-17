@@ -1654,6 +1654,7 @@ func TestDeployLokiStack_LogsOnlyNoUsageLogs(t *testing.T) {
 		LokiStackTemplate,
 		LokiStackNetworkPolicyTemplate,
 		LokiStackGatewayNetworkPolicyTemplate,
+		LokiApplicationLogsRBACTemplate,
 		ClusterLogForwarderTemplate,
 		ClusterLogForwarderRBACTemplate,
 		ClusterLogForwarderNetworkPolicyTemplate,
@@ -1796,6 +1797,7 @@ func TestDeployLokiStack_BothConfigured(t *testing.T) {
 		LokiStackTemplate,
 		LokiStackNetworkPolicyTemplate,
 		LokiStackGatewayNetworkPolicyTemplate,
+		LokiApplicationLogsRBACTemplate,
 		ClusterLogForwarderTemplate,
 		ClusterLogForwarderRBACTemplate,
 		ClusterLogForwarderNetworkPolicyTemplate,
@@ -3220,6 +3222,7 @@ func TestDeployLokiStack_UnobservableStateReportsUnknown(t *testing.T) {
 	assertTemplatePaths(t, sources, []string{
 		UsageLogsLokiStackTemplate, UsageLogsLokiStackNPTemplate,
 		LokiStackTemplate, LokiStackNetworkPolicyTemplate, LokiStackGatewayNetworkPolicyTemplate,
+		LokiApplicationLogsRBACTemplate,
 	})
 
 	// Both stacks are configured and both hit the same failure, so both
@@ -3331,6 +3334,7 @@ func TestDeployLokiStack_ReadinessNotFoundMarksFalse(t *testing.T) {
 				LokiStackTemplate,
 				LokiStackNetworkPolicyTemplate,
 				LokiStackGatewayNetworkPolicyTemplate,
+				LokiApplicationLogsRBACTemplate,
 				ClusterLogForwarderTemplate,
 				ClusterLogForwarderRBACTemplate,
 				ClusterLogForwarderNetworkPolicyTemplate,
@@ -3489,6 +3493,7 @@ func TestDeployLokiStack_OneStackFailingDoesNotPoisonTheOther(t *testing.T) {
 	assertTemplatePaths(t, sources, []string{
 		UsageLogsLokiStackTemplate, UsageLogsLokiStackNPTemplate,
 		LokiStackTemplate, LokiStackNetworkPolicyTemplate, LokiStackGatewayNetworkPolicyTemplate,
+		LokiApplicationLogsRBACTemplate,
 		ClusterLogForwarderTemplate, ClusterLogForwarderRBACTemplate, ClusterLogForwarderNetworkPolicyTemplate,
 	})
 
@@ -3912,13 +3917,14 @@ func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPe
 		got["app.kubernetes.io/instance"] != peers.lokiStackName {
 		t.Errorf("LokiStack NetworkPolicy must select the %q gateway pods, got %v", peers.lokiStackName, got)
 	}
-	// Four peers reach the gateway: the collector on the write path, the Perses
-	// server whose Loki datasource proxies through it on the read path, the
-	// usage tenancy proxy, and the OpenShift console backend behind the
-	// console's usage logs view.
-	if len(lokiStack.Spec.Ingress) != 4 {
-		t.Fatalf("expected the collector, Perses, tenancy proxy and console ingress rules on the LokiStack NetworkPolicy, got %d", len(lokiStack.Spec.Ingress))
+	// Three peers reach the gateway: collector (write), Perses (operator
+	// dashboards), and usage-tenancy-proxy (MaaS user-filtered reads).
+	// openshift-console is intentionally excluded so project Stage-1 cannot
+	// bypass the tenancy proxy.
+	if len(lokiStack.Spec.Ingress) != 3 {
+		t.Fatalf("expected the collector, Perses, and tenancy proxy ingress rules on the LokiStack NetworkPolicy, got %d", len(lokiStack.Spec.Ingress))
 	}
+	assertUsageLogsTenancyProxyPeerScoped(t, lokiStack)
 	admitted := map[string]bool{}
 	for _, rule := range lokiStack.Spec.Ingress {
 		if !networkPolicyAllowsIngressPort(rule, 8080) {
@@ -3928,26 +3934,41 @@ func assertUsageLogsNetworkPolicies(t *testing.T, peers usageLogsNetworkPolicyPe
 			t.Fatalf("every ingress rule must declare exactly one pod peer, got %#v", rule.From)
 		}
 		peer := rule.From[0]
-		if peer.NamespaceSelector == nil {
+		name := peer.PodSelector.MatchLabels["app.kubernetes.io/name"]
+		if name == "" {
+			name = peer.PodSelector.MatchLabels["app"]
+		}
+		admitted[name] = true
+	}
+	for _, peer := range []string{peers.collectorPodName, "data-science-perses", "usage-tenancy-proxy"} {
+		if !admitted[peer] {
+			t.Errorf("LokiStack NetworkPolicy does not admit its %s peer, got %#v", peer, admitted)
+		}
+	}
+}
+
+// assertUsageLogsTenancyProxyPeerScoped asserts the usage-tenancy-proxy peer
+// is scoped to the monitoring namespace where MaaS renders it (beside the
+// LokiStack), and that no other peer crosses namespaces.
+func assertUsageLogsTenancyProxyPeerScoped(t *testing.T, lokiStack *networkingv1.NetworkPolicy) {
+	t.Helper()
+	if lokiStack.GetNamespace() == "" {
+		t.Fatal("LokiStack NetworkPolicy must carry a namespace; an empty one would render a never-matching namespaceSelector")
+	}
+	for _, rule := range lokiStack.Spec.Ingress {
+		for _, peer := range rule.From {
 			name := peer.PodSelector.MatchLabels["app.kubernetes.io/name"]
 			if name == "" {
 				name = peer.PodSelector.MatchLabels["app"]
 			}
-			admitted[name] = true
-			continue
-		}
-		if peer.PodSelector.MatchLabels["app"] != "console" ||
-			peer.PodSelector.MatchLabels["component"] != "ui" {
-			t.Errorf("console peer must select the console backend pods, got %#v", peer.PodSelector)
-		}
-		if !namespaceSelectorAdmits(peer.NamespaceSelector, "openshift-console") {
-			t.Errorf("console peer must admit the openshift-console namespace, got %#v", peer.NamespaceSelector)
-		}
-		admitted["console"] = true
-	}
-	for _, peer := range []string{peers.collectorPodName, "data-science-perses", "usage-tenancy-proxy", "console"} {
-		if !admitted[peer] {
-			t.Errorf("LokiStack NetworkPolicy does not admit its %s peer, got %#v", peer, admitted)
+			if name == "usage-tenancy-proxy" {
+				if peer.NamespaceSelector == nil ||
+					peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != lokiStack.GetNamespace() {
+					t.Errorf("tenancy proxy peer must be scoped to the monitoring namespace %q, got %#v", lokiStack.GetNamespace(), peer)
+				}
+			} else if peer.NamespaceSelector != nil {
+				t.Errorf("only the tenancy proxy may declare a namespace selector, peer %q got %#v", name, peer)
+			}
 		}
 	}
 }
@@ -4173,7 +4194,36 @@ func TestDeployKorrel8r_RendersOwnedResourcesAndConfiguredStores(t *testing.T) {
 
 	resources := findKorrel8rRenderedResources(t, objects)
 	assertKorrel8rConfiguration(t, resources.config, resources.metricsRule)
+	assertKorrel8rMetricStoreUsesThanosProxy(t, resources.config)
 	assertKorrel8rTLSEndpoint(t, resources.deployment, resources.service, resources.networkPolicy)
+}
+
+// assertKorrel8rMetricStoreUsesThanosProxy pins both metric URLs to the
+// namespace-gated proxy lane and the CA that verifies its serving certificate.
+// A URL pointing at the raw Querier would bypass per-namespace authorization.
+func assertKorrel8rMetricStoreUsesThanosProxy(t *testing.T, config string) {
+	t.Helper()
+	var parsed struct {
+		Stores []map[string]any `yaml:"stores"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &parsed); err != nil {
+		t.Fatalf("Korrel8r config is not valid YAML: %v", err)
+	}
+	want := map[string]any{
+		"domain":               "metric",
+		"metric":               "https://data-science-thanos-querier-proxy.test-ns.svc:8443",
+		"namespaced":           "https://data-science-thanos-querier-proxy.test-ns.svc:8443",
+		"certificateAuthority": "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+	}
+	var metricStores []map[string]any
+	for _, store := range parsed.Stores {
+		if store["domain"] == "metric" {
+			metricStores = append(metricStores, store)
+		}
+	}
+	if len(metricStores) != 1 || !maps.Equal(metricStores[0], want) {
+		t.Errorf("Korrel8r must have exactly one metric store, wired only to the gated Thanos proxy:\nwant: %v\n got: %v", want, metricStores)
+	}
 }
 
 type korrel8rRenderedResources struct {
@@ -4245,8 +4295,8 @@ func assertKorrel8rConfiguration(t *testing.T, config, metricsRule string) {
 			t.Errorf("Korrel8r config missing %q:\n%s", expected, config)
 		}
 	}
-	if !strings.Contains(metricsRule, `metric:metric:{exported_namespace="{{.metadata.namespace}}",exported_pod="{{.metadata.name}}"}`) {
-		t.Errorf("Korrel8r metrics rule must query the collector-exported workload labels, got:\n%s", metricsRule)
+	if !strings.Contains(metricsRule, `metric:metric:{namespace="{{.metadata.namespace}}",pod="{{.metadata.name}}"}`) {
+		t.Errorf("Korrel8r metrics rule must query canonical workload labels, got:\n%s", metricsRule)
 	}
 }
 
@@ -4314,12 +4364,6 @@ func networkPolicyAllowsEgress(policy *networkingv1.NetworkPolicy, cidr string, 
 		}
 	}
 	return false
-}
-
-// namespaceSelectorAdmits reports whether the selector matches the named
-// namespace through the kubernetes.io/metadata.name label.
-func namespaceSelectorAdmits(selector *metav1.LabelSelector, namespace string) bool {
-	return selector != nil && selector.MatchLabels["kubernetes.io/metadata.name"] == namespace
 }
 
 func networkPolicyAllowsPort(rule networkingv1.NetworkPolicyEgressRule, port int32) bool {
@@ -4836,6 +4880,65 @@ func TestDeployDCGMExporterDependency_ScrapeDisabled(t *testing.T) {
 	}
 	if c.Severity != platformcommon.ConditionSeverityInfo {
 		t.Errorf("the documented opt-out must stay at Info severity, got %q", c.Severity)
+	}
+}
+
+func TestDeployDCGMExporterDependency_UsesLiveReaderForGPUOperatorNamespace(t *testing.T) {
+	t.Parallel()
+
+	// The Service and EndpointSlice informer caches are scoped to the
+	// monitoring namespace, so a cached read of nvidia-gpu-operator must fail;
+	// the probe must fall back to the live reader (RHAI-137864).
+	cachedClient := dcgmTestClientWith(t, interceptor.Funcs{
+		Get: func(
+			ctx context.Context,
+			c client.WithWatch,
+			key client.ObjectKey,
+			obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			if key.Namespace == dcgmExporterNamespace {
+				return errors.New("unknown namespace for the cache")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(
+			ctx context.Context,
+			c client.WithWatch,
+			list client.ObjectList,
+			opts ...client.ListOption,
+		) error {
+			for _, o := range opts {
+				if ns, ok := o.(client.InNamespace); ok && string(ns) == dcgmExporterNamespace {
+					return errors.New("unknown namespace for the cache")
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	liveClient := dcgmTestClient(t, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dcgmExporterNamespace, Name: dcgmExporterService},
+	})
+	cli := &targetedCacheClient{
+		Client:     cachedClient,
+		liveReader: liveClient,
+		targets:    map[schema.GroupVersionKind]struct{}{},
+	}
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{}
+	cm := conditions.NewConditionsManager(m, m.Generation)
+
+	var sources []rendertemplate.TemplateSource
+	if err := deployDCGMExporterDependency(context.Background(), cli, m, cm, &sources); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The live reader served the Service get; with no ready endpoints the
+	// documented result is the not-ready warning, not an Unknown check failure.
+	c := mustFindCondition(t, m, conditions.ConditionDCGMExporterAvailable)
+	if c.Status != metav1.ConditionFalse || c.Reason != conditions.DCGMExporterNotReadyReason {
+		t.Errorf("expected False/%s, got %s/%s", conditions.DCGMExporterNotReadyReason, c.Status, c.Reason)
 	}
 }
 

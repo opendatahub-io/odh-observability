@@ -45,6 +45,8 @@ func (tc *MonitoringTestCtx) runKorrel8rTests(t *testing.T) {
 
 		t.Run("reconciles a ready TLS query service", tc.ValidateKorrel8rResources)
 		t.Run("serves bounded authenticated API requests", tc.ValidateKorrel8rAPIContract)
+		t.Run("correlates a v1 InferencePool backendRef over a live graph", tc.ValidateKorrel8rInferencePoolGraph)
+		t.Run("serves metrics only through the namespace-gated proxy", tc.ValidateKorrel8rMetricsThroughGatedProxy)
 	})
 }
 
@@ -90,7 +92,7 @@ func (tc *MonitoringTestCtx) ValidateKorrel8rResources(t *testing.T) {
 		WithMinimalObject(gvk.ConfigMap, types.NamespacedName{Name: "korrel8r-config", Namespace: tc.MonitoringNamespace}),
 		WithCondition(And(
 			jq.Match(`.data."korrel8r.yaml" | contains("domain: k8s") and contains("domain: metric") and contains("/etc/korrel8r/custom/rhoai-metrics.yaml")`),
-			jq.Match(`.data."rhoai-metrics.yaml" | contains("exported_namespace=\"{{.metadata.namespace}}\"") and contains("exported_pod=\"{{.metadata.name}}\"")`),
+			jq.Match(`.data."rhoai-metrics.yaml" | contains("metric:metric:{namespace=\"{{.metadata.namespace}}\",pod=\"{{.metadata.name}}\"}?namespace={{.metadata.namespace}}")`),
 			jq.Match(`
 				.data."korrel8r.yaml" | contains("/etc/korrel8r/rules/all.yaml") and
 				contains("/etc/korrel8r/custom/rhai-inference-rules.yaml")

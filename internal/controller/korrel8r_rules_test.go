@@ -92,12 +92,25 @@ func TestKorrel8rRHOAIInferenceRulesRenderRepresentativeObjects(t *testing.T) {
 			fixture:  "testdata/korrel8r/httproute-without-backendrefs.json",
 		},
 		{
-			name:     "HTTPRoute reaches its InferencePool backends",
+			name:     "HTTPRoute with a v1alpha2 InferencePool backendRef reaches the v1 InferencePool",
 			ruleName: "HTTPRouteToInferencePool",
 			fixture:  "testdata/korrel8r/httproute.json",
 			want: []string{
 				`k8s:InferencePool.v1.inference.networking.k8s.io:{"namespace":"inference","name":"llama-pool"}`,
 			},
+		},
+		{
+			name:     "HTTPRoute with a v1 InferencePool backendRef reaches the v1 InferencePool",
+			ruleName: "HTTPRouteToInferencePool",
+			fixture:  "testdata/korrel8r/httproute-v1-inferencepool.json",
+			want: []string{
+				`k8s:InferencePool.v1.inference.networking.k8s.io:{"namespace":"inference","name":"llama-pool"}`,
+			},
+		},
+		{
+			name:     "HTTPRoute with an InferencePool backendRef in another group emits no pool query",
+			ruleName: "HTTPRouteToInferencePool",
+			fixture:  "testdata/korrel8r/httproute-unmatched-inferencepool-group.json",
 		},
 		{
 			name:     "InferencePool reaches selected serving pods",
@@ -125,7 +138,7 @@ func TestKorrel8rRHOAIInferenceRulesRenderRepresentativeObjects(t *testing.T) {
 	}
 }
 
-func TestKorrel8rRHOAIMetricsRuleUsesCollectorExportedPodLabels(t *testing.T) {
+func TestKorrel8rRHOAIMetricsRuleUsesCanonicalPodLabels(t *testing.T) {
 	configTemplate, err := resourcesFS.ReadFile(Korrel8rConfigTemplate)
 	if err != nil {
 		t.Fatalf("reading Korrel8r ConfigMap template: %v", err)
@@ -133,15 +146,15 @@ func TestKorrel8rRHOAIMetricsRuleUsesCollectorExportedPodLabels(t *testing.T) {
 
 	var out bytes.Buffer
 	if err := template.Must(template.New("korrel8r-config").Option("missingkey=error").Parse(string(configTemplate))).Execute(&out, map[string]any{
-		"Namespace":              "monitoring",
-		"Korrel8rServiceName":    Korrel8rServiceName,
-		"Metrics":                true,
-		"MetricsStorage":         true,
-		"TempoStorage":           false,
-		"Logs":                   false,
-		"ThanosQuerierEndpoint":  "https://thanos.example.test",
-		"Korrel8rRequestTimeout": "30s",
-		"Korrel8rSessionTimeout": "5m",
+		"Namespace":                  "monitoring",
+		"Korrel8rServiceName":        Korrel8rServiceName,
+		"Metrics":                    true,
+		"MetricsStorage":             true,
+		"TempoStorage":               false,
+		"Logs":                       false,
+		"ThanosQuerierProxyEndpoint": "https://thanos-proxy.example.test:8443",
+		"Korrel8rRequestTimeout":     "30s",
+		"Korrel8rSessionTimeout":     "5m",
 	}); err != nil {
 		t.Fatalf("rendering Korrel8r ConfigMap template: %v", err)
 	}
@@ -161,9 +174,9 @@ func TestKorrel8rRHOAIMetricsRuleUsesCollectorExportedPodLabels(t *testing.T) {
 	got := renderKorrel8rQuery(t, rule.Result.Query, map[string]any{
 		"metadata": map[string]any{"namespace": "inference", "name": "llama-pod"},
 	})
-	const want = `metric:metric:{exported_namespace="inference",exported_pod="llama-pod"}`
+	const want = `metric:metric:{namespace="inference",pod="llama-pod"}?namespace=inference`
 	if got != want {
-		t.Fatalf("RHOAI metrics rule must query the collector's exported workload labels:\nwant: %s\n got: %s", want, got)
+		t.Fatalf("RHOAI metrics rule must query canonical workload labels:\nwant: %s\n got: %s", want, got)
 	}
 }
 
@@ -171,16 +184,16 @@ func TestKorrel8rConfigChecksumChangesWithEffectiveConfiguration(t *testing.T) {
 	t.Parallel()
 
 	data := map[string]any{
-		"Metrics":                true,
-		"MetricsStorage":         true,
-		"Traces":                 true,
-		"TempoStorage":           true,
-		"Logs":                   false,
-		"ThanosQuerierEndpoint":  "http://thanos.example.test:10902",
-		"TempoQueryEndpoint":     "https://tempo.example.test:8080",
-		"LokiQueryEndpoint":      "https://loki.example.test:8080",
-		"Korrel8rRequestTimeout": "30s",
-		"Korrel8rSessionTimeout": "5m",
+		"Metrics":                    true,
+		"MetricsStorage":             true,
+		"Traces":                     true,
+		"TempoStorage":               true,
+		"Logs":                       false,
+		"ThanosQuerierProxyEndpoint": "https://thanos-proxy.example.test:8443",
+		"TempoQueryEndpoint":         "https://tempo.example.test:8080",
+		"LokiQueryEndpoint":          "https://loki.example.test:8080",
+		"Korrel8rRequestTimeout":     "30s",
+		"Korrel8rSessionTimeout":     "5m",
 	}
 	if err := addKorrel8rConfigChecksum(data); err != nil {
 		t.Fatalf("adding Korrel8r config checksum: %v", err)
@@ -190,7 +203,7 @@ func TestKorrel8rConfigChecksumChangesWithEffectiveConfiguration(t *testing.T) {
 		t.Fatalf("expected a non-empty Korrel8r config checksum, got %#v", data["Korrel8rConfigChecksum"])
 	}
 
-	data["ThanosQuerierEndpoint"] = "http://other-thanos.example.test:10902"
+	data["ThanosQuerierProxyEndpoint"] = "https://other-thanos-proxy.example.test:8443"
 	if err := addKorrel8rConfigChecksum(data); err != nil {
 		t.Fatalf("updating Korrel8r config checksum: %v", err)
 	}
@@ -274,20 +287,20 @@ func loadRHOAIKorrel8rRules(t *testing.T) []korrel8rRule {
 	}
 	var out bytes.Buffer
 	if err := rendered.Execute(&out, map[string]any{
-		"Namespace":              "monitoring",
-		"Korrel8rServiceName":    Korrel8rServiceName,
-		"Korrel8rMetricsStore":   true,
-		"Korrel8rTracesStore":    true,
-		"Korrel8rLokiStore":      true,
-		"Metrics":                true,
-		"MetricsStorage":         true,
-		"TempoStorage":           true,
-		"Logs":                   true,
-		"ThanosQuerierEndpoint":  "https://thanos.example.test",
-		"TempoQueryEndpoint":     "https://tempo.example.test",
-		"LokiQueryEndpoint":      "https://loki.example.test",
-		"Korrel8rRequestTimeout": "30s",
-		"Korrel8rSessionTimeout": "5m",
+		"Namespace":                  "monitoring",
+		"Korrel8rServiceName":        Korrel8rServiceName,
+		"Korrel8rMetricsStore":       true,
+		"Korrel8rTracesStore":        true,
+		"Korrel8rLokiStore":          true,
+		"Metrics":                    true,
+		"MetricsStorage":             true,
+		"TempoStorage":               true,
+		"Logs":                       true,
+		"ThanosQuerierProxyEndpoint": "https://thanos-proxy.example.test:8443",
+		"TempoQueryEndpoint":         "https://tempo.example.test",
+		"LokiQueryEndpoint":          "https://loki.example.test",
+		"Korrel8rRequestTimeout":     "30s",
+		"Korrel8rSessionTimeout":     "5m",
 	}); err != nil {
 		t.Fatalf("rendering Korrel8r ConfigMap template: %v", err)
 	}

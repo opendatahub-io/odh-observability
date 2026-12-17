@@ -145,6 +145,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	if gatewayNamespace != "" && !dns1123LabelRe.MatchString(gatewayNamespace) {
 		return nil, fmt.Errorf("invalid GATEWAY_NAMESPACE %q: expected a DNS-1123 namespace name", gatewayNamespace)
 	}
+	// The usage tenancy proxy is rendered by MaaS into the monitoring
+	// namespace beside the LokiStack, so the usage-logs gateway NetworkPolicy
+	// scopes its peer to this namespace (see the template).
 
 	isSNO, err := openshift.IsSingleNodeCluster(ctx, c)
 	if err != nil {
@@ -209,7 +212,9 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		}
 	}
 
-	templateData["ThanosQuerierEndpoint"] = fmt.Sprintf("http://thanos-querier-data-science-thanos-querier.%s.svc.cluster.local:10902", monitoringNamespace)
+	// Korrel8r reads metrics only through the namespace-gated proxy lane, never
+	// the raw Querier, so every metric query is authorized per namespace.
+	templateData["ThanosQuerierProxyEndpoint"] = fmt.Sprintf("https://data-science-thanos-querier-proxy.%s.svc:8443", monitoringNamespace)
 
 	addLokiTemplateData(monitoring, monitoringNamespace, templateData)
 	if err := addUsageLogsData(monitoring, usageLogsLokiStackResourceName, monitoringNamespace, templateData); err != nil {
@@ -330,7 +335,7 @@ func addKorrel8rConfigChecksum(templateData map[string]any) error {
 		"Traces",
 		"TempoStorage",
 		"Logs",
-		"ThanosQuerierEndpoint",
+		"ThanosQuerierProxyEndpoint",
 		"TempoQueryEndpoint",
 		"LokiQueryEndpoint",
 		"Korrel8rRequestTimeout",
@@ -892,8 +897,10 @@ func addImageURLs(templateData map[string]any) error {
 // manifests to override it with the related-image environment contract.
 func getKorrel8rImage() string {
 	// Keep the default aligned with the supported Cluster Observability Operator
-	// image. This build enforces the traversal limits in the Monitoring config.
-	const defaultImage = "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:e3ebab37597e15fc58b989e7f3cf70f5561e96723f4f409333e8b99540386c8a"
+	// image. COO 1.5.6 ships Korrel8r 0.13.8: it enforces the traversal limits
+	// in the Monitoring config and supports the namespaced metric URL and the
+	// "?namespace=" query suffix that the gated Thanos proxy requires (0.13.0+).
+	const defaultImage = "registry.redhat.io/cluster-observability-operator/korrel8r-rhel9@sha256:9fea18845b6c50aae8033b5846cb6fd1d5bd605af9114b4e58822c3562cdbde3"
 	return getEnvOrDefault("RELATED_IMAGE_KORREL8R_IMAGE", defaultImage)
 }
 
