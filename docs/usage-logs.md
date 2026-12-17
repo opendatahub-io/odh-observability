@@ -91,16 +91,17 @@ when set. User capture defaults to false and must be enabled for user-scoped
 queries. Log capture settings are independent of `telemetry.metrics` settings.
 MaaS's read proxy matches `user_id` against the caller's trusted username.
 
-## Identity attributes and Loki indexing
+## Identity and inference attributes in Loki indexing
 
-The collector's `groupbyattrs/maas` processor includes `organization_id` and
-`user_id` alongside `model`, `subscription`, and `response_type`. It moves present
-log attributes to OTLP resource attributes before exporting. Records missing
-either or both IDs continue through the pipeline; grouping does not supply a
-missing identity.
+The collector's `groupbyattrs/maas` processor includes `organization_id`,
+`user_id`, `fairness_id`, `priority_class`, and
+`identity_resolution_outcome` alongside `model`, `subscription`, and
+`response_type`. It moves present log attributes to OTLP resource attributes
+before exporting. Records missing any of these attributes continue through the
+pipeline; grouping does not supply a missing identity or inference value.
 
-The generated local LokiStack indexes both IDs, the tenant, and the usage
-dimensions under
+The generated local LokiStack indexes both IDs, the three inference identity
+dimensions, the tenant, and the usage dimensions under
 `spec.limits.tenants.application.otlp.streamLabels.resourceAttributes`: the
 gateway stamps `tenant_name` as a resource attribute (the MaaS tenant
 reconciler sources it from the reconciled Tenant), and the MaaS API read
@@ -108,6 +109,11 @@ proxy injects a `tenant_name` matcher into every query, so it must be indexed
 for tenant-scoped reads to match any streams. It also
 retains the existing application attributes and the global `service.name`
 attribute, which becomes Loki's `service_name` label.
+
+MaaS emits `request_id` as a record attribute for correlation with EPP traces
+or logs. It is intentionally not promoted to a Loki stream label: indexing a
+per-request identifier would create unbounded stream cardinality. Query it with
+a LogQL parser or `label_format` after selecting the stream.
 
 Both steps are required by the
 [MaaS API Loki read proxy](https://github.com/opendatahub-io/models-as-a-service/pull/1773).
@@ -126,7 +132,8 @@ identity-scoped query. Adding indexed attributes applies to newly ingested logs;
 existing records retain their original indexing. After upgrading the operator,
 wait for the generated resources to reflect the new configuration before sending
 verification traffic. Indexing `user_id` increases the number of Loki streams as
-users grow; account for this when sizing the store.
+users grow, and indexing `fairness_id` adds one stream dimension per AITenant;
+account for both when sizing the store.
 
 ## Forward to an AI Grid hub
 
@@ -158,15 +165,18 @@ whose certificate the collector trusts. The exporter appends `/v1/logs` to the
 configured OTLP base endpoint.
 
 The `attributes` map stamps resource attributes on the remote pipeline only. Use
-it for source-cluster identity; organization and user identity come from each
-MaaS log record. The grouping processor promotes those IDs for both local and
-remote delivery.
+it for source-cluster identity; organization, user, and inference identity come
+from each MaaS log record. The grouping processor promotes those fields for
+both local and remote delivery.
 
-The hub's LokiStack must also index `organization_id` and `user_id` in the
-receiving tenant. Configure that through the hub's owning chart or operator.
+The hub's LokiStack must also index `organization_id`, `user_id`,
+`fairness_id`, `priority_class`, and `identity_resolution_outcome` in the
+receiving tenant if those fields must be stream-label queryable there.
+Configure that through the hub's owning chart or operator.
 This repository's usage-log LokiStack template configures only the local
 `application` tenant; it does not configure a remote hub's `infrastructure`
 tenant. Retain the hub's existing `service.name` and cluster identity indexes.
+Keep `request_id` as a record attribute in the hub as well.
 
 ## Configure reads and verify new traffic
 
@@ -218,8 +228,11 @@ separate application-log forwarding store.
    when verifying user views. Generate this traffic after the indexing change.
 4. Query through the MaaS API as an authorized organization administrator, then
    verify the user view with `only_user=true`. Confirm the organization and user
-   matchers find the new records in the intended local or hub store. The proxy
-   enforces caller identity even if a query supplies different identity matchers.
+   matchers find the new records in the intended local or hub store. Confirm the
+   promoted `fairness_id`, `priority_class`, and
+   `identity_resolution_outcome` labels match the request, and retain
+   `request_id` for EPP correlation. The proxy enforces caller identity even if
+   a query supplies different identity matchers.
 
 If an identity-scoped query returns no records, check source capture and
 subscription attribution, collector resource attributes, the destination's
