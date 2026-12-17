@@ -1,0 +1,114 @@
+# This file is managed by fullsend. Do not edit it directly.
+# Upstream: https://github.com/fullsend-ai/fullsend/blob/main/internal/scaffold/fullsend-repo/.github/workflows/prioritize.yml
+---
+# fullsend-stage: prioritize
+name: Prioritize
+
+on:
+  workflow_dispatch:
+    inputs:
+      event_type:
+        description: Event type that triggered prioritization
+        required: true
+        type: string
+      source_repo:
+        description: Repository the event came from (owner/repo)
+        required: true
+        type: string
+      event_payload:
+        description: JSON-encoded payload of the triggering event
+        required: true
+        type: string
+      project_number:
+        description: GitHub Projects V2 project number for RICE scoring
+        required: false
+        type: string
+
+jobs:
+  validate:
+    name: Validate prioritization inputs
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Validate event and target payload
+        env:
+          EVENT_TYPE: ${{ inputs.event_type }}
+          SOURCE_REPO: ${{ inputs.source_repo }}
+          EVENT_PAYLOAD: ${{ inputs.event_payload }}
+        run: |
+          set -euo pipefail
+
+          case "${EVENT_TYPE}" in
+            issues|schedule|issue_comment|pull_request|pull_request_review)
+              ;;
+            *)
+              echo "::error::Unsupported event_type"
+              exit 1
+              ;;
+          esac
+
+          if [[ ! "${SOURCE_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::source_repo must be in owner/repository form"
+            exit 1
+          fi
+
+          if ! jq -s -e --arg event_type "${EVENT_TYPE}" '
+            def valid_target:
+              type == "object"
+              and (.number | type == "number" and floor == . and . > 0)
+              and (.html_url | type == "string" and length > 0);
+
+            if length != 1 then
+              false
+            else
+              .[0] as $payload
+              | ($payload | type == "object")
+              and (
+                if $event_type == "issues" or $event_type == "schedule" then
+                  ($payload.issue | valid_target)
+                elif $event_type == "issue_comment" then
+                  ($payload.issue | valid_target)
+                  and (($payload.pull_request == null) or ($payload.pull_request | valid_target))
+                elif $event_type == "pull_request" or $event_type == "pull_request_review" then
+                  ($payload.pull_request | valid_target)
+                else
+                  false
+                end
+              )
+            end
+          ' <<<"${EVENT_PAYLOAD}" >/dev/null; then
+            echo "::error::event_payload is not a supported event payload"
+            exit 1
+          fi
+
+  prioritize:
+    needs: validate
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+      issues: write
+    concurrency:
+      group: fullsend-prioritize-${{ inputs.source_repo }}-${{ fromJSON(inputs.event_payload).issue.number || fromJSON(inputs.event_payload).pull_request.number }}
+      cancel-in-progress: true
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-prioritize.yml@e52203228ec2d34aa58ca3b2a60727a29f74e981  # v0.59.0
+    with:
+      event_type: ${{ inputs.event_type }}
+      source_repo: ${{ inputs.source_repo }}
+      event_payload: ${{ inputs.event_payload }}
+      mint_url: ${{ vars.FULLSEND_MINT_URL }}
+      gcp_region: ${{ vars.FULLSEND_GCP_REGION }}
+      project_number: ${{ inputs.project_number || vars.FULLSEND_PROJECT_NUMBER }}
+      runner_image: ubuntu-24.04
+    secrets:
+      FULLSEND_GCP_WIF_PROVIDER: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+      FULLSEND_GCP_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+      FULLSEND_OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
+      FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
+      OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
+      OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+      FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
+      FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
+      FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
+      FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}
+      FULLSEND_GITHUB_RUNNER_SECRETS: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
