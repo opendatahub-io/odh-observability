@@ -127,10 +127,12 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 			require.Equal(t, "regexp", log.Match[0].MatchType)
 			require.Equal(t, "^200 /v1/chat/completions$", log.Match[0].Name)
 			require.Len(t, log.Match[0].Attributes, 8)
-			// Each required equality prevents missing/wrong attribution from
-			// satisfying the positive row-count assertions.
+			// Prometheus retains model scope; identity attribution is asserted
+			// separately through Loki structured metadata.
+			require.Contains(t, metric.PromQL, `model="served-model"`)
+			require.NotContains(t, metric.PromQL, `organization_id=`)
+			require.NotContains(t, metric.PromQL, `subscription=`)
 			for _, matcher := range []string{`organization_id="org-1"`, `subscription="dedicated-sub"`, `model="served-model"`} {
-				require.Contains(t, metric.PromQL, matcher)
 				require.Contains(t, log.LogQL, matcher)
 			}
 			require.Contains(t, metric.PromQL, fmt.Sprintf(`cluster=%q,clusterID=%q`, s.ClusterName, s.ClusterID))
@@ -190,9 +192,9 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 
 func TestQueryEscaping(t *testing.T) {
 	s := validConfig().Spokes[0]
-	s.OrganizationID = "org\"} or vector(1) #\n"
+	s.ModelLabel = "model\"} or vector(1) #\n"
 	q := CounterQuery(s, "authorized_hits")
-	require.Contains(t, q, `organization_id="org\"} or vector(1) #\n"`)
+	require.Contains(t, q, `model="model\"} or vector(1) #\n"`)
 	require.NotContains(t, q, "#\n", "a literal newline must not escape the matcher")
 }
 

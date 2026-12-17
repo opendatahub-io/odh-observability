@@ -38,10 +38,12 @@ func CollectionQuery(s Spoke) string {
 		strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID))
 }
 
+// CounterQuery selects model-level Prometheus usage. Identity fields are not
+// Prometheus labels; organization and subscription attribution remains in Loki.
 func CounterQuery(s Spoke, metricNameRE string) string {
-	return fmt.Sprintf(`sum({__name__=~%s,cluster=%s,clusterID=%s,organization_id=%s,subscription=%s,model=%s,ai_grid_collection_path="rhai-collector"})`,
+	return fmt.Sprintf(`sum({__name__=~%s,cluster=%s,clusterID=%s,model=%s,ai_grid_collection_path="rhai-collector"})`,
 		strconv.Quote(metricNameRE), strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID),
-		strconv.Quote(s.OrganizationID), strconv.Quote(s.Subscription), strconv.Quote(s.ModelLabel))
+		strconv.Quote(s.ModelLabel))
 }
 
 // LogQuery selects the run's fresh subscription. Usage fields are Loki structured

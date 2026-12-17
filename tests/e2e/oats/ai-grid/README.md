@@ -1,9 +1,10 @@
 # AI Grid metrics and usage logs (RHAI-13673)
 
 `TestAIGridObservability` sends controlled inference traffic through two spoke
-MaaS gateways and checks organization-attributed metrics in ACM Thanos and usage
-logs in hub Loki through OATS. The tenant label is `organization_id`, with the
-value configured as the test subscription's `spec.organization.id`.
+MaaS gateways and checks model-scoped metrics in ACM Thanos and
+organization/subscription-attributed usage logs in hub Loki through OATS.
+Prometheus no longer carries the identity labels; the test subscription's
+`spec.organization.id` is asserted only in Loki.
 
 - [Expected environment and permissions](#expected-test-environment)
 - [Opt in and run locally or in a container](#opt-in-and-run)
@@ -48,7 +49,7 @@ Both spokes require:
   `model` alias. A non-streaming request must return choices and positive prompt
   and completion usage, with total usage equal to their sum. Each request asks
   for at most 16 completion tokens. The URL is used without adding a query string.
-- MaaS organization capture enabled for metrics and logs. Usage-log forwarding
+- MaaS organization capture enabled for logs. Usage-log forwarding
   must reach hub Loki with `cluster_name`, `cluster_id`, `organization_id`,
   `subscription`, `model`, `response_type`, and token fields `tokens_total`,
   `tokens_prompt`, `tokens_completion`. The token fields are structured metadata;
