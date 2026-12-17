@@ -43,7 +43,7 @@ vet: ## Run go vet against code.
 
 # Cluster-free DCGM fixture guards that share the e2e package: run them in CI
 # even though the live e2e suite itself needs an OpenShift cluster.
-E2E_DCGM_FIXTURE_GUARD := ^TestDCGM.*Exposition$$
+E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseFixtureName)$$
 
 .PHONY: test
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
