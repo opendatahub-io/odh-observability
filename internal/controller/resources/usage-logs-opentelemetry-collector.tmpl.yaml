@@ -188,6 +188,9 @@ spec:
           - model
           - subscription
           - response_type
+          - fairness_id
+          - priority_class
+          - identity_resolution_outcome
           - organization_id
           - user_id
 

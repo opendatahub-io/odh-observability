@@ -1892,6 +1892,7 @@ func TestUsageLogsLokiStackIndexesMaaSIdentity(t *testing.T) {
 			path: []string{"spec", "limits", "tenants", "application", "otlp", "streamLabels", "resourceAttributes"},
 			want: []string{
 				"kubernetes_namespace_name", "model", "subscription", "response_type",
+				"fairness_id", "priority_class", "identity_resolution_outcome",
 				"gateway_namespace_name", "gateway_deployment_name", "upstream_namespace_name", "upstream_deployment_name",
 				"organization_id", "user_id", "tenant_name",
 			},

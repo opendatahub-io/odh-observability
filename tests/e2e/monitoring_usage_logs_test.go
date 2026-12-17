@@ -480,7 +480,7 @@ func (tc *MonitoringTestCtx) ValidateUsageLogsCollectorConfiguration(t *testing.
 			jq.Match(`.spec.config.processors.k8sattributes != null`),
 			jq.Match(`.spec.config.processors.k8sattributes.auth_type == "serviceAccount"`),
 			jq.Match(`.spec.config.processors."groupbyattrs/maas" != null`),
-			jq.Match(`.spec.config.processors."groupbyattrs/maas".keys | contains(["organization_id", "user_id"])`),
+			jq.Match(`.spec.config.processors."groupbyattrs/maas".keys | contains(["fairness_id", "priority_class", "identity_resolution_outcome", "organization_id", "user_id"])`),
 			jq.Match(`.spec.config.processors.batch != null`),
 
 			// log_type is pinned to the Loki application tenant. It must NOT be copied
@@ -822,11 +822,14 @@ func (tc *MonitoringTestCtx) ValidateUsageLogsLokiStackConfiguration(t *testing.
 			Namespace: tc.MonitoringNamespace,
 		}),
 		WithCondition(And(
-			jq.Match(`.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes | length == 11`),
+			jq.Match(`.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes | length == 14`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "kubernetes_namespace_name")] | length == 1`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "model")] | length == 1`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "subscription")] | length == 1`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "response_type")] | length == 1`),
+			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "fairness_id")] | length == 1`),
+			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "priority_class")] | length == 1`),
+			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "identity_resolution_outcome")] | length == 1`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "gateway_namespace_name")] | length == 1`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "gateway_deployment_name")] | length == 1`),
 			jq.Match(`[.spec.limits.tenants.application.otlp.streamLabels.resourceAttributes[] | select(.name == "upstream_namespace_name")] | length == 1`),
