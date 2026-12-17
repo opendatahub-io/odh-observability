@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,14 +57,10 @@ import (
 //     authorized, trusted spans can match. Queries that are not a single
 //     span-set filter — or that contain disjunctions or parentheses, whose
 //     precedence could detach the scope — are rejected before forwarding.
-//   - Ingest trust is proven, not assumed: the collector's traces pipeline
-//     strips every client-supplied spelling of the identity attributes and
-//     then stamps resource.odh_collector_attributed=true after connection-
-//     based enrichment. The proxy only serves spans (search results) and
-//     batches (get-by-ID) that carry BOTH an allowed namespace and that
-//     marker, so pre-sanitizer traces with workload-supplied labels are
-//     invisible to project users (fail closed) without any timestamp
-//     heuristics.
+//   - Project reads default to disabled. An operator must independently
+//     verify a clean upstream written exclusively by the trusted collector.
+//     The collector marker checks attribution inside that boundary; it does
+//     not prove which ingestion path wrote an existing span.
 //   - Trace-by-ID responses are filtered: ResourceSpans from namespaces the
 //     caller may not access are removed; parent and link references to
 //     spans the caller cannot see are stripped; if nothing remains, the
@@ -81,12 +78,7 @@ import (
 
 const (
 	tempoProxyNamespaceAttribute = "resource.k8s.namespace.name"
-	// tempoProxyTrustAttribute is the collector-stamped provenance marker.
-	// The sanitizer deletes every client-supplied spelling of it, and the
-	// collector sets it (only) after connection-based namespace attribution,
-	// so its presence proves the namespace label came from the collector, not
-	// the pusher. Traces stored before the sanitizer shipped lack it and are
-	// invisible to restricted callers.
+	// The marker is an additional check within a verified ingestion boundary.
 	tempoProxyTrustAttribute = "odh_collector_attributed"
 	// The TraceQL spelling of the trust matcher.
 	tempoProxyTrustMatcher = "resource.odh_collector_attributed = true"
@@ -104,6 +96,8 @@ const (
 	tempoStage1Verb = "get"
 	// maxTempoProxyResponseBytes bounds a single proxied response.
 	maxTempoProxyResponseBytes = 8 << 20
+	// Internal status: a locally capped response is not an upstream HTTP error.
+	tempoProxyResponseOverLimit = -1
 	// tempoProxyAuthzTTL bounds how long a caller's namespace set is cached.
 	// Short on purpose: role revocation should take effect quickly.
 	tempoProxyAuthzTTL = 30 * time.Second
@@ -140,14 +134,15 @@ type tempoProxyAuthzCache struct {
 }
 
 type tempoProxy struct {
-	upstream        *url.URL
-	authzClient     tempoAuthzClient
-	tenant          string
-	saTokenFile     string
-	cache           *tempoProxyAuthzCache
-	upstreamClient  *http.Client
-	maxResponseSize int64
-	accessLog       logr.Logger
+	upstream               *url.URL
+	authzClient            tempoAuthzClient
+	tenant                 string
+	saTokenFile            string
+	cache                  *tempoProxyAuthzCache
+	upstreamClient         *http.Client
+	maxResponseSize        int64
+	accessLog              logr.Logger
+	verifiedProjectStorage bool
 	// upstreamSlots bounds concurrent upstream requests: each one buffers
 	// up to maxResponseSize bytes, so an unbounded fan-out is an unbounded
 	// memory commitment.
@@ -165,6 +160,7 @@ func runTempoQueryProxy(argv []string) error {
 	tlsCert := fs.String("tls-cert", "", "TLS serving certificate; empty listens over plain HTTP (tests only)")
 	tlsKey := fs.String("tls-key", "", "TLS serving key")
 	upstreamCA := fs.String("upstream-ca", "", "CA bundle file used to verify the upstream gateway certificate")
+	verifiedProjectStorage := fs.Bool("verified-project-storage", false, "enable project reads only against clean storage exclusively written by the trusted collector")
 	if err := fs.Parse(argv); err != nil {
 		return err
 	}
@@ -184,15 +180,16 @@ func runTempoQueryProxy(argv []string) error {
 	}
 
 	p := &tempoProxy{
-		upstream:        upstreamURL,
-		authzClient:     &tempoAuthzKube{baseCfg: kubeCfg},
-		tenant:          *tenant,
-		saTokenFile:     *saTokenFile,
-		cache:           &tempoProxyAuthzCache{entries: map[string]tempoProxyAuthzCacheEntry{}, ttl: tempoProxyAuthzTTL},
-		upstreamClient:  &http.Client{Timeout: 25 * time.Second},
-		maxResponseSize: maxTempoProxyResponseBytes,
-		accessLog:       ctrl.Log.WithName("tempo-query-proxy-access"),
-		upstreamSlots:   make(chan struct{}, 4),
+		upstream:               upstreamURL,
+		authzClient:            &tempoAuthzKube{baseCfg: kubeCfg},
+		tenant:                 *tenant,
+		saTokenFile:            *saTokenFile,
+		cache:                  &tempoProxyAuthzCache{entries: map[string]tempoProxyAuthzCacheEntry{}, ttl: tempoProxyAuthzTTL},
+		upstreamClient:         &http.Client{Timeout: 25 * time.Second},
+		maxResponseSize:        maxTempoProxyResponseBytes,
+		accessLog:              ctrl.Log.WithName("tempo-query-proxy-access"),
+		upstreamSlots:          make(chan struct{}, 4),
+		verifiedProjectStorage: *verifiedProjectStorage,
 	}
 	if *upstreamCA != "" {
 		pool := x509.NewCertPool()
@@ -310,15 +307,27 @@ func (p *tempoProxy) serve(w http.ResponseWriter, r *http.Request) {
 		// (/api/v2/search) is deliberately not proxied: it is not required
 		// by the supported clients and its response shape would need its own
 		// isolation review.
-		p.serveSearch(w, r, authz)
+		if p.projectReadsAvailable(w, authz) {
+			p.serveSearch(w, r, authz)
+		}
 	case isTrace:
-		p.serveTrace(w, r, authz)
+		if p.projectReadsAvailable(w, authz) {
+			p.serveTrace(w, r, authz)
+		}
 	default:
 		// Fail closed: the exposed surface is deliberately minimal. In
 		// particular tag/label value discovery is not exposed because it
 		// would reveal foreign service and namespace names.
 		http.Error(w, "not found", http.StatusNotFound)
 	}
+}
+
+func (p *tempoProxy) projectReadsAvailable(w http.ResponseWriter, authz tempoProxyAuthzResult) bool {
+	if authz.allowAll || p.verifiedProjectStorage {
+		return true
+	}
+	http.Error(w, "project trace access is not enabled", http.StatusServiceUnavailable)
+	return false
 }
 
 func matchesAnyRegex(s string, patterns []*regexp.Regexp) bool {
@@ -644,6 +653,9 @@ func (p *tempoProxy) serveSearch(w http.ResponseWriter, r *http.Request, authz t
 	if status != http.StatusOK {
 		// Upstream error bodies may embed tenant and stage internals; never
 		// forward them to a restricted caller.
+		if status == tempoProxyResponseOverLimit {
+			status = http.StatusBadGateway
+		}
 		p.writeResponse(w, status, nil)
 		return
 	}
@@ -659,10 +671,8 @@ func (p *tempoProxy) serveSearch(w http.ResponseWriter, r *http.Request, authz t
 // filterSearchResponse rebuilds a Tempo search response for a restricted
 // caller on a strict allowlist. Each span in spanSet/spanSets must carry both
 // an allowed resource.k8s.namespace.name attribute AND the collector-stamped
-// odh_collector_attributed marker (the gateway's query RBAC selects them),
-// which together prove the span's namespace came from the collector's own
-// view of the sender — pre-sanitizer traces and unattributed spans are
-// invisible to project users (fail closed). Traces left without any allowed
+// odh_collector_attributed marker in a verified ingestion boundary. Missing
+// or ambiguous resource identity fails closed. Traces left without any allowed
 // span are dropped entirely. Only known keys survive: traceID, the filtered
 // span sets, and recomputed timing. Upstream metrics and unknown top-level or
 // trace-level fields — including rootServiceName, rootTraceName and
@@ -847,8 +857,8 @@ func filterOneSearchSpanSet(setRaw json.RawMessage, allowedSet map[string]bool) 
 	}
 	kept := make([]json.RawMessage, 0, len(spans))
 	for _, span := range spans {
-		if searchSpanAllowed(span, allowedSet) {
-			kept = append(kept, span)
+		if projected := projectSearchSpan(span, allowedSet); projected != nil {
+			kept = append(kept, projected)
 		}
 	}
 	if len(kept) == 0 {
@@ -865,47 +875,66 @@ func filterOneSearchSpanSet(setRaw json.RawMessage, allowedSet map[string]bool) 
 	return mustMarshal(out), true, true
 }
 
-// searchSpanAllowed reports whether a search-result span carries BOTH an
-// allowed resource.k8s.namespace.name attribute AND the collector-stamped
-// odh_collector_attributed marker. A missing or false marker means the
-// namespace label is not proven to come from the collector: fail closed.
-func searchSpanAllowed(span json.RawMessage, allowedSet map[string]bool) bool {
-	var s struct {
-		Attributes []struct {
-			Key   string `json:"key"`
-			Value struct {
-				StringValue string `json:"stringValue,omitempty"`
-				BoolValue   *bool  `json:"boolValue,omitempty"`
-			} `json:"value"`
-		} `json:"attributes"`
-	}
-	if err := json.Unmarshal(span, &s); err != nil {
-		return false
-	}
-	nsAllowed := false
-	trusted := false
-	for _, attr := range s.Attributes {
-		switch attr.Key {
-		case "k8s.namespace.name":
-			nsAllowed = allowedSet[attr.Value.StringValue]
-		case tempoProxyTrustAttribute:
-			trusted = (attr.Value.BoolValue != nil && *attr.Value.BoolValue) ||
-				attr.Value.StringValue == "true"
-		}
-	}
-	return nsAllowed && trusted
+type tempoIdentityAttribute struct {
+	Key   string                     `json:"key"`
+	Value map[string]json.RawMessage `json:"value"`
 }
 
-// scopedSearchQuery rebuilds the caller's span-set filter with the namespace
-// and trust matchers INSIDE ONE span set: every condition then applies to the
-// same span, so a matching span is always an authorized, trusted span. The
-// caller's conditions are extracted individually (string- and depth-aware,
-// commas split at the top level) and re-joined with && — this Tempo version's
-// parser rejects comma-separated conditions inside one span set. Only a
-// single, bare span-set filter can be scoped this way; anything containing
-// disjunctions, parentheses, aggregates or trailing structure is rejected
-// with ok == false and never forwarded: appending a matcher to raw caller
-// input could let precedence detach the scope.
+func allowedTempoIdentity(attrs []tempoIdentityAttribute, prefix string, allowed map[string]bool) (string, bool) {
+	var namespace string
+	var namespaceSeen, markerSeen, attributed bool
+	for _, attr := range attrs {
+		// Tempo's /api/search strips attribute scope during serialization.
+		// The Monolithic ingest pipeline reserves these keys at every possible
+		// source scope; get-by-ID instead reads the structured resource only.
+		key := strings.TrimPrefix(attr.Key, prefix)
+		switch key {
+		case "k8s.namespace.name":
+			if namespaceSeen || len(attr.Value) != 1 || json.Unmarshal(attr.Value["stringValue"], &namespace) != nil {
+				return "", false
+			}
+			namespaceSeen = true
+		case tempoProxyTrustAttribute:
+			if markerSeen || len(attr.Value) != 1 || json.Unmarshal(attr.Value["boolValue"], &attributed) != nil {
+				return "", false
+			}
+			markerSeen = true
+		}
+	}
+	return namespace, namespaceSeen && allowed[namespace] && markerSeen && attributed
+}
+
+func projectSearchSpan(span json.RawMessage, allowed map[string]bool) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(span, &fields) != nil {
+		return nil
+	}
+	var attrs []tempoIdentityAttribute
+	if json.Unmarshal(fields["attributes"], &attrs) != nil {
+		return nil
+	}
+	// Tempo 2.10 serializes AllAttributes from each matched span, using the
+	// bare attribute name. The verified ingest boundary must reserve these
+	// keys so only trusted resources can supply them in a flattened result.
+	namespace, ok := allowedTempoIdentity(attrs, "resource.", allowed)
+	if !ok {
+		return nil
+	}
+	out := map[string]json.RawMessage{
+		"attributes": mustMarshal([]tempoIdentityAttribute{{
+			Key: "k8s.namespace.name", Value: map[string]json.RawMessage{"stringValue": mustMarshal(namespace)},
+		}}),
+	}
+	for _, key := range []string{"spanID", "startTimeUnixNano", "durationNanos"} {
+		if value, found := fields[key]; found {
+			out[key] = value
+		}
+	}
+	return mustMarshal(out)
+}
+
+// scopedSearchQuery combines only a supported span-local predicate with the
+// namespace and attribution matchers inside one spanset.
 func scopedSearchQuery(callerQuery string, namespaces []string) (string, bool) {
 	if strings.TrimSpace(callerQuery) == "" {
 		callerQuery = "{}"
@@ -933,74 +962,20 @@ func quotedNamespaces(namespaces []string) []string {
 	return quoted
 }
 
-// extractSpansetConditions returns the top-level conditions of a single
-// TraceQL span-set filter ("{ a = 1, b = 2 }" → ["a = 1", "b = 2"]), or
-// ok == false for anything that cannot be scoped by conjoining matchers
-// inside the same span set. The scan is string- and escape-aware. Rejected
-// outright: parentheses (a span-set filter never needs them, and grouping
-// could rebind the appended matchers), '|', and any '|' character outside a
-// string (disjunction would let a branch match without the scope; regex
-// values live inside strings), nested braces, trailing structure after the
-// span set (operators, scopes, aggregates), and truncated or unterminated
-// input. Rejoined with && by the caller, the conditions keep their original
-// meaning: conditions within one span set are conjunctive.
+// Accept the dashboard's empty spanset and a single resource-local equality.
+// Trace-wide intrinsics and expressions are not safe to evaluate on this path.
+var tempoProjectSearchFilter = regexp.MustCompile(`^\{\s*(resource\.(?:service\.name|k8s\.namespace\.name))\s*=\s*("[A-Za-z0-9_.:/ -]+")\s*\}$`)
+
 func extractSpansetConditions(traceQL string) ([]string, bool) {
 	q := strings.TrimSpace(traceQL)
-	if q == "" || q[0] != '{' {
+	if strings.HasPrefix(q, "{") && strings.HasSuffix(q, "}") && strings.TrimSpace(q[1:len(q)-1]) == "" {
+		return nil, true
+	}
+	match := tempoProjectSearchFilter.FindStringSubmatch(q)
+	if match == nil {
 		return nil, false
 	}
-	if !strings.HasSuffix(q, "}") {
-		return nil, false
-	}
-	inner := q[1 : len(q)-1]
-	var conditions []string
-	start := 0
-	depth := 0
-	inString := false
-	escaped := false
-	flush := func(end int) {
-		if part := strings.TrimSpace(inner[start:end]); part != "" {
-			conditions = append(conditions, part)
-		}
-		start = end + 1
-	}
-	for i, r := range inner {
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			switch r {
-			case '\\':
-				escaped = true
-			case '"':
-				inString = false
-			}
-			continue
-		}
-		switch r {
-		case '"':
-			inString = true
-		case '(', ')', '|':
-			return nil, false
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth < 0 {
-				return nil, false
-			}
-		case ',':
-			if depth == 0 {
-				flush(i)
-			}
-		}
-	}
-	if inString || escaped || depth != 0 {
-		return nil, false
-	}
-	flush(len(inner))
-	return conditions, true
+	return []string{match[1] + " = " + match[2]}, true
 }
 
 // serveTrace forwards a get-by-ID request and filters the returned trace to
@@ -1023,7 +998,7 @@ func (p *tempoProxy) serveTrace(w http.ResponseWriter, r *http.Request, authz te
 			}
 			return http.StatusOK, filtered
 		}
-		if status == http.StatusNotFound {
+		if status == http.StatusNotFound || status == tempoProxyResponseOverLimit || status == http.StatusRequestEntityTooLarge {
 			return http.StatusNotFound, tempoProxyTraceNotFoundBody
 		}
 		return http.StatusBadGateway, []byte("upstream unavailable\n")
@@ -1037,9 +1012,8 @@ var tempoProxyTraceNotFoundBody = []byte("trace not found\n")
 // filterTraceJSON rebuilds a get-by-ID response for a restricted caller.
 // A ResourceSpans block survives only when its resource carries BOTH an
 // allowed resource.k8s.namespace.name AND the collector-stamped
-// odh_collector_attributed marker (proven provenance); anything else —
-// foreign namespaces, missing attributes, pre-sanitizer data — is removed
-// (fail closed). Span-level references to spans the caller cannot see are
+// odh_collector_attributed marker. The read gate separately requires verified
+// storage. Span-level references to spans the caller cannot see are
 // stripped: parentSpanId and links entries pointing outside the visible set
 // would reveal the existence and identity of hidden spans. Only the
 // ResourceSpans array ("batches" or "resourceSpans" in Tempo's OTLP JSON
@@ -1113,8 +1087,7 @@ func filterTraceJSON(body []byte, allowed []string) ([]byte, bool) {
 // of a foreign namespace inside the same (mixed) trace: the reference itself
 // would leak the existence — and the ID — of a hidden span, so it is dropped
 // unless the referenced span is also visible in the filtered response. IDs
-// are compared in the upstream's own encoding (both fields come from the
-// same response). Batches without any edit round-trip verbatim.
+// are normalized across Tempo's hex and base64 wire forms.
 func stripHiddenSpanReferences(batches []json.RawMessage) []json.RawMessage {
 	type spanRef struct {
 		batch int
@@ -1160,11 +1133,10 @@ func stripHiddenSpanReferences(batches []json.RawMessage) []json.RawMessage {
 		}
 	}
 
-	visible := map[string]bool{}
+	visible := map[tempoSpanKey]bool{}
 	for _, s := range flat {
-		var idStr string
-		if raw, ok := s.span["spanID"]; ok && json.Unmarshal(raw, &idStr) == nil {
-			visible[idStr] = true
+		if id := tempoSpanIdentity(s.span); id.trace != "" && id.span != "" {
+			visible[id] = true
 		}
 	}
 
@@ -1197,42 +1169,64 @@ func stripHiddenSpanReferences(batches []json.RawMessage) []json.RawMessage {
 
 // stripHiddenRefsInSpan drops the parentSpanId and invisible links of one
 // span, reporting whether anything changed.
-func stripHiddenRefsInSpan(span map[string]json.RawMessage, visible map[string]bool) bool {
+func stripHiddenRefsInSpan(span map[string]json.RawMessage, visible map[tempoSpanKey]bool) bool {
 	changed := false
-	if parent, ok := span["parentSpanId"]; ok {
-		var parentStr string
-		if err := json.Unmarshal(parent, &parentStr); err == nil && !visible[parentStr] {
+	if span["parentSpanId"] != nil || span["parentSpanID"] != nil {
+		parent := tempoSpanKey{tempoSpanIdentity(span).trace, tempoWireID(span, "parentSpanId", "parentSpanID", 8)}
+		if !visible[parent] {
 			delete(span, "parentSpanId")
+			delete(span, "parentSpanID")
 			changed = true
 		}
 	}
 	if links, ok := span["links"]; ok {
 		var linkList []map[string]json.RawMessage
-		if err := json.Unmarshal(links, &linkList); err == nil && len(linkList) > 0 {
-			keptLinks := make([]map[string]json.RawMessage, 0, len(linkList))
-			for _, link := range linkList {
-				var linkID string
-				raw, hasID := link["spanId"]
-				if !hasID {
-					keptLinks = append(keptLinks, link)
-					continue
-				}
-				if err := json.Unmarshal(raw, &linkID); err != nil || !visible[linkID] {
-					continue
-				}
-				keptLinks = append(keptLinks, link)
+		if json.Unmarshal(links, &linkList) != nil {
+			delete(span, "links")
+			return true
+		}
+		kept := linkList[:0]
+		for _, link := range linkList {
+			if visible[tempoSpanIdentity(link)] {
+				kept = append(kept, link)
 			}
-			if len(keptLinks) != len(linkList) {
-				changed = true
-				if len(keptLinks) == 0 {
-					delete(span, "links")
-				} else {
-					span["links"] = mustMarshal(keptLinks)
-				}
+		}
+		if len(kept) != len(linkList) {
+			changed = true
+			if len(kept) == 0 {
+				delete(span, "links")
+			} else {
+				span["links"] = mustMarshal(kept)
 			}
 		}
 	}
 	return changed
+}
+
+type tempoSpanKey struct{ trace, span string }
+
+func tempoSpanIdentity(fields map[string]json.RawMessage) tempoSpanKey {
+	return tempoSpanKey{tempoWireID(fields, "traceId", "traceID", 16), tempoWireID(fields, "spanId", "spanID", 8)}
+}
+
+func tempoWireID(fields map[string]json.RawMessage, primary, alternate string, size int) string {
+	raw := fields[primary]
+	if raw == nil {
+		raw = fields[alternate]
+	} else if fields[alternate] != nil {
+		return ""
+	}
+	var id string
+	if json.Unmarshal(raw, &id) != nil {
+		return ""
+	}
+	if decoded, err := hex.DecodeString(id); err == nil && len(decoded) == size {
+		return hex.EncodeToString(decoded)
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(id); err == nil && len(decoded) == size {
+		return hex.EncodeToString(decoded)
+	}
+	return ""
 }
 
 // resourceSpanAllowed reports whether one ResourceSpans block carries BOTH
@@ -1244,30 +1238,14 @@ func stripHiddenRefsInSpan(span map[string]json.RawMessage, visible map[string]b
 func resourceSpanAllowed(rs json.RawMessage, allowedSet map[string]bool) bool {
 	var block struct {
 		Resource *struct {
-			Attributes []struct {
-				Key   string `json:"key"`
-				Value struct {
-					StringValue string `json:"stringValue,omitempty"`
-					BoolValue   *bool  `json:"boolValue,omitempty"`
-				} `json:"value"`
-			} `json:"attributes"`
+			Attributes []tempoIdentityAttribute `json:"attributes"`
 		} `json:"resource"`
 	}
 	if err := json.Unmarshal(rs, &block); err != nil || block.Resource == nil {
 		return false
 	}
-	nsAllowed := false
-	trusted := false
-	for _, attr := range block.Resource.Attributes {
-		switch attr.Key {
-		case "k8s.namespace.name":
-			nsAllowed = allowedSet[attr.Value.StringValue]
-		case tempoProxyTrustAttribute:
-			trusted = (attr.Value.BoolValue != nil && *attr.Value.BoolValue) ||
-				attr.Value.StringValue == "true"
-		}
-	}
-	return nsAllowed && trusted
+	_, ok := allowedTempoIdentity(block.Resource.Attributes, "", allowedSet)
+	return ok
 }
 
 func mustMarshal(v any) json.RawMessage {
@@ -1287,6 +1265,9 @@ func (p *tempoProxy) forward(w http.ResponseWriter, r *http.Request, transform u
 	body, status := p.fetchBody(r)
 	if transform != nil {
 		status, body = transform(status, body)
+	}
+	if status == tempoProxyResponseOverLimit {
+		status = http.StatusBadGateway
 	}
 	p.writeResponse(w, status, body)
 }
@@ -1340,7 +1321,7 @@ func (p *tempoProxy) fetchBody(r *http.Request) ([]byte, int) {
 	if int64(len(body)) > p.maxResponseSize {
 		// LimitReader truncates silently; detect it so an oversized response
 		// is an explicit error instead of invalid JSON downstream.
-		return []byte("upstream response too large\n"), http.StatusBadGateway
+		return []byte("upstream response too large\n"), tempoProxyResponseOverLimit
 	}
 	return body, resp.StatusCode
 }

@@ -3,9 +3,11 @@ package e2e_test
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
@@ -24,19 +27,136 @@ import (
 	. "github.com/onsi/gomega" //nolint:revive // dot import is idiomatic for gomega matchers
 )
 
-// spanIDForms returns the grep patterns for a hex span ID in both wire
-// representations Tempo uses: search responses carry plain hex, get-by-ID
-// OTLP JSON encodes IDs as base64. Both are embedded in the probe so leak
-// assertions cannot false-pass on a representation mismatch.
-func spanIDForms(hexID string) (string, string) {
-	b, err := hex.DecodeString(hexID)
-	if err != nil || len(b) != 8 {
-		panic("invalid span ID fixture: " + err.Error())
+func normalizeProbeID(value string, size int) string {
+	if decoded, err := hex.DecodeString(value); err == nil && len(decoded) == size {
+		return hex.EncodeToString(decoded)
 	}
-	return hexID, base64.StdEncoding.EncodeToString(b)
+	if decoded, err := base64.StdEncoding.DecodeString(value); err == nil && len(decoded) == size {
+		return hex.EncodeToString(decoded)
+	}
+	return ""
+}
+
+type probeTraceSpan struct{ namespace, parent string }
+
+type probeTraceAttribute struct {
+	Key   string `json:"key"`
+	Value struct {
+		StringValue string `json:"stringValue"`
+		BoolValue   bool   `json:"boolValue"`
+	} `json:"value"`
+}
+
+func probeTraceBody(t *testing.T, logs, name string, out any) {
+	t.Helper()
+	for line := range strings.SplitSeq(logs, "\n") {
+		encoded, ok := strings.CutPrefix(line, "MIXED "+name+" ")
+		if !ok {
+			continue
+		}
+		body, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatalf("decode %s response: %v", name, err)
+		}
+		if err := json.Unmarshal(body, out); err != nil {
+			t.Fatalf("parse %s response: %v", name, err)
+		}
+		return
+	}
+	t.Fatalf("missing %s response in probe output", name)
+}
+
+func assertTempoProbeTrace(t *testing.T, logs, name, traceID string, want map[string]probeTraceSpan) {
+	t.Helper()
+	type batch struct {
+		Resource struct{ Attributes []probeTraceAttribute } `json:"resource"`
+		Scopes   []struct {
+			Spans []struct {
+				TraceID string `json:"traceId"`
+				SpanID  string `json:"spanId"`
+				Parent  string `json:"parentSpanId"`
+			} `json:"spans"`
+		} `json:"scopeSpans"`
+	}
+	var doc struct {
+		Batches       []batch `json:"batches"`
+		ResourceSpans []batch `json:"resourceSpans"`
+	}
+	probeTraceBody(t, logs, name, &doc)
+	got := map[string]probeTraceSpan{}
+	for _, block := range append(doc.Batches, doc.ResourceSpans...) {
+		var namespace string
+		var marked bool
+		for _, attr := range block.Resource.Attributes {
+			switch attr.Key {
+			case "k8s.namespace.name":
+				namespace = attr.Value.StringValue
+			case "odh_collector_attributed":
+				marked = attr.Value.BoolValue
+			}
+		}
+		for _, scope := range block.Scopes {
+			for _, span := range scope.Spans {
+				id := normalizeProbeID(span.SpanID, 8)
+				parent := normalizeProbeID(span.Parent, 8)
+				if !marked || id == "" || normalizeProbeID(span.TraceID, 16) != traceID || (span.Parent != "" && parent == "") {
+					t.Fatalf("%s: invalid identity or missing attribution on span %q", name, span.SpanID)
+				}
+				if _, duplicate := got[id]; duplicate {
+					t.Fatalf("%s: duplicate span %s", name, id)
+				}
+				got[id] = probeTraceSpan{namespace: namespace, parent: parent}
+			}
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("%s: spans = %v, want %v", name, got, want)
+	}
+}
+
+func assertTempoProbeSearch(t *testing.T, logs, name, traceID, spanID, namespace string) {
+	t.Helper()
+	type spanSet struct {
+		Spans []struct {
+			ID         string                `json:"spanID"`
+			Attributes []probeTraceAttribute `json:"attributes"`
+		} `json:"spans"`
+	}
+	var doc struct {
+		Traces []struct {
+			ID       string    `json:"traceID"`
+			SpanSet  spanSet   `json:"spanSet"`
+			SpanSets []spanSet `json:"spanSets"`
+		} `json:"traces"`
+	}
+	probeTraceBody(t, logs, name, &doc)
+	found := false
+	for _, trace := range doc.Traces {
+		if !strings.EqualFold(strings.TrimLeft(trace.ID, "0"), strings.TrimLeft(traceID, "0")) {
+			continue
+		}
+		for _, set := range append(trace.SpanSets, trace.SpanSet) {
+			for _, span := range set.Spans {
+				if normalizeProbeID(span.ID, 8) != spanID {
+					t.Fatalf("%s: unexpected span %s in trace %s", name, span.ID, traceID)
+				}
+				if len(span.Attributes) != 1 || span.Attributes[0].Key != "k8s.namespace.name" || span.Attributes[0].Value.StringValue != namespace {
+					t.Fatalf("%s: wrong namespace on span %s", name, span.ID)
+				}
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("%s: expected span %s in trace %s", name, spanID, traceID)
+	}
 }
 
 const tempoQueryProxyServiceName = "data-science-tempo-query-proxy"
+
+// tempoVerifiedProjectStorageAnnotation mirrors the controller-side opt-in
+// annotation that renders --verified-project-storage on the query proxy.
+const tempoVerifiedProjectStorageAnnotation = "monitoring.opendatahub.io/tempo-project-traces-verified-storage"
 
 var probeProxyPort = intstr.FromInt32(8443)
 
@@ -56,11 +176,70 @@ var probeProxyPort = intstr.FromInt32(8443)
 func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
-	t.Cleanup(tc.resetMonitoringConfigToManaged)
+	monitoringKey := types.NamespacedName{Name: tc.MonitoringCRName}
+	monitoring := tc.EnsureResourceExists(WithMinimalObject(gvk.Monitoring, monitoringKey))
+	prior, hadPrior := monitoring.GetAnnotations()[tempoVerifiedProjectStorageAnnotation]
+	if strings.TrimSpace(prior) == "true" {
+		t.Fatal("project reads are already enabled; this probe requires a dedicated, unverified fixture")
+	}
+	claimName := "tempo-storage-tempo-" + TempoMonolithicName + "-0"
+	claimKey := types.NamespacedName{Name: claimName, Namespace: tc.MonitoringNamespace}
+	var existingClaim corev1.PersistentVolumeClaim
+	if err := tc.Client().Get(tc.Context(), claimKey, &existingClaim); !k8serr.IsNotFound(err) {
+		if err == nil {
+			t.Fatalf("Tempo claim %s already exists; refusing to enable project reads against reused storage", claimKey)
+		}
+		t.Fatalf("check Tempo fixture claim %s: %v", claimKey, err)
+	}
+	var existingVolumes corev1.PersistentVolumeList
+	if err := tc.Client().List(tc.Context(), &existingVolumes); err != nil {
+		t.Fatalf("inventory volumes before provisioning Tempo fixture: %v", err)
+	}
 
+	t.Cleanup(tc.resetMonitoringConfigToManaged)
 	tc.updateMonitoringConfig(
 		withManagementState(common.Managed),
 		withMonitoringTraces(TracesStorageBackendPV, "", TracesStorageSize1Gi, DefaultRetention),
+	)
+	claim := tc.EnsureResourceExists(
+		WithMinimalObject(schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"}, claimKey),
+		WithCondition(jq.Match(`.status.phase == "Bound" and (.spec.volumeName | length) > 0`)),
+	)
+	var boundClaim corev1.PersistentVolumeClaim
+	if err := tc.Client().Get(tc.Context(), claimKey, &boundClaim); err != nil || boundClaim.UID != claim.GetUID() {
+		t.Fatalf("cannot confirm the bound Tempo fixture claim %s: %v", claimKey, err)
+	}
+	if boundClaim.Spec.DataSource != nil || boundClaim.Spec.DataSourceRef != nil {
+		t.Fatalf("Tempo fixture claim %s is populated from a data source", claimKey)
+	}
+	var volume corev1.PersistentVolume
+	if err := tc.Client().Get(tc.Context(), types.NamespacedName{Name: boundClaim.Spec.VolumeName}, &volume); err != nil {
+		t.Fatalf("get bound Tempo fixture volume: %v", err)
+	}
+	for _, existing := range existingVolumes.Items {
+		if existing.UID == volume.UID {
+			t.Fatalf("Tempo claim bound a pre-existing persistent volume %q", volume.Name)
+		}
+	}
+	if volume.Spec.ClaimRef == nil || volume.Spec.ClaimRef.UID != boundClaim.UID ||
+		volume.GetAnnotations()["pv.kubernetes.io/provisioned-by"] == "" {
+		t.Fatalf("Tempo volume %q is not dynamically provisioned for the probe claim", volume.Name)
+	}
+
+	// Restore the exact original value before tearing down the fixture.
+	restore := jq.Transform(`del(.metadata.annotations[%q])`, tempoVerifiedProjectStorageAnnotation)
+	if hadPrior {
+		restore = withMonitoringAnnotation(tempoVerifiedProjectStorageAnnotation, prior)
+	}
+	t.Cleanup(func() {
+		tc.EventuallyResourcePatched(
+			WithMinimalObject(gvk.Monitoring, monitoringKey),
+			WithMutateFunc(restore),
+		)
+	})
+	tc.EventuallyResourcePatched(
+		WithMinimalObject(gvk.Monitoring, monitoringKey),
+		WithMutateFunc(withMonitoringAnnotation(tempoVerifiedProjectStorageAnnotation, "true")),
 	)
 
 	// --- Resource contracts -------------------------------------------------
@@ -198,7 +377,8 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 	// asserting: it feeds the foreign trace and the foreign half of the mixed
 	// trace (a child span parented to the own half's root span) from inside
 	// the foreign project.
-	tc.createTempoRBACIngestPod(t, dns1123("tempo-rbac-ingest-"+runID), foreignNS, ownNS,
+	ingestPodName := dns1123("tempo-rbac-ingest-" + runID)
+	tc.createTempoRBACIngestPod(t, ingestPodName, foreignNS, ownNS,
 		foreignService, foreignTID, mixedTID, foreignSpanID, childSpanID, rootSpanID)
 
 	script := buildTempoRBACProbeScript(tc.MonitoringNamespace, ownNS, foreignNS,
@@ -244,8 +424,24 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 	})
 	if !tc.waitForFixturePodPhase(t, probeName, ownNS, 25*time.Minute) {
 		tc.logProbePodOutput(t, probeName, ownNS, "tempo-rbac-probe")
+		// The ingester's push results are the other half of the foreign-trace
+		// evidence: its log shows whether the collector accepted the pushes.
+		tc.logProbePodOutput(t, ingestPodName, foreignNS, "tempo-rbac-ingest")
 		t.Fatalf("tempo traces RBAC probe pod did not succeed")
 	}
+	logs, err := tc.podLogTail(types.NamespacedName{Name: probeName, Namespace: ownNS}, "curl", 20)
+	if err != nil {
+		t.Fatalf("read mixed-trace assertions: %v", err)
+	}
+	ownSpan := probeTraceSpan{namespace: ownNS}
+	foreignSpan := probeTraceSpan{namespace: foreignNS}
+	assertTempoProbeTrace(t, logs, "control", mixedTID, map[string]probeTraceSpan{
+		rootSpanID: ownSpan, childSpanID: {namespace: foreignNS, parent: rootSpanID},
+	})
+	assertTempoProbeTrace(t, logs, "own", mixedTID, map[string]probeTraceSpan{rootSpanID: ownSpan})
+	assertTempoProbeTrace(t, logs, "foreign", mixedTID, map[string]probeTraceSpan{childSpanID: foreignSpan})
+	assertTempoProbeSearch(t, logs, "own-search", mixedTID, rootSpanID, ownNS)
+	assertTempoProbeSearch(t, logs, "foreign-search", mixedTID, childSpanID, foreignNS)
 }
 
 // ensureClusterRoleProbeBinding creates a probe ServiceAccount in the
@@ -368,11 +564,6 @@ func (tc *MonitoringTestCtx) ensureTempoProxyProbeNetworkPolicy(t *testing.T, na
 func buildTempoRBACProbeScript(
 	monitoringNamespace, ownNS, foreignNS, ownService, foreignService, mixedService, ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, collectorURL string,
 ) string {
-	// Tempo encodes IDs differently per API: search responses use plain hex,
-	// get-by-ID OTLP JSON uses base64. Leak assertions grep both so a
-	// representation mismatch can never fake a pass.
-	_, rootSpanIDB64 := spanIDForms(rootSpanID)
-	_, childSpanIDB64 := spanIDForms(childSpanID)
 	return fmt.Sprintf(`set -eu
 fail() { printf 'FAILED: %%s\n' "$1" | tee /dev/termination-log; exit 1; }
 ca=/var/run/secrets/service-ca/service-ca.crt
@@ -393,8 +584,7 @@ foreign_tid=%q
 mixed_tid=%q
 root_sid=%q
 child_sid=%q
-root_sid_b64=%q
-child_sid_b64=%q
+
 own_sid=%q
 
 push_trace() {
@@ -429,6 +619,14 @@ search() {
     -H "Authorization: Bearer ${tok}" -o "$out" -w '%%{http_code}' "$base/api/search"
 }
 
+get_by_id() {
+  tok="$1"; out="$2"; tid="$3"
+  curl --noproxy '*' -sS --max-time 30 --cacert "$ca" \
+    -H "Authorization: Bearer ${tok}" -o "$out" -w '%%{http_code}' "$base/api/traces/$tid"
+}
+
+emit() { printf 'MIXED %%s ' "$1"; base64 < "$2" | tr -d '\n'; printf '\n'; }
+
 # 1. Own trace: this pod pushes it LABELED WITH THE FOREIGN NAMESPACE. The
 #    collector must replace the label with the sender's real (own) project
 #    before storage (transform/sanitize_trace_identity + connection-based
@@ -448,7 +646,25 @@ for attempt in $(seq 1 20); do
   [ "$own_ok" = 1 ] && break
   sleep 3
 done
-[ "$own_ok" = 1 ] || fail "own trace (pushed with a foreign-namespace label) never became visible to the view token (status=$status body=$(head -c 1500 /tmp/ownbody 2>/dev/null))"
+[ "$own_ok" = 1 ] || {
+  # Stage evidence before failing, so a rerun is not needed to localize the
+  # loss. Admin queries pass through the proxy unwrapped, so the same
+  # restricted TraceQL the proxy synthesizes for project readers can be
+  # replayed verbatim as the cluster-wide reader:
+  #   diag-own-admin-trace  — stored attributes for the exact trace ID
+  #   diag-own-ns-search    — does Tempo search match the namespace at all
+  #   diag-own-attr-search  — does Tempo search match the trust marker
+  #   diag-own-all-search   — unrestricted search, shows every stored trace
+  get_by_id "$ADMIN_TOKEN" /tmp/diag-own-admin-trace.body "$own_tid" || true
+  search "$ADMIN_TOKEN" /tmp/diag-own-ns.body "{ resource.k8s.namespace.name = \"$own_ns\" }" >/dev/null || true
+  search "$ADMIN_TOKEN" /tmp/diag-own-attr.body "{ resource.odh_collector_attributed = true }" >/dev/null || true
+  search "$ADMIN_TOKEN" /tmp/diag-own-all.body '{}' >/dev/null || true
+  emit diag-own-admin-trace /tmp/diag-own-admin-trace.body
+  emit diag-own-ns-search /tmp/diag-own-ns.body
+  emit diag-own-attr-search /tmp/diag-own-attr.body
+  emit diag-own-all-search /tmp/diag-own-all.body
+  fail "own trace (pushed with a foreign-namespace label) never became visible to the view token (status=$status body=$(head -c 1500 /tmp/ownbody 2>/dev/null)) — diagnostics emitted above"
+}
 grep -q "$own_ns" /tmp/ownbody || fail "collector did not stamp own ns over the pushed label: $(head -c 900 /tmp/ownbody)"
 grep -q "$foreign_ns" /tmp/ownbody && fail "foreign namespace leaked to view user: $(head -c 900 /tmp/ownbody)"
 
@@ -466,15 +682,22 @@ for attempt in $(seq 1 20); do
   [ "$fx_ok" = 1 ] && break
   sleep 3
 done
-[ "$fx_ok" = 1 ] || fail "foreign trace never became visible to the foreign reader (status=$status body=$(head -c 1500 /tmp/fxbody 2>/dev/null))"
+[ "$fx_ok" = 1 ] || {
+  # Same staged evidence as the own-trace failure: the admin control read of
+  # the foreign trace ID and the raw restricted searches localize whether the
+  # foreign trace was stored, attributed, and searchable at failure time.
+  get_by_id "$ADMIN_TOKEN" /tmp/diag-fx-admin-trace.body "$foreign_tid" || true
+  search "$ADMIN_TOKEN" /tmp/diag-fx-ns.body "{ resource.k8s.namespace.name = \"$foreign_ns\" }" >/dev/null || true
+  search "$ADMIN_TOKEN" /tmp/diag-fx-attr.body "{ resource.odh_collector_attributed = true }" >/dev/null || true
+  search "$ADMIN_TOKEN" /tmp/diag-fx-all.body '{}' >/dev/null || true
+  emit diag-fx-admin-trace /tmp/diag-fx-admin-trace.body
+  emit diag-fx-ns-search /tmp/diag-fx-ns.body
+  emit diag-fx-attr-search /tmp/diag-fx-attr.body
+  emit diag-fx-all-search /tmp/diag-fx-all.body
+  fail "foreign trace never became visible to the foreign reader (status=$status body=$(head -c 1500 /tmp/fxbody 2>/dev/null)) — diagnostics emitted above"
+}
 grep -q "$foreign_ns" /tmp/fxbody || fail "collector did not stamp the ingester's real ns: $(head -c 900 /tmp/fxbody)"
 grep -q "$own_tid" /tmp/fxbody && fail "foreign reader's search leaked the own trace"
-
-get_by_id() {
-  tok="$1"; out="$2"; tid="$3"
-  curl --noproxy '*' -sS --max-time 30 --cacert "$ca" \
-    -H "Authorization: Bearer ${tok}" -o "$out" -w '%%{http_code}' "$base/api/traces/$tid"
-}
 
 # 3. Isolation for the view user, with both traces proven stored.
 status=$(search "$VIEW_TOKEN" /tmp/view-fresh.body '{}')
@@ -525,13 +748,8 @@ status=$(search "$FOREIGN_READ_TOKEN" /tmp/mixed-fx.body '{}')
 [ "$status" = 200 ] || fail "foreign reader mixed search got HTTP $status want 200"
 # Control: the foreign half of the SAME trace is stored (both span IDs and
 # the trace ID must be present) before the leak assertions count.
-grep -q "$mixed_tid" /tmp/mixed-fx.body || fail "control read failed: the foreign half of the mixed trace is not stored (body=$(head -c 2000 /tmp/mixed-fx.body))"
-grep -q "\"spanID\":\"$child_sid\"" /tmp/mixed-fx.body || fail "control read failed: the foreign child span is not stored (body=$(head -c 2000 /tmp/mixed-fx.body))"
 code=$(get_by_id "$FOREIGN_READ_TOKEN" /tmp/mixed-trace-fx.body "$mixed_tid")
-[ "$code" = 200 ] || fail "foreign reader mixed get-by-ID got HTTP $code want 200 (body=$(head -c 400 /tmp/mixed-trace-fx.body))"
-grep -q "$child_sid_b64" /tmp/mixed-trace-fx.body \
-  || grep -q "$child_sid" /tmp/mixed-trace-fx.body \
-  || fail "control read failed: get-by-ID does not show the foreign child span (body=$(head -c 3000 /tmp/mixed-trace-fx.body))"
+[ "$code" = 200 ] || fail "foreign reader mixed get-by-ID got HTTP $code want 200"
 
 # Control read (cluster-wide reader): BOTH halves of the SAME stored trace,
 # both stamped namespaces, and the collector provenance marker must be
@@ -539,38 +757,14 @@ grep -q "$child_sid_b64" /tmp/mixed-trace-fx.body \
 # assertions below count as isolation.
 code=$(get_by_id "$ADMIN_TOKEN" /tmp/mixed-admin.body "$mixed_tid")
 [ "$code" = 200 ] || fail "admin control read of the mixed trace got HTTP $code want 200 (body=$(head -c 400 /tmp/mixed-admin.body))"
-grep -q "$root_sid_b64" /tmp/mixed-admin.body \
-  || grep -q "$root_sid" /tmp/mixed-admin.body \
-  || fail "control read: the own (root) span of the mixed trace is not stored (body=$(head -c 3000 /tmp/mixed-admin.body))"
-grep -q "$child_sid_b64" /tmp/mixed-admin.body \
-  || grep -q "$child_sid" /tmp/mixed-admin.body \
-  || fail "control read: the foreign (child) span of the mixed trace is not stored (body=$(head -c 3000 /tmp/mixed-admin.body))"
-grep -q "$own_ns" /tmp/mixed-admin.body || fail "control read: own namespace half missing (body=$(head -c 3000 /tmp/mixed-admin.body))"
-grep -q "$foreign_ns" /tmp/mixed-admin.body || fail "control read: foreign namespace half missing (body=$(head -c 3000 /tmp/mixed-admin.body))"
-grep -q "odh_collector_attributed" /tmp/mixed-admin.body || fail "control read: collector provenance marker missing (body=$(head -c 3000 /tmp/mixed-admin.body))"
-
-# Isolation: the view user must see exactly their half of the mixed trace.
-grep -q "\"spanID\":\"$child_sid\"" /tmp/mixed-view.body && fail "mixed search leaked the foreign span ID: $(head -c 2000 /tmp/mixed-view.body)"
-grep -q "$foreign_svc" /tmp/mixed-view.body && fail "mixed search leaked the foreign service"
-
 code=$(get_by_id "$VIEW_TOKEN" /tmp/mixed-trace.body "$mixed_tid")
-[ "$code" = 200 ] || fail "mixed get-by-ID got HTTP $code want 200 (body=$(head -c 400 /tmp/mixed-trace.body))"
-grep -q "$mixed_svc" /tmp/mixed-trace.body || fail "mixed get-by-ID missing the allowed span (body=$(head -c 3000 /tmp/mixed-trace.body))"
-grep -q "$foreign_svc" /tmp/mixed-trace.body && fail "mixed get-by-ID leaked the foreign span"
-grep -q "$child_sid_b64" /tmp/mixed-trace.body && fail "mixed get-by-ID leaked the foreign span ID (base64 form)"
-grep -q "\"spanId\":\"$child_sid\"" /tmp/mixed-trace.body && fail "mixed get-by-ID leaked the foreign span ID (hex form)"
-grep -q "$foreign_ns" /tmp/mixed-trace.body && fail "mixed get-by-ID leaked the foreign batch"
-grep -q "$root_sid_b64" /tmp/mixed-trace.body \
-  || grep -q "$root_sid" /tmp/mixed-trace.body \
-  || fail "mixed get-by-ID missing the allowed span ID (body=$(head -c 3000 /tmp/mixed-trace.body))"
-grep -q "odh_collector_attributed" /tmp/mixed-trace.body || fail "mixed get-by-ID missing the provenance marker on the allowed span (body=$(head -c 3000 /tmp/mixed-trace.body))"
+[ "$code" = 200 ] || fail "mixed get-by-ID got HTTP $code want 200"
 
-# And the mirror image: the foreign reader must see exactly their half.
-grep -q "\"spanID\":\"$root_sid\"" /tmp/mixed-fx.body && fail "foreign reader's mixed search leaked the own span ID"
-grep -q "$own_tid" /tmp/mixed-fx.body && fail "foreign reader's mixed search leaked the own trace"
-grep -q "$foreign_svc" /tmp/mixed-trace-fx.body || fail "foreign reader mixed get-by-ID missing their span"
-grep -q "$mixed_svc" /tmp/mixed-trace-fx.body && fail "foreign reader mixed get-by-ID leaked the own span"
-grep -q "$root_sid_b64" /tmp/mixed-trace-fx.body && fail "foreign reader mixed get-by-ID leaked the own span ID (base64 form)"
+# Refresh search after the control read so it cannot pass by racing ingestion.
+status=$(search "$VIEW_TOKEN" /tmp/mixed-view.body '{}')
+[ "$status" = 200 ] || fail "mixed own search got HTTP $status want 200"
+status=$(search "$FOREIGN_READ_TOKEN" /tmp/mixed-fx.body '{}')
+[ "$status" = 200 ] || fail "mixed foreign search got HTTP $status want 200"
 
 # 5. Crafted queries must be rejected before forwarding: only a single span
 #    set can be scoped per span. An early-closing composition and a two-span-
@@ -594,10 +788,16 @@ code=$(curl --noproxy '*' -sS --max-time 30 --cacert "$ca" \
   "$base/api/v2/search/tag/resource.service.name/values") || fail "tag values transport"
 [ "$code" = 404 ] || fail "tag values got HTTP $code want 404"
 
+emit control /tmp/mixed-admin.body
+emit own /tmp/mixed-trace.body
+emit foreign /tmp/mixed-trace-fx.body
+emit own-search /tmp/mixed-view.body
+emit foreign-search /tmp/mixed-fx.body
+
 echo PROBE_OK
 `, tempoQueryProxyServiceName, monitoringNamespace, monitoringNamespace,
 		collectorURL, ownNS, foreignNS, ownService, foreignService, mixedService,
-		ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, rootSpanIDB64, childSpanIDB64, ownSpanID)
+		ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID)
 }
 
 // createTempoRBACIngestPod runs the foreign-namespace ingester: it pushes
@@ -676,7 +876,7 @@ push_span() {
   {"key":"service.name","value":{"stringValue":"$svc"}}]},
  "scopeSpans":[{"scope":{"name":"s"},"spans":[
   {"traceId":"$tid","spanId":"$sid",$( [ -n "$parent" ] && printf '"parentSpanId":"%%s",' "$parent" )"name":"e2e-$label","kind":1,
-   "startTimeUnixNano":"$start","endTimeUnixNano":"$end"}]}]}]
+   "startTimeUnixNano":"$start","endTimeUnixNano":"$end"}]}]}]}
 EOF
 )
   code=$(curl --noproxy '*' -sS --max-time 20 --cacert "$ca" \
@@ -689,7 +889,7 @@ EOF
   return 0
 }
 
-for attempt in $(seq 1 40); do
+for attempt in $(seq 1 120); do
   push_span "foreign" "$foreign_svc" "$foreign_tid" "$fx_sid" "" || true
   push_span "mixed-child" "$foreign_svc" "$mixed_tid" "$child_sid" "$root_sid" || true
   echo "ingest attempt $attempt done"

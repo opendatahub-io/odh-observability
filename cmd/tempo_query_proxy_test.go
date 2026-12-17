@@ -74,15 +74,16 @@ func newTestProxy(t *testing.T, authz tempoAuthzClient, upstream *httptest.Serve
 		t.Fatal(err)
 	}
 	p := &tempoProxy{
-		upstream:        upstreamURL,
-		authzClient:     authz,
-		tenant:          "redhat-ods-monitoring",
-		saTokenFile:     tokenFile,
-		cache:           &tempoProxyAuthzCache{entries: map[string]tempoProxyAuthzCacheEntry{}, ttl: tempoProxyAuthzTTL},
-		upstreamClient:  upstream.Client(),
-		maxResponseSize: maxTempoProxyResponseBytes,
-		accessLog:       ctrl.Log.WithName("test"),
-		upstreamSlots:   make(chan struct{}, 16),
+		upstream:               upstreamURL,
+		authzClient:            authz,
+		tenant:                 "redhat-ods-monitoring",
+		saTokenFile:            tokenFile,
+		cache:                  &tempoProxyAuthzCache{entries: map[string]tempoProxyAuthzCacheEntry{}, ttl: tempoProxyAuthzTTL},
+		upstreamClient:         upstream.Client(),
+		maxResponseSize:        maxTempoProxyResponseBytes,
+		accessLog:              ctrl.Log.WithName("test"),
+		upstreamSlots:          make(chan struct{}, 16),
+		verifiedProjectStorage: true,
 	}
 	return p
 }
@@ -385,11 +386,9 @@ func TestScopedSearchQuery(t *testing.T) {
 			ok:         true,
 		},
 		{
-			name:       "comma-separated caller conditions are rebuilt as conjunctions",
+			name:       "unsupported condition list is rejected",
 			traceQL:    `{ resource.service.name = "a", duration > 10ms }`,
 			namespaces: []string{"ns1"},
-			want:       `{ resource.service.name = "a" && duration > 10ms && resource.k8s.namespace.name =~ "ns1" && ` + trust + ` }`,
-			ok:         true,
 		},
 		{
 			name:       "regex metacharacters in namespace names are quoted",
@@ -399,11 +398,9 @@ func TestScopedSearchQuery(t *testing.T) {
 			ok:         true,
 		},
 		{
-			name:       "braces inside string literals are inert",
+			name:       "unknown attribute and unsupported literal are rejected",
 			traceQL:    `{ a = "x } || { y = 1" }`,
 			namespaces: []string{"ns1"},
-			want:       `{ a = "x } || { y = 1" && resource.k8s.namespace.name =~ "ns1" && ` + trust + ` }`,
-			ok:         true,
 		},
 		{
 			// A disjunction inside the caller's span set could let one branch
@@ -420,6 +417,11 @@ func TestScopedSearchQuery(t *testing.T) {
 		{
 			name:       "parenthesized conditions are rejected",
 			traceQL:    `{ (a = 1) }`,
+			namespaces: []string{"ns1"},
+		},
+		{
+			name:       "trace-wide intrinsics are rejected",
+			traceQL:    `{ trace:duration > 1s }`,
 			namespaces: []string{"ns1"},
 		},
 		{
@@ -469,11 +471,21 @@ func TestScopedSearchQuery(t *testing.T) {
 
 func searchSpanJSON(t *testing.T, spanID, namespace string) string {
 	t.Helper()
-	// A span the way the collector produces it: verified namespace plus the
-	// provenance marker.
+	// Tempo's /api/search response flattens matched resource attribute keys:
+	// the qualifier lives in the scoped TraceQL matcher, not in the response.
 	return `{"spanID":"` + spanID + `","attributes":[` +
 		`{"key":"k8s.namespace.name","value":{"stringValue":"` + namespace + `"}},` +
 		`{"key":"odh_collector_attributed","value":{"boolValue":true}}]}`
+}
+
+// searchSpanJSONQualified renders a span with resource-qualified keys: older
+// Tempo builds return the qualifier in search responses; both shapes are
+// accepted because the scoped query pins the resource scope either way.
+func searchSpanJSONQualified(t *testing.T, spanID, namespace string) string {
+	t.Helper()
+	return `{"spanID":"` + spanID + `","attributes":[` +
+		`{"key":"resource.k8s.namespace.name","value":{"stringValue":"` + namespace + `"}},` +
+		`{"key":"resource.odh_collector_attributed","value":{"boolValue":true}}]}`
 }
 
 // searchSpanJSONUntrusted renders a span without the provenance marker: a
@@ -483,6 +495,31 @@ func searchSpanJSONUntrusted(t *testing.T, spanID, namespace string) string {
 	t.Helper()
 	return `{"spanID":"` + spanID + `","attributes":[` +
 		`{"key":"k8s.namespace.name","value":{"stringValue":"` + namespace + `"}}]}`
+}
+
+func TestProjectSearchSpanRequiresUnambiguousTypedResourceIdentity(t *testing.T) {
+	valid := searchSpanJSON(t, "abc", "project-a")
+	allowed := map[string]bool{"project-a": true}
+	for _, invalid := range []string{
+		// Both the flattened and the qualified spelling of the same identity
+		// attribute in one span is ambiguous and must fail closed.
+		strings.ReplaceAll(valid, `"attributes":[`, `"attributes":[{"key":"resource.k8s.namespace.name","value":{"stringValue":"project-a"}},`),
+		// The trust marker must be typed: a stringly-typed bool is not a marker.
+		strings.ReplaceAll(valid, `"boolValue":true`, `"stringValue":"true"`),
+	} {
+		if projectSearchSpan(json.RawMessage(invalid), allowed) != nil {
+			t.Fatalf("ambiguous identity was accepted: %s", invalid)
+		}
+	}
+	// The qualified shape is accepted too: both wire forms carry the same
+	// resource-scoped identity the scoped query already constrained.
+	if projectSearchSpan(json.RawMessage(searchSpanJSONQualified(t, "abc", "project-a")), allowed) == nil {
+		t.Fatal("qualified identity was rejected")
+	}
+	projected := projectSearchSpan(json.RawMessage(`{"untrustedField":"foreign",`+valid[1:]), allowed)
+	if projected == nil || strings.Contains(string(projected), "foreign") || strings.Contains(string(projected), tempoProxyTrustAttribute) {
+		t.Fatalf("unexpected search projection: %s", projected)
+	}
 }
 
 func TestFilterSearchResponse(t *testing.T) {
@@ -785,21 +822,18 @@ func TestFilterTraceJSON(t *testing.T) {
 	})
 
 	t.Run("references to hidden spans are stripped, visible ones kept", func(t *testing.T) {
-		// A mixed-namespace trace: the kept span's parent and one link point
-		// at a foreign span of the same trace (hidden), one link points at a
-		// visible sibling. The hidden references must be removed without
-		// touching anything else in the batch.
-		ownParent := `{"traceID":"abc","spanID":"siblingid","name":"own"}`
-		hiddenParent := `{"traceID":"abc","spanID":"fxid","parentSpanId":"hiddenparent","name":"fx"}`
-		visibleLink := `{"spanId":"siblingid","traceId":"abc"}`
-		hiddenLink := `{"spanId":"ghostid","traceId":"abc"}`
-		batch := `{"resource":{"attributes":[` +
-			`{"key":"k8s.namespace.name","value":{"stringValue":"project-a"}},` +
-			`{"key":"odh_collector_attributed","value":{"boolValue":true}}]},` +
-			`"scopeSpans":[{"scope":{"name":"s"},"spans":[` +
-			`{"traceID":"abc","spanID":"ownid","parentSpanId":"fxid",` +
-			`"links":[` + visibleLink + "," + hiddenLink + `]},` + ownParent + "," + hiddenParent + `]}]}`
-		trace := `{"batches":[` + batch + `]}`
+		const traceID = "11111111111111111111111111111111"
+		const visibleID = "1111111111111111"
+		const childID = "2222222222222222"
+		const foreignID = "3333333333333333"
+		ownParent := `{"traceId":"` + traceID + `","spanId":"` + visibleID + `","parentSpanId":"` + foreignID + `"}`
+		child := `{"traceId":"` + traceID + `","spanId":"` + childID + `","parentSpanId":"ERERERERERE=",` +
+			`"links":[{"spanId":"` + visibleID + `","traceId":"` + traceID + `"},` +
+			`{"spanId":"` + visibleID + `","traceId":"22222222222222222222222222222222"},{"traceId":"` + traceID + `"}]}`
+		fixtureSpan := `{"traceID":"abc","spanID":"def"}`
+		batch := strings.Replace(own, fixtureSpan, ownParent+","+child, 1)
+		foreignBatch := strings.Replace(foreign, fixtureSpan, `{"traceID":"`+traceID+`","spanID":"`+foreignID+`"}`, 1)
+		trace := `{"batches":[` + batch + `,` + foreignBatch + `]}`
 		filtered, visible := filterTraceJSON([]byte(trace), []string{"project-a"})
 		if !visible {
 			t.Fatal("expected trace to remain visible")
@@ -818,28 +852,26 @@ func TestFilterTraceJSON(t *testing.T) {
 		byID := map[string]map[string]json.RawMessage{}
 		for _, sp := range spans {
 			var id string
-			_ = json.Unmarshal(sp["spanID"], &id)
+			_ = json.Unmarshal(sp["spanId"], &id)
 			byID[id] = sp
 		}
-		if len(spans) != 3 {
-			t.Fatalf("expected 3 kept spans, got %d: %s", len(spans), filtered)
+		if len(doc.Batches) != 1 || len(spans) != 2 {
+			t.Fatalf("expected only the two owned spans: %s", filtered)
 		}
-		// The visible parent reference (fxid is also kept) survives; the
-		// hidden grandparent reference is stripped.
-		if _, ok := byID["ownid"]["parentSpanId"]; !ok {
+		if _, ok := byID[childID]["parentSpanId"]; !ok {
 			t.Fatalf("visible parent reference was stripped: %s", filtered)
 		}
-		if _, ok := byID["fxid"]["parentSpanId"]; ok {
+		if _, ok := byID[visibleID]["parentSpanId"]; ok {
 			t.Fatalf("reference to the hidden parent leaked: %s", filtered)
 		}
 		var links []json.RawMessage
-		if raw, ok := byID["ownid"]["links"]; !ok || json.Unmarshal(raw, &links) != nil {
+		if raw, ok := byID[childID]["links"]; !ok || json.Unmarshal(raw, &links) != nil {
 			t.Fatal("links array lost")
 		}
-		if len(links) != 1 || strings.Contains(string(links[0]), "ghostid") {
+		if len(links) != 1 || tempoLinkTraceID(links[0]) != traceID {
 			t.Fatalf("hidden link leaked or visible link lost: %s", filtered)
 		}
-		if strings.Contains(string(filtered), "hiddenparent") || strings.Contains(string(filtered), "ghostid") {
+		if strings.Contains(string(filtered), foreignID) {
 			t.Fatalf("hidden span reference leaked: %s", filtered)
 		}
 	})
@@ -857,6 +889,14 @@ func TestFilterTraceJSON(t *testing.T) {
 	})
 }
 
+func tempoLinkTraceID(link json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(link, &fields) != nil {
+		return ""
+	}
+	return tempoSpanIdentity(fields).trace
+}
+
 func resourceSpansJSON(t *testing.T, namespace, service string) string {
 	t.Helper()
 	// A batch the way the collector produces it: verified namespace plus the
@@ -869,6 +909,35 @@ func resourceSpansJSON(t *testing.T, namespace, service string) string {
 }
 
 var _ io.Reader = strings.NewReader("")
+
+func TestProxyVerifiedProjectStorageGate(t *testing.T) {
+	fx := newTempoProxyFixture(t)
+	fx.p.verifiedProjectStorage = false
+	for _, route := range []string{"search", "traces/abc123", "v2/traces/abc123"} {
+		rec := fx.do("/api/traces/v1/redhat-ods-monitoring/tempo/api/"+route, "", "user-token")
+		if rec.Code != http.StatusServiceUnavailable || *fx.upstreamPath != "" {
+			t.Fatalf("%s: unverified storage response %d, upstream path %q", route, rec.Code, *fx.upstreamPath)
+		}
+	}
+	fx.authz.clusterAllowed = true
+	if rec := fx.do("/api/traces/v1/redhat-ods-monitoring/tempo/api/traces/abc123", "", "admin-token"); rec.Code != http.StatusOK {
+		t.Fatalf("cluster-wide request failed: %d: %s", rec.Code, rec.Body)
+	}
+}
+
+func TestProxyOversizedRestrictedTraceMatchesAbsent(t *testing.T) {
+	fx := newTempoProxyFixture(t)
+	fx.p.maxResponseSize = 100
+	for _, prefix := range []string{"", "v2/"} {
+		base := "/api/traces/v1/redhat-ods-monitoring/tempo/api/" + prefix + "traces/"
+		absent := fx.do(base+"aaaaaaaa", "", "user-token")
+		oversized := fx.do(base+"fff456", "", "user-token")
+		if absent.Code != http.StatusNotFound || oversized.Code != absent.Code || oversized.Body.String() != absent.Body.String() ||
+			oversized.Header().Get("Content-Type") != absent.Header().Get("Content-Type") {
+			t.Fatalf("%s: absent %d %q, oversized %d %q", prefix, absent.Code, absent.Body, oversized.Code, oversized.Body)
+		}
+	}
+}
 
 func TestProxyServeHTTPAccessControl(t *testing.T) {
 	fx := newTempoProxyFixture(t)

@@ -401,7 +401,8 @@ spec:
         pod_association:
           - sources:
               - from: connection
-      # Traces drive per-user authorization downstream (the tempo query
+      {{- if and .Traces (eq .Backend "pv") }}
+      # Tempo Monolithic traces drive per-user authorization downstream (the tempo query
       # proxy scopes reads on resource.k8s.namespace.name and requires the
       # resource.odh_collector_attributed provenance marker), so the traces
       # pipeline must strip every client-supplied spelling of the identity
@@ -429,27 +430,31 @@ spec:
               - delete_key(attributes, "k8s_pod_name")
               - delete_matching_keys(attributes, "^k8s[^a-zA-Z0-9]+namespace[^a-zA-Z0-9]+name$$")
               - delete_matching_keys(attributes, "^k8s[^a-zA-Z0-9]+pod[^a-zA-Z0-9]+name$$")
-              - delete_key(attributes, "namespace")
-              - delete_key(attributes, "pod")
               # Every spelling of the provenance marker a pusher could send:
               # only transform/mark_trace_trust (after enrichment) may set it.
               - delete_key(attributes, "odh_collector_attributed")
               - delete_key(attributes, "odh-collector-attributed")
               - delete_key(attributes, "odh.collector.attributed")
               - delete_matching_keys(attributes, "^odh[^a-zA-Z0-9]*collector[^a-zA-Z0-9]*attributed$$")
-      # Provenance marker for the traces read path: set ONLY after the
-      # identity sanitizer and connection-based enrichment above, so its
-      # presence proves resource.k8s.namespace.name came from the collector's
-      # own view of the sender — never from the pusher. The tempo query proxy
-      # serves restricted callers only spans/batches that carry it; data
-      # stored before this chain shipped (which lacks it) is invisible to
-      # project users (fail closed).
+              - delete_key(attributes, "resource.k8s.namespace.name")
+              - delete_key(attributes, "resource.odh_collector_attributed")
+          # Tempo flattens search attributes. Reserve the keys the proxy reads
+          # at every scope that could supply a same-named search attribute.
+          - context: scope
+            statements:
+              - delete_matching_keys(attributes, "^(resource[.])?(k8s[.]namespace[.]name|odh_collector_attributed)$$")
+          - context: span
+            statements:
+              - delete_matching_keys(attributes, "^(resource[.])?(k8s[.]namespace[.]name|odh_collector_attributed)$$")
+      # Mark successful attribution for data processed by this pipeline.
+      # This marker does not authenticate data already in the shared tenant.
       transform/mark_trace_trust:
         error_mode: propagate
         trace_statements:
           - context: resource
             statements:
               - set(attributes["odh_collector_attributed"], true) where attributes["k8s.namespace.name"] != nil
+      {{- end }}
       resourcedetection:
         detectors: [openshift]
       # Normalize both DCGM Exporter naming schemes to the canonical legacy
@@ -682,14 +687,19 @@ spec:
       {{- if .Traces }}
         traces:
           receivers: [otlp]
-          # Client-supplied identity and trust attributes are stripped before
-          # connection-based enrichment, which then stamps the verified
-          # namespace and the provenance marker (see
-          # transform/sanitize_trace_identity, k8sattributes/otlp and
-          # transform/mark_trace_trust): the namespace that authorizes trace
-          # reads downstream comes from the collector, never the pusher.
+          {{- if eq .Backend "pv" }}
           processors: [memory_limiter, transform/sanitize_trace_identity, k8sattributes/otlp, transform/mark_trace_trust, resourcedetection, batch]
+          exporters: [otlp/tempo]
+          {{- if .TracesExporterNames }}
+        traces/external:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, resourcedetection, batch]
+          exporters: [{{- range $i, $name := .TracesExporterNames }}{{- if $i }}, {{ end }}{{ $name }}{{- end }}]
+          {{- end }}
+          {{- else }}
+          processors: [memory_limiter, k8sattributes, resourcedetection, batch]
           exporters: [{{- if .TempoStorage }}otlp/tempo{{- if .TracesExporterNames }}, {{ end }}{{- end }}{{- range $i, $name := .TracesExporterNames }}{{- if $i }}, {{ end }}{{ $name }}{{- end }}]
+          {{- end }}
       {{- end }}
       {{- if .Metrics }}
         metrics/scrape:

@@ -1034,6 +1034,13 @@ func withMonitoringTraces(backend, secret, size, retention string) jq.TransformF
 	return jq.TransformPipeline(transforms...)
 }
 
+// withMonitoringAnnotation sets a metadata annotation on the Monitoring CR.
+// It must be patched against the Monitoring CR itself: the DSC-mode projection
+// only carries spec.monitoring, so DSCI-patched annotations never reach it.
+func withMonitoringAnnotation(key, value string) jq.TransformFn {
+	return jq.Transform(`.metadata.annotations["%s"] = "%s"`, key, value)
+}
+
 // registerMonitoringRestore records only the field the suite mutates. In DSC
 // mode the real DSCI must already exist; module mode may start without a CR.
 func (tc *MonitoringTestCtx) registerMonitoringRestore(t *testing.T) {

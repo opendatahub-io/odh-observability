@@ -157,9 +157,11 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	}
 
 	templateData := map[string]any{
-		"Namespace":                monitoringNamespace,
-		"GatewayNamespace":         gatewayNamespace,
-		"Traces":                   monitoring.Spec.Traces != nil,
+		"Namespace":        monitoringNamespace,
+		"GatewayNamespace": gatewayNamespace,
+		"Traces":           monitoring.Spec.Traces != nil,
+		"TempoVerifiedProjectStorage": strings.TrimSpace(
+			monitoring.GetAnnotations()[tempoVerifiedProjectStorageAnnotation]) == "true",
 		"Metrics":                  monitoring.Spec.Metrics != nil,
 		"MetricsStorage":           monitoring.Spec.Metrics != nil && monitoring.Spec.Metrics.Storage != nil,
 		"BuiltinDCGMScrapeEnabled": builtinDCGMScrapeEnabled(monitoring.Spec.Metrics),

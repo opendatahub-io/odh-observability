@@ -1643,8 +1643,9 @@ func (tc *MonitoringTestCtx) runTracesWithPVBackendTests(t *testing.T) {
 			tc.cleanupGroup(t, "")
 		})
 
-		t.Run("Test TempoMonolithic CR Creation with PV backend", tc.ValidateTempoMonolithicCRCreation)
+		// The RBAC probe requires storage that no earlier subtest has provisioned.
 		t.Run("Test Tempo project traces RBAC and namespace isolation", tc.ValidateTracesProjectRBAC)
+		t.Run("Test TempoMonolithic CR Creation with PV backend", tc.ValidateTempoMonolithicCRCreation)
 		t.Run("Test Collector MLflow integration RBAC", tc.ValidateCollectorMLflowIntegrationRBAC)
 		t.Run("Test Collector Tempo trace export RBAC", tc.ValidateCollectorTempoTraceExportRBAC)
 		t.Run("Test Tempo gateway tenant and authentication wiring", tc.ValidateTempoGatewayTenantConfiguration)

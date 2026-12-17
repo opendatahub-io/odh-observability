@@ -1120,7 +1120,7 @@ func TestOTLPPipelineSanitizesClientSuppliedIdentity(t *testing.T) {
 // connection-only k8sattributes/otlp processor, and stamp the provenance
 // marker only after enrichment.
 func TestTracesPipelineSanitizesClientSuppliedIdentity(t *testing.T) {
-	collector := renderCollectorTemplateWithTraces(t)
+	collector := renderCollectorTemplateWithTraces(t, "pv")
 	config, found, err := unstructured.NestedMap(collector.Object, "spec", "config")
 	if err != nil || !found {
 		t.Fatalf("collector config must be present in rendered resource: found=%t, error=%v", found, err)
@@ -1156,8 +1156,8 @@ func TestTracesPipelineSanitizesClientSuppliedIdentity(t *testing.T) {
 		t.Fatalf("traces identity sanitize transform processor must be present: found=%t, error=%v", found, err)
 	}
 	traceStatements, ok := transform["trace_statements"].([]any)
-	if !ok || len(traceStatements) != 1 {
-		t.Fatalf("traces identity sanitize transform must contain one trace statement block, got %v", transform["trace_statements"])
+	if !ok || len(traceStatements) != 3 {
+		t.Fatalf("traces identity sanitize transform must cover resource, scope and span, got %v", transform["trace_statements"])
 	}
 	blocks := statementBlocksByContext(t, traceStatements)
 	resourceBlock := blocks["resource"]
@@ -1178,15 +1178,20 @@ func TestTracesPipelineSanitizesClientSuppliedIdentity(t *testing.T) {
 		`delete_key(attributes, "k8s_pod_name")`,
 		`delete_matching_keys(attributes, "^k8s[^a-zA-Z0-9]+namespace[^a-zA-Z0-9]+name$$")`,
 		`delete_matching_keys(attributes, "^k8s[^a-zA-Z0-9]+pod[^a-zA-Z0-9]+name$$")`,
-		`delete_key(attributes, "namespace")`,
-		`delete_key(attributes, "pod")`,
 		// Every spelling of the provenance marker: a pusher must not be able
 		// to forge the trust signal the read path relies on.
 		`delete_key(attributes, "odh_collector_attributed")`,
 		`delete_key(attributes, "odh-collector-attributed")`,
 		`delete_key(attributes, "odh.collector.attributed")`,
 		`delete_matching_keys(attributes, "^odh[^a-zA-Z0-9]*collector[^a-zA-Z0-9]*attributed$$")`,
+		`delete_key(attributes, "resource.k8s.namespace.name")`,
+		`delete_key(attributes, "resource.odh_collector_attributed")`,
 	})
+	for _, scope := range []string{"scope", "span"} {
+		requireStatements(t, "traces identity sanitize "+scope, blocks[scope], []string{
+			`delete_matching_keys(attributes, "^(resource[.])?(k8s[.]namespace[.]name|odh_collector_attributed)$$")`,
+		})
+	}
 
 	// The trust marker is stamped AFTER connection-based enrichment, and
 	// only when the collector could attribute a namespace.
@@ -1206,6 +1211,35 @@ func TestTracesPipelineSanitizesClientSuppliedIdentity(t *testing.T) {
 	requireStatements(t, "trust marker resource", markResourceBlock, []string{
 		`set(attributes["odh_collector_attributed"], true) where attributes["k8s.namespace.name"] != nil`,
 	})
+}
+
+func TestTraceAttributionIsLimitedToMonolithicExport(t *testing.T) {
+	for _, backend := range []string{"pv", "s3", "gcs", ""} {
+		t.Run(backend, func(t *testing.T) {
+			collector := renderCollectorTemplateWithTraces(t, backend)
+			pipelines, found, err := unstructured.NestedMap(collector.Object, "spec", "config", "service", "pipelines")
+			if err != nil || !found {
+				t.Fatalf("collector config must include pipelines: found=%t error=%v", found, err)
+			}
+			traces := asMap(t, pipelines["traces"])
+			external := traces
+			if backend == "pv" {
+				if !reflect.DeepEqual(traces["exporters"], []any{"otlp/tempo"}) {
+					t.Fatalf("attributed pipeline must export only to Tempo Monolithic: %v", traces["exporters"])
+				}
+				external = asMap(t, pipelines["traces/external"])
+			}
+			if !containsString(external["exporters"], "otlp/custom") ||
+				!reflect.DeepEqual(external["processors"], []any{"memory_limiter", "k8sattributes", "resourcedetection", "batch"}) {
+				t.Fatalf("custom exporter must retain its original processing: %v", external)
+			}
+			if backend != "pv" {
+				if _, exists := renderedProcessors(t, collector)["transform/sanitize_trace_identity"]; exists {
+					t.Fatal("non-Monolithic collectors must not configure the trace attribution sanitizer")
+				}
+			}
+		})
+	}
 }
 
 // TestOTLPMetricsPipelineWiring guards the pipeline split itself: OTLP
@@ -1453,7 +1487,7 @@ func renderCollectorTemplate(t *testing.T) unstructured.Unstructured {
 // renderCollectorTemplateWithTraces renders the collector with the traces
 // pipeline enabled (built-in Tempo storage), the configuration the traces
 // trust boundary test needs.
-func renderCollectorTemplateWithTraces(t *testing.T) unstructured.Unstructured {
+func renderCollectorTemplateWithTraces(t *testing.T, backend string) unstructured.Unstructured {
 	t.Helper()
 	resources, err := rendertemplate.Render(context.Background(), nil, []rendertemplate.TemplateSource{{
 		FS:   resourcesFS,
@@ -1465,7 +1499,8 @@ func renderCollectorTemplateWithTraces(t *testing.T) unstructured.Unstructured {
 		"AcceleratorMetrics":              false,
 		"BuiltinDCGMScrapeEnabled":        false,
 		"Traces":                          true,
-		"TempoStorage":                    true,
+		"Backend":                         backend,
+		"TempoStorage":                    backend != "",
 		"TempoEndpoint":                   "tempo-gateway.redhat-ods-monitoring.svc.cluster.local:4317",
 		"CollectorReplicas":               1,
 		"CollectorCPULimit":               "1",
@@ -1476,8 +1511,8 @@ func renderCollectorTemplateWithTraces(t *testing.T) unstructured.Unstructured {
 		"MetricsExporters":                map[string]string{},
 		"TargetAllocatorServiceAccount":   targetAllocatorServiceAccountName,
 		"TargetAllocatorSecretNamespaces": []string{"redhat-ods-monitoring"},
-		"TracesExporterNames":             []string{},
-		"TracesExporters":                 map[string]string{},
+		"TracesExporterNames":             []string{"otlp/custom"},
+		"TracesExporters":                 map[string]string{"otlp/custom": "endpoint: traces.example.test:4317"},
 	})
 	if err != nil {
 		t.Fatalf("collector template must render as valid YAML: %v", err)

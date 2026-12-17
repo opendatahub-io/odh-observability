@@ -81,6 +81,13 @@ const (
 	collectorOperatorNetworkPolicyName    = "data-science-collector-collector-networkpolicy"
 	targetAllocatorOperatorPolicyName     = "data-science-collector-targetallocator-networkpolicy"
 
+	// tempoVerifiedProjectStorageAnnotation opts the Tempo query proxy into
+	// serving project-scoped reads. Project reads stay fail-closed without it:
+	// the operator renders --verified-project-storage only after an operator
+	// has verified the Tempo storage is clean and written exclusively by the
+	// trusted, attribution-enabled collector (see docs/ARCHITECTURE.md).
+	tempoVerifiedProjectStorageAnnotation = "monitoring.opendatahub.io/tempo-project-traces-verified-storage"
+
 	// componentLabel names the subsystem a rendered resource belongs to, so
 	// garbage collection can shield one subsystem's resources without having to
 	// skip the sweep for everything else. It is deliberately not

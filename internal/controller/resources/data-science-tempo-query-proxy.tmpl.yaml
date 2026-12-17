@@ -91,6 +91,12 @@ spec:
             - --tls-cert=/etc/tls/private/tls.crt
             - --tls-key=/etc/tls/private/tls.key
             - --upstream-ca=/etc/upstream-ca/service-ca.crt
+            {{- if .TempoVerifiedProjectStorage }}
+            # Rendered only when the Monitoring CR carries
+            # monitoring.opendatahub.io/tempo-project-traces-verified-storage: "true":
+            # project reads stay fail-closed until storage provenance is verified.
+            - --verified-project-storage
+            {{- end }}
           ports:
             - containerPort: 8443
               name: https

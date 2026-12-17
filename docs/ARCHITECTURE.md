@@ -320,10 +320,14 @@ the metrics lane's kube-rbac-proxy + prom-label-proxy pair:
   `resource.odh_collector_attributed = true` trust matcher are conjoined
   with `&&`, so every caller predicate, the scope and the trust requirement
   apply to the same span and only authorized, trusted spans can match.
-  Anything that is not a single span-set filter — operators, aggregates,
-  scopes, disjunctions, parentheses (whose precedence could detach the
-  scope), early-closing compositions — is rejected with 400 before
-  forwarding. Restricted responses are rebuilt on a strict
+  Only the dashboard's empty spanset and single equality predicates on
+  `resource.service.name` or `resource.k8s.namespace.name` are accepted.
+  Trace-wide expressions are rejected before forwarding. Tempo 2.10 search
+  serializes each matched span's attributes by bare name. Inside the verified
+  ingestion boundary, the Monolithic collector reserves the identity keys
+  in resource, instrumentation-scope and span attributes before setting them
+  on the resource only. The proxy rejects missing, duplicate or mistyped
+  identity keys; flattening alone is not evidence of ownership. Responses are rebuilt on a
   allowlist: search span sets are a match set, not an inventory of the
   trace, so trace-wide fields (rootServiceName, rootTraceName,
   serviceStats) are never emitted, trace timing is recomputed from the kept
@@ -366,20 +370,22 @@ but a reschedule is a brief availability gap for user trace queries.
 Disabling traces removes the ClusterRole, ClusterRoleBinding and proxy via
 GC.
 
-Ingest trust boundary: the collector's traces pipeline strips every
-client-supplied spelling of the identity AND trust attributes
-(`transform/sanitize_trace_identity`) BEFORE connection-based association
-(`k8sattributes/otlp`, the same chain as the metrics OTLP pipeline), and
-stamps the provenance marker `resource.odh_collector_attributed = true`
-AFTERWARDS (`transform/mark_trace_trust`), so the `k8s.namespace.name`
-that authorizes trace reads downstream — and the marker proving it came
-from the collector — never come from the pusher. Spans that cannot be
-attributed to a pod stay namespace-less and marker-less, invisible to
-project readers (fail closed). Restricted callers only ever see spans
-carrying BOTH an allowed namespace and the marker: pre-sanitizer traces
-(which lack the marker) are invisible to project users on upgrade, with no
-timestamp heuristics involved — until they expire through retention. The
-operator itself must hold the project Stage-1 permission
+**Project reads are disabled by default.** The collector strips submitted
+identity and attribution attributes before connection-based pod association,
+then stamps `resource.odh_collector_attributed = true` on attributed
+resources. That marker is not proof of how a historical trace was written.
+The managed opt-in is the Monitoring CR annotation
+`monitoring.opendatahub.io/tempo-project-traces-verified-storage: "true"`:
+the operator renders `--verified-project-storage` onto the proxy Deployment
+only while the annotation is present, so project reads stay fail-closed
+(503) without it. Set it only after independently verifying that the
+upstream is clean and only the trusted, attribution-enabled collector can
+write to it. Do not enable it against the existing shared tenant solely
+because the collector has rolled out. Removing the annotation (or disabling
+traces) restores the fail-closed gate; GC removes the proxy entirely. The
+gate does not restrict cluster-wide reads.
+
+The operator itself must hold the project Stage-1 permission
 (`get odh-observability.io/<tenant> named traces`) to create the aggregated
 ClusterRole without RBAC escalation; the Helm chart and the controller RBAC
 grant it alongside the gateway's own shape.

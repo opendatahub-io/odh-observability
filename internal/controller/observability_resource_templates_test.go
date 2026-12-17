@@ -1701,6 +1701,35 @@ func TestTempoMonolithicNetworkPolicyUsesOpenShiftIngressByDefault(t *testing.T)
 	}
 }
 
+func TestTempoMonolithicNetworkPolicyAllowsKorrel8rButNotPerses(t *testing.T) {
+	policy := findRenderedResource(t,
+		renderObservabilityTemplate(t, TempoMonolithicNetworkPolicyTemplate, proxyTemplateData()),
+		"NetworkPolicy", "data-science-tempomonolithic-ingress")
+	var korrel8rAllowed bool
+	for _, entry := range nestedSlice(t, policy, "spec", "ingress") {
+		rule := asMap(t, entry)
+		for _, peer := range rule["from"].([]any) {
+			selector, ok := asMap(t, peer)["podSelector"].(map[string]any)
+			if !ok {
+				continue
+			}
+			labels := asMap(t, selector["matchLabels"])
+			switch labels["app.kubernetes.io/name"] {
+			case "data-science-perses":
+				t.Fatal("Perses must query the proxy, not Tempo directly")
+			case Korrel8rServiceName:
+				if len(asMap(t, peer)) != 1 || !reflect.DeepEqual(rule["ports"], []any{map[string]any{"port": int64(8080), "protocol": "TCP"}}) {
+					t.Fatalf("Korrel8r must be admitted only from the monitoring namespace and to TCP/8080: %v", rule)
+				}
+				korrel8rAllowed = true
+			}
+		}
+	}
+	if !korrel8rAllowed {
+		t.Fatal("Korrel8r must be able to reach the direct gateway")
+	}
+}
+
 func TestKorrel8rNetworkPolicyTemplateContract(t *testing.T) {
 	t.Parallel()
 
@@ -2805,10 +2834,11 @@ func TestTempoQueryProxyTemplateContract(t *testing.T) {
 	t.Parallel()
 
 	data := map[string]any{
-		"Namespace":            "redhat-ods-monitoring",
-		"TempoQueryProxyImage": "registry.example/odh-manager:test",
-		"TempoGatewayService":  "tempo-data-science-tempomonolithic-gateway",
-		"GatewayNamespace":     "redhat-ods-monitoring",
+		"Namespace":                   "redhat-ods-monitoring",
+		"TempoQueryProxyImage":        "registry.example/odh-manager:test",
+		"TempoGatewayService":         "tempo-data-science-tempomonolithic-gateway",
+		"GatewayNamespace":            "redhat-ods-monitoring",
+		"TempoVerifiedProjectStorage": false,
 	}
 	resources := renderObservabilityTemplate(t, TempoQueryProxyTemplate, data)
 
@@ -2865,6 +2895,32 @@ func TestTempoQueryProxyTemplateContract(t *testing.T) {
 			t.Errorf("container args missing %q: %v", want, args)
 		}
 	}
+	// Project reads are fail-closed: the flag is absent without the annotation.
+	if strings.Contains(argsJoined, "--verified-project-storage") {
+		t.Errorf("container args must not contain --verified-project-storage without the annotation: %v", args)
+	}
+
+	// With the annotation the proxy serves project reads.
+	data["TempoVerifiedProjectStorage"] = true
+	resources = renderObservabilityTemplate(t, TempoQueryProxyTemplate, data)
+	deployment = findRenderedResource(t, resources, "Deployment", "data-science-tempo-query-proxy")
+	containers, _, _ = unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
+	container, _ = containers[0].(map[string]any)
+	args, _, _ = unstructured.NestedStringSlice(container, "args")
+	if !containsExactArg(args, "--verified-project-storage") {
+		t.Errorf("container args must contain --verified-project-storage with the annotation: %v", args)
+	}
+}
+
+// containsExactArg reports whether args contains arg as a standalone element,
+// not as a prefix of another flag.
+func containsExactArg(args []string, arg string) bool {
+	for _, a := range args {
+		if a == arg {
+			return true
+		}
+	}
+	return false
 }
 
 func renderObservabilityTemplate(t *testing.T, path string, data map[string]any) []unstructured.Unstructured {
