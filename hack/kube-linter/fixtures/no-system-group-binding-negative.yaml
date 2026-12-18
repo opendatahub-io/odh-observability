@@ -1,0 +1,21 @@
+# Negative control: an explicitly namespaced ServiceAccount is permitted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: service-account-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: workload
+    namespace: team-a
+  - kind: Group
+    name: observability-admins
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workload
+  namespace: team-a

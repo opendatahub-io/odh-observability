@@ -1,0 +1,40 @@
+# Negative controls: a namespace-less subject resolves in its RoleBinding
+# namespace, while an explicit namespace resolves directly.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: worker
+  namespace: team-a
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rb-same-ns
+  namespace: team-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: some-role
+subjects:
+  - kind: ServiceAccount
+    name: worker
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: other
+  namespace: team-c
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rb-explicit-ns
+  namespace: team-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: some-role
+subjects:
+  - kind: ServiceAccount
+    name: other
+    namespace: team-c

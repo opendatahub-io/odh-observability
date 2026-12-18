@@ -1,0 +1,21 @@
+# Positive control: an explicit team-a subject must not resolve to the only
+# same-named ServiceAccount in team-b.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: worker
+  namespace: team-b
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rb-explicit-wrong-ns
+  namespace: team-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: some-role
+subjects:
+  - kind: ServiceAccount
+    name: worker
+    namespace: team-a

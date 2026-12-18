@@ -4,6 +4,15 @@ PLATFORM ?= linux/amd64
 CGO_ENABLED ?= 1
 IMAGE_BUILDER ?= podman
 
+# A registry port is part of the repository, not an image tag. Only split a
+# colon from the final slash-separated segment, where a tag can occur.
+IMG_LAST_SEGMENT := $(lastword $(subst /, ,$(IMG)))
+IMG_TAG := $(if $(findstring :,$(IMG_LAST_SEGMENT)),$(lastword $(subst :, ,$(IMG_LAST_SEGMENT))),)
+IMG_REPOSITORY := $(if $(IMG_TAG),$(patsubst %:$(IMG_TAG),%,$(IMG)),$(IMG))
+ifeq (,$(IMG_TAG))
+$(error IMG must include an explicit tag: $(IMG))
+endif
+
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -14,8 +23,13 @@ endif
 SHELL = /usr/bin/env bash -o pipefail
 .SHELLFLAGS = -ec
 
+.DEFAULT_GOAL := all
+
 .PHONY: all
 all: build
+
+##@ Manifest Linting
+include hack/lint-manifests.mk
 
 ##@ General
 
@@ -279,8 +293,8 @@ deploy: manifests helm-update-crds ## Deploy operator to cluster via Helm chart.
 		-n $(NAMESPACE) --create-namespace \
 		--set operatorNamespace=$(NAMESPACE) \
 		--set monitoringNamespace=$(MONITORING_NAMESPACE) \
-		--set image.repository=$(firstword $(subst :, ,$(IMG))) \
-		--set image.tag=$(lastword $(subst :, ,$(IMG)))
+		--set image.repository=$(IMG_REPOSITORY) \
+		--set image.tag=$(IMG_TAG)
 
 .PHONY: undeploy
 undeploy: ## Remove operator from cluster.
