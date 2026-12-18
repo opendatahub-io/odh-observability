@@ -39,23 +39,21 @@ func CollectionQuery(s Spoke) string {
 		strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID))
 }
 
-// CounterQuery selects model-level Prometheus usage. Identity fields are not
-// Prometheus labels; organization and subscription attribution remains in Loki.
-func CounterQuery(s Spoke, metricNameRE string) string {
-	return fmt.Sprintf("sum(%s)", counterSelector(s, metricNameRE))
-}
-
 func counterSelector(s Spoke, metricNameRE string) string {
 	return fmt.Sprintf(`{__name__=~%s,cluster=%s,clusterID=%s,model=%s,ai_grid_collection_path="rhai-collector"}`,
 		strconv.Quote(metricNameRE), strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID),
 		strconv.Quote(s.ModelLabel))
 }
 
-// CounterIncreaseQuery detects model-level counter activity in a reset-aware
-// window. Identity fields are not Prometheus labels; run attribution remains
-// the responsibility of LogQuery.
+// CounterIncreaseQuery detects model-level Prometheus liveness in a reset-aware
+// window. It can be satisfied by activity before the request because the fixed
+// window may reach before the start gate; run attribution remains the
+// responsibility of LogQuery. The per-series fallback handles a first sample,
+// which increase cannot count without a prior sample.
 func CounterIncreaseQuery(s Spoke, metricNameRE string) string {
-	return fmt.Sprintf("sum(increase(%s[%s]))", counterSelector(s, metricNameRE), counterIncreaseWindow)
+	selector := counterSelector(s, metricNameRE)
+	return fmt.Sprintf("sum((increase(%s[%s]) > 0) or (%s > 0 unless %s offset %s))",
+		selector, counterIncreaseWindow, selector, selector, counterIncreaseWindow)
 }
 
 // LogQuery selects the run's fresh subscription. Usage fields are Loki structured
@@ -67,10 +65,10 @@ func LogQuery(s Spoke) string {
 	return selector + ` | tokens_total > 0 | tokens_prompt > 0 | tokens_completion > 0 | __error__=""`
 }
 
-// RenderCase requires reset-aware model-level Prometheus counter activity in a
-// post-request evaluation and a usage record attributed to this run's
-// subscription in Loki. The Prometheus assertion is not run-specific because
-// identity is not a metric dimension; Loki provides the run-specific attribution.
+// RenderCase requires model-level Prometheus liveness in an evaluation after
+// the request and a usage record attributed to this run's subscription in Loki.
+// The Prometheus check may include pre-request activity and is not run-specific;
+// Loki provides the run-specific attribution.
 func RenderCase(s Spoke, metricNameRE, runID string, started time.Time) ([]byte, error) {
 	if s.Subscription == "" {
 		return nil, errors.New("a subscription must be configured before rendering assertions")

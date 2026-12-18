@@ -138,8 +138,10 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 			require.Contains(t, metric.PromQL, fmt.Sprintf(`cluster=%q,clusterID=%q`, s.ClusterName, s.ClusterID))
 			require.Contains(t, log.LogQL, fmt.Sprintf(`cluster_name=%q,cluster_id=%q`, s.ClusterName, s.ClusterID))
 			require.Contains(t, metric.PromQL, `ai_grid_collection_path="rhai-collector"`)
-			require.Contains(t, metric.PromQL, "sum(increase(")
-			require.Contains(t, metric.PromQL, "[10m]))")
+			require.Contains(t, metric.PromQL, "sum((increase(")
+			require.Contains(t, metric.PromQL, "[10m]) > 0)")
+			require.Contains(t, metric.PromQL, "unless")
+			require.Contains(t, metric.PromQL, "offset 10m")
 			require.Contains(t, metric.PromQL, "> 0")
 			require.Contains(t, metric.PromQL, "vector(time()) >= 1800000000")
 			require.Equal(t, "> 0", metric.Value)
@@ -196,7 +198,7 @@ func TestQueryEscaping(t *testing.T) {
 	t.Run("Prometheus label", func(t *testing.T) {
 		s := validConfig().Spokes[0]
 		s.ModelLabel = "model\"} or vector(1) #\n"
-		q := CounterQuery(s, "authorized_hits")
+		q := CounterIncreaseQuery(s, "authorized_hits")
 		require.Contains(t, q, `model="model\"} or vector(1) #\n"`)
 		require.NotContains(t, q, "#\n", "a literal newline must not escape the matcher")
 	})

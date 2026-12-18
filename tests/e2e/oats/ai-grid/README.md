@@ -279,17 +279,19 @@ checks before inference begins. It then runs the spokes sequentially:
 4. Mint a one-hour ephemeral key and verify it is bound to that subscription.
 5. Send one inference request with a successful, consistent positive-usage
    response.
-6. Use OATS to require reset-aware model-level counter activity in the
-   post-request evaluation and at least one usage log attributed to this
-   fixture's fresh subscription, with all three token fields positive.
+6. Use OATS to require model-level Prometheus liveness in an evaluation after
+   the request and at least one usage log attributed to this fixture's fresh
+   subscription, with all three token fields positive. The Prometheus check is
+   not run-specific: its ten-minute window can include pre-request activity.
 7. Revoke the key and remove that spoke's subscription/policy before continuing.
 
 OATS' ten-minute log lookback cannot match an earlier run because subscription
 names are always fresh and cannot be supplied in configuration. A UUID may remain
 in the prompt/header for diagnostics; no request-UUID match in the log is needed.
-The Prometheus check uses `sum(increase(...[10m]))` to tolerate counter resets;
-exact organization, model, subscription and source identity checks remain in
-Loki.
+The Prometheus check uses per-series `increase(...[10m])` plus a new-series
+fallback to tolerate counter resets and first samples. It is a model-level
+liveness check, not proof that this request incremented Thanos. Exact
+organization, model, subscription and source identity checks remain in Loki.
 
 | Owner / location | Created | Normal removal |
 |---|---|---|

@@ -154,7 +154,9 @@ func TestAIGridObservability(t *testing.T) {
 			redacted := aigrid.Redact(string(output), credentials...)
 			require.NoError(t, os.WriteFile(filepath.Join(caseDir, "oats.log"), []byte(redacted), 0o600))
 			require.NoError(t, runErr,
-				"[%s] OATS: ACM Thanos must show reset-aware model-level counter activity; Hub Loki must show this fixture subscription's usage log with token fields.\n%s",
+				"[%s] OATS: ACM Thanos must show model-level liveness "+
+					"(pre-request activity may satisfy this check); Hub Loki must show "+
+					"this fixture subscription's usage log with token fields.\n%s",
 				s.Context, redacted)
 		})
 	}
