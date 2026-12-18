@@ -55,12 +55,13 @@ func LogQuery(s Spoke) string {
 	return selector + ` | tokens_total > 0 | tokens_prompt > 0 | tokens_completion > 0 | __error__=""`
 }
 
-// RenderCase requires a post-request increase and excludes historical evaluations
-// even when GCX performs a range query. A missing or wrongly attributed series
-// yields no rows; it cannot satisfy the positive OATS count assertion.
+// RenderCase requires a post-request increase in model-level Prometheus usage
+// and a usage record attributed to this run's subscription in Loki. The
+// Prometheus assertion is not run-specific because identity is not a metric
+// dimension; Loki provides the run-specific attribution.
 func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started time.Time) ([]byte, error) {
 	if s.Subscription == "" {
-		return nil, errors.New("a fresh subscription must be created before rendering assertions")
+		return nil, errors.New("a subscription must be configured before rendering assertions")
 	}
 	u, err := url.Parse(s.InferenceURL)
 	if err != nil {
@@ -79,7 +80,7 @@ func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started t
 		attributes = append(attributes, map[string]string{keyField: key, valueField: "^[1-9][0-9]*$"})
 	}
 	return yaml.Marshal(map[string]any{
-		nameField: fmt.Sprintf("%s: ACM Thanos organization metrics and hub Loki usage (%s)", s.Context, runID),
+		nameField: fmt.Sprintf("%s: ACM Thanos model metrics and hub Loki usage (%s)", s.Context, runID),
 		"tags":    []string{"e2e", "ai-grid"},
 		"fixture": map[string]any{"remote": map[string]string{"endpoint": "default"}},
 		"expected": map[string]any{

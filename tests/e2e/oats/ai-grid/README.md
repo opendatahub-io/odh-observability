@@ -2,9 +2,13 @@
 
 `TestAIGridObservability` sends controlled inference traffic through two spoke
 MaaS gateways and checks model-scoped metrics in ACM Thanos and
-organization/subscription-attributed usage logs in hub Loki through OATS.
-Prometheus no longer carries the identity labels; the test subscription's
-`spec.organization.id` is asserted only in Loki.
+run-attributed organization/subscription usage logs in hub Loki through OATS.
+Prometheus is model-scoped; the test subscription's `spec.organization.id` and
+subscription identity are asserted only in Loki. This contract requires the
+MaaS controller telemetry boundary from
+[models-as-a-service#2020](https://github.com/opendatahub-io/models-as-a-service/pull/2020),
+or a release containing that change; do not run it against an older MaaS
+controller.
 
 - [Expected environment and permissions](#expected-test-environment)
 - [Opt in and run locally or in a container](#opt-in-and-run)
@@ -49,6 +53,10 @@ Both spokes require:
   `model` alias. A non-streaming request must return choices and positive prompt
   and completion usage, with total usage equal to their sum. Each request asks
   for at most 16 completion tokens. The URL is used without adding a query string.
+- A MaaS controller release containing the
+  [RHAI-152881 telemetry boundary](https://github.com/opendatahub-io/models-as-a-service/pull/2020).
+  Prometheus usage metrics must be model-scoped, while organization and
+  subscription attribution must be available in usage-log structured metadata.
 - MaaS organization capture enabled for logs. Usage-log forwarding
   must reach hub Loki with `cluster_name`, `cluster_id`, `organization_id`,
   `subscription`, `model`, `response_type`, and token fields `tokens_total`,
@@ -269,10 +277,11 @@ checks before inference begins. It then runs the spokes sequentially:
    token rate limit of 10,000 per minute and priority `-100`.
 3. Wait for parent readiness and current downstream token-policy enforcement.
 4. Mint a one-hour ephemeral key and verify it is bound to that subscription.
-5. Require a zero pre-request counter baseline and send one inference request
-   with a successful, consistent positive-usage response.
-6. Use OATS to require an increased attributed counter and at least one attributed
-   successful usage log with all three token fields positive.
+5. Record the model-level pre-request counter baseline and send one inference
+   request with a successful, consistent positive-usage response.
+6. Use OATS to require a model-level counter increase and at least one usage log
+   attributed to this fixture's fresh subscription, with all three token fields
+   positive.
 7. Revoke the key and remove that spoke's subscription/policy before continuing.
 
 OATS' ten-minute log lookback cannot match an earlier run because subscription

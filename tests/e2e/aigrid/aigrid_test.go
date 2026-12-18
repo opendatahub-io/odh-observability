@@ -191,11 +191,20 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 }
 
 func TestQueryEscaping(t *testing.T) {
-	s := validConfig().Spokes[0]
-	s.ModelLabel = "model\"} or vector(1) #\n"
-	q := CounterQuery(s, "authorized_hits")
-	require.Contains(t, q, `model="model\"} or vector(1) #\n"`)
-	require.NotContains(t, q, "#\n", "a literal newline must not escape the matcher")
+	t.Run("Prometheus label", func(t *testing.T) {
+		s := validConfig().Spokes[0]
+		s.ModelLabel = "model\"} or vector(1) #\n"
+		q := CounterQuery(s, "authorized_hits")
+		require.Contains(t, q, `model="model\"} or vector(1) #\n"`)
+		require.NotContains(t, q, "#\n", "a literal newline must not escape the matcher")
+	})
+	t.Run("Loki stream label", func(t *testing.T) {
+		s := validConfig().Spokes[0]
+		s.OrganizationID = "org\"} or vector(1) #\n"
+		q := LogQuery(s)
+		require.Contains(t, q, `organization_id="org\"} or vector(1) #\n"`)
+		require.NotContains(t, q, "#\n", "a literal newline must not escape the matcher")
+	})
 }
 
 func TestGCXUsesOnlyTemporaryGrafanaAndNamedDatasources(t *testing.T) {

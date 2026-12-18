@@ -127,8 +127,7 @@ func TestAIGridObservability(t *testing.T) {
 			credentials = append(credentials, apiKey)
 			s = fixture.Spoke
 			baseline, err := grafana.Number(t.Context(), aigrid.CounterQuery(s, cfg.MetricNameRE), true)
-			require.NoError(t, err, "[%s] ACM Thanos organization counter baseline", s.Context)
-			require.Zero(t, baseline, "[%s] a fresh subscription must have no preexisting inference traffic", s.Context)
+			require.NoError(t, err, "[%s] ACM Thanos model counter baseline", s.Context)
 			runID := strings.TrimPrefix(fixture.Name, "aigrid-")
 			started := time.Now()
 			inferenceClient, err := aigrid.HTTPClient(s.CAFile)
@@ -157,7 +156,7 @@ func TestAIGridObservability(t *testing.T) {
 			redacted := aigrid.Redact(string(output), credentials...)
 			require.NoError(t, os.WriteFile(filepath.Join(caseDir, "oats.log"), []byte(redacted), 0o600))
 			require.NoError(t, runErr,
-				"[%s] OATS: ACM Thanos must show a new organization counter sample; Hub Loki must show this fresh subscription's usage log with token fields.\n%s",
+				"[%s] OATS: ACM Thanos must show a model-level counter increase; Hub Loki must show this fixture subscription's usage log with token fields.\n%s",
 				s.Context, redacted)
 		})
 	}

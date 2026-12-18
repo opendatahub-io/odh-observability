@@ -192,7 +192,7 @@ func TestFixturesHaveDistinctRunIdentities(t *testing.T) {
 	s := validConfig().Spokes[0]
 	s.Subscription = ""
 	_, err := RenderCase(s, "authorized_hits", "run", 0, time.Now())
-	require.ErrorContains(t, err, "fresh subscription")
+	require.ErrorContains(t, err, "subscription must be configured")
 }
 
 func TestMaaSManagementUsesExplicitContextAndEndpointCA(t *testing.T) {
