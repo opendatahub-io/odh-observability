@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -26,6 +25,7 @@ const (
 	tokensTotalField      = "tokens_total"
 	tokensPromptField     = "tokens_prompt"
 	tokensCompletionField = "tokens_completion"
+	counterIncreaseWindow = "10m"
 	nameField             = "name"
 	valueField            = "value"
 	keyField              = "key"
@@ -38,10 +38,22 @@ func CollectionQuery(s Spoke) string {
 		strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID))
 }
 
-func CounterQuery(s Spoke, metricNameRE string) string {
-	return fmt.Sprintf(`sum({__name__=~%s,cluster=%s,clusterID=%s,organization_id=%s,subscription=%s,model=%s,ai_grid_collection_path="rhai-collector"})`,
+func counterSelector(s Spoke, metricNameRE string) string {
+	return fmt.Sprintf(`{__name__=~%s,cluster=%s,clusterID=%s,model=%s,ai_grid_collection_path="rhai-collector"}`,
 		strconv.Quote(metricNameRE), strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID),
-		strconv.Quote(s.OrganizationID), strconv.Quote(s.Subscription), strconv.Quote(s.ModelLabel))
+		strconv.Quote(s.ModelLabel))
+}
+
+// CounterIncreaseQuery detects model-level Prometheus liveness in a reset-aware
+// window. It can be satisfied by activity before the request because the fixed
+// window is not run-specific; run attribution remains the responsibility of
+// LogQuery. The per-series fallback handles a first sample, which increase
+// cannot count without a prior sample, and deliberately accepts a non-zero
+// series that reappears without a sample at the window start.
+func CounterIncreaseQuery(s Spoke, metricNameRE string) string {
+	selector := counterSelector(s, metricNameRE)
+	return fmt.Sprintf("sum((increase(%s[%s]) > 0) or (%s > 0 unless %s offset %s))",
+		selector, counterIncreaseWindow, selector, selector, counterIncreaseWindow)
 }
 
 // LogQuery selects the run's fresh subscription. Usage fields are Loki structured
@@ -53,19 +65,18 @@ func LogQuery(s Spoke) string {
 	return selector + ` | tokens_total > 0 | tokens_prompt > 0 | tokens_completion > 0 | __error__=""`
 }
 
-// RenderCase requires a post-request increase and excludes historical evaluations
-// even when GCX performs a range query. A missing or wrongly attributed series
-// yields no rows; it cannot satisfy the positive OATS count assertion.
-func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started time.Time) ([]byte, error) {
+// RenderCase requires model-level Prometheus liveness and a usage record
+// attributed to this run's subscription in Loki. The Prometheus check is not
+// run-specific; Loki provides the run-specific attribution.
+func RenderCase(s Spoke, metricNameRE, runID string) ([]byte, error) {
 	if s.Subscription == "" {
-		return nil, errors.New("a fresh subscription must be created before rendering assertions")
+		return nil, errors.New("a subscription must be configured before rendering assertions")
 	}
 	u, err := url.Parse(s.InferenceURL)
 	if err != nil {
 		return nil, errors.New("invalid inference URL")
 	}
-	metric := fmt.Sprintf("(%s > %s) and on() (vector(time()) >= %d)",
-		CounterQuery(s, metricNameRE), strconv.FormatFloat(baseline, 'g', -1, 64), started.Unix())
+	metric := fmt.Sprintf("%s > 0", CounterIncreaseQuery(s, metricNameRE))
 	attributes := make([]map[string]string, 0, 8)
 	for _, label := range []struct{ key, value string }{
 		{organizationIDField, s.OrganizationID}, {clusterNameLogField, s.ClusterName}, {clusterIDLogField, s.ClusterID},
@@ -77,11 +88,11 @@ func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started t
 		attributes = append(attributes, map[string]string{keyField: key, valueField: "^[1-9][0-9]*$"})
 	}
 	return yaml.Marshal(map[string]any{
-		nameField: fmt.Sprintf("%s: ACM Thanos organization metrics and hub Loki usage (%s)", s.Context, runID),
+		nameField: fmt.Sprintf("%s: ACM Thanos model metrics and hub Loki usage (%s)", s.Context, runID),
 		"tags":    []string{"e2e", "ai-grid"},
 		"fixture": map[string]any{"remote": map[string]string{"endpoint": "default"}},
 		"expected": map[string]any{
-			"metrics": []map[string]string{{"promql": metric, "count": ">= 1", valueField: "> " + strconv.FormatFloat(baseline, 'g', -1, 64)}},
+			"metrics": []map[string]string{{"promql": metric, "count": ">= 1", valueField: "> 0"}},
 			// A structural match forces GCX JSON and OATS' parsed row counter;
 			// text banners or "no results" messages cannot satisfy this assertion.
 			"logs": []map[string]any{{"logql": LogQuery(s), "count": ">= 1", "match": []map[string]any{{

@@ -142,8 +142,9 @@ func (g Grafana) Number(ctx context.Context, query string, emptyIsZero bool) (fl
 }
 
 // Infer sends exactly one non-streaming request to the configured URL unchanged.
-// The fresh subscription bound to apiKey identifies this run's telemetry.
-// No retry is performed: retrying a POST would add unaccounted inference traffic.
+// The fresh subscription bound to apiKey identifies this run in usage logs;
+// Prometheus metrics remain model-scoped. No retry is performed: retrying a POST
+// would add unaccounted inference traffic.
 func Infer(ctx context.Context, client *http.Client, s Spoke, apiKey, runID string) error {
 	body, err := json.Marshal(map[string]any{
 		modelField: s.Model, "stream": false, "max_tokens": 16,
