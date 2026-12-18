@@ -58,6 +58,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Initialize SARIF status
+        run: |
+          mkdir -p "${RUNNER_TEMP}/kube-linter"
+          printf 'sarif-ready=false\n' > "${RUNNER_TEMP}/kube-linter/status"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -77,12 +81,22 @@ jobs:
             exit 1
           }
           make "lint-manifests/$LINT_PROFILE"
-      - name: Upload kube-linter SARIF
-        if: ${{ !cancelled() && steps.lint.outputs.sarif-ready == 'true' }}
+      - name: Record SARIF status
+        if: ${{ always() && !cancelled() }}
+        run: |
+          shopt -s nullglob
+          reports=("${RUNNER_TEMP}/kube-linter"/*.sarif)
+          if ((${#reports[@]} > 0)); then
+            printf 'sarif-ready=true\n' > "${RUNNER_TEMP}/kube-linter/status"
+          else
+            printf 'sarif-ready=false\n' > "${RUNNER_TEMP}/kube-linter/status"
+          fi
+      - name: Upload kube-linter artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kube-linter-sarif-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/kube-linter/*.sarif
+          path: ${{ runner.temp }}/kube-linter
           if-no-files-found: error
           retention-days: 1
 
@@ -104,17 +118,33 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - name: Download kube-linter SARIF
-        id: download
-        # A render/report failure can leave no artifact; preserve the lint
-        # failure without creating a second misleading upload failure.
-        continue-on-error: true
+      - name: Download kube-linter artifact
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: kube-linter-sarif-${{ strategy.job-index }}
           path: ${{ runner.temp }}/kube-linter
+      - name: Read SARIF status
+        id: report
+        run: |
+          status_file="${RUNNER_TEMP}/kube-linter/status"
+          [ -f "$status_file" ] || {
+            echo 'missing SARIF status file' >&2
+            exit 1
+          }
+          case "$(cat "$status_file")" in
+            sarif-ready=true)
+              printf 'ready=true\n' >> "$GITHUB_OUTPUT"
+              ;;
+            sarif-ready=false)
+              printf 'ready=false\n' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo 'invalid SARIF status file' >&2
+              exit 1
+              ;;
+          esac
       - name: Upload kube-linter SARIF
-        if: ${{ steps.download.outcome == 'success' }}
+        if: ${{ steps.report.outputs.ready == 'true' }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/kube-linter

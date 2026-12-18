@@ -20,11 +20,17 @@ trap 'rm -rf -- "$fixture_dir"' EXIT
 
 [ -f "$config" ] || { printf 'missing kube-linter config: %s\n' "$config" >&2; exit 2; }
 
+safe_log() {
+  printf '%s\n' "$1" | sed 's/[[:cntrl:]]/ /g; s/##\[/# #[/g; s/^/kube-linter:   /'
+}
+
 configured_custom_checks="$(sed -n 's/^  - name: "\([^"]*\)"$/\1/p' "$config")"
 expected_custom_check_text="$(printf '%s\n' "${expected_custom_checks[@]}")"
 if [ "$configured_custom_checks" != "$expected_custom_check_text" ]; then
-  printf 'custom-check list does not match fixture coverage\nexpected:\n%s\nconfigured:\n%s\n' \
-    "$expected_custom_check_text" "$configured_custom_checks" >&2
+  printf 'custom-check list does not match fixture coverage\nexpected:\n' >&2
+  safe_log "$expected_custom_check_text" >&2
+  printf 'configured:\n' >&2
+  safe_log "$configured_custom_checks" >&2
   exit 1
 fi
 
@@ -78,16 +84,19 @@ run_control() {
   set -e
 
   if grep -qF 'no valid objects found' <<<"$output"; then
-    printf 'FAIL %s: fixture produced no valid objects\n%s\n' "$label" "$output" >&2
+    printf 'FAIL %s: fixture produced no valid objects\n' "$label" >&2
+    safe_log "$output" >&2
     return 1
   fi
   if grep -qF 'error evaluating CEL check expression:' <<<"$output"; then
-    printf 'FAIL %s: fixture produced a CEL evaluation error\n%s\n' "$label" "$output" >&2
+    printf 'FAIL %s: fixture produced a CEL evaluation error\n' "$label" >&2
+    safe_log "$output" >&2
     return 1
   fi
   if [ "$status" -ne "$expected_status" ]; then
-    printf 'FAIL %s: expected exit %s, got %s\n%s\n' \
-      "$label" "$expected_status" "$status" "$output" >&2
+    printf 'FAIL %s: expected exit %s, got %s\n' \
+      "$label" "$expected_status" "$status" >&2
+    safe_log "$output" >&2
     return 1
   fi
 
@@ -95,9 +104,10 @@ run_control() {
   total_count="$(grep -cF 'check: ' <<<"$output" || true)"
   if [ "$check_count" -ne "$expected_check_count" ] ||
     [ "$total_count" -ne "$expected_total_count" ]; then
-    printf 'FAIL %s: expected %s %s finding(s), %s total; got %s, %s total\n%s\n' \
+    printf 'FAIL %s: expected %s %s finding(s), %s total; got %s, %s total\n' \
       "$label" "$expected_check_count" "$expected_check" "$expected_total_count" \
-      "$check_count" "$total_count" "$output" >&2
+      "$check_count" "$total_count" >&2
+    safe_log "$output" >&2
     return 1
   fi
 

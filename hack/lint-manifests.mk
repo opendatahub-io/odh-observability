@@ -17,8 +17,8 @@ HELM_BASE_RENDER_ARGS = \
 	--include-crds \
 	--set-string 'operatorNamespace=$(NAMESPACE)' \
 	--set-string 'monitoringNamespace=$(MONITORING_NAMESPACE)' \
-	--set-string 'image.repository=$(firstword $(subst :, ,$(IMG)))' \
-	--set-string 'image.tag=$(lastword $(subst :, ,$(IMG)))'
+	--set-string 'image.repository=$(IMG_REPOSITORY)' \
+	--set-string 'image.tag=$(IMG_TAG)'
 
 HELM_OPTIONAL_RENDER_ARGS = \
 	--set-string 'otelOperatorNamespace=opentelemetry-operator' \
