@@ -96,7 +96,7 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 	c := validConfig()
 	for _, s := range c.Spokes {
 		t.Run(s.Context, func(t *testing.T) {
-			data, err := RenderCase(s, c.MetricNameRE, "unique-run", 42, time.Unix(1800000000, 0))
+			data, err := RenderCase(s, c.MetricNameRE, "unique-run", time.Unix(1800000000, 0))
 			require.NoError(t, err)
 			var doc struct {
 				Expected struct {
@@ -138,9 +138,11 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 			require.Contains(t, metric.PromQL, fmt.Sprintf(`cluster=%q,clusterID=%q`, s.ClusterName, s.ClusterID))
 			require.Contains(t, log.LogQL, fmt.Sprintf(`cluster_name=%q,cluster_id=%q`, s.ClusterName, s.ClusterID))
 			require.Contains(t, metric.PromQL, `ai_grid_collection_path="rhai-collector"`)
-			require.Contains(t, metric.PromQL, "> 42")
+			require.Contains(t, metric.PromQL, "sum(increase(")
+			require.Contains(t, metric.PromQL, "[10m]))")
+			require.Contains(t, metric.PromQL, "> 0")
 			require.Contains(t, metric.PromQL, "vector(time()) >= 1800000000")
-			require.Equal(t, "> 42", metric.Value)
+			require.Equal(t, "> 0", metric.Value)
 			require.Equal(t, ">= 1", metric.Count)
 			require.Equal(t, ">= 1", log.Count)
 			require.NotContains(t, log.LogQL, "unique-run", "run correlation is the fresh subscription, not the request URL")

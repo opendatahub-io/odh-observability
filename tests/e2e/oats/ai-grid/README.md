@@ -277,17 +277,19 @@ checks before inference begins. It then runs the spokes sequentially:
    token rate limit of 10,000 per minute and priority `-100`.
 3. Wait for parent readiness and current downstream token-policy enforcement.
 4. Mint a one-hour ephemeral key and verify it is bound to that subscription.
-5. Record the model-level pre-request counter baseline and send one inference
-   request with a successful, consistent positive-usage response.
-6. Use OATS to require a model-level counter increase and at least one usage log
-   attributed to this fixture's fresh subscription, with all three token fields
-   positive.
+5. Send one inference request with a successful, consistent positive-usage
+   response.
+6. Use OATS to require reset-aware model-level counter activity in the
+   post-request evaluation and at least one usage log attributed to this
+   fixture's fresh subscription, with all three token fields positive.
 7. Revoke the key and remove that spoke's subscription/policy before continuing.
 
 OATS' ten-minute log lookback cannot match an earlier run because subscription
 names are always fresh and cannot be supplied in configuration. A UUID may remain
 in the prompt/header for diagnostics; no request-UUID match in the log is needed.
-Exact organization, model, subscription and source identity checks remain in place.
+The Prometheus check uses `sum(increase(...[10m]))` to tolerate counter resets;
+exact organization, model, subscription and source identity checks remain in
+Loki.
 
 | Owner / location | Created | Normal removal |
 |---|---|---|

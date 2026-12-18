@@ -26,6 +26,7 @@ const (
 	tokensTotalField      = "tokens_total"
 	tokensPromptField     = "tokens_prompt"
 	tokensCompletionField = "tokens_completion"
+	counterIncreaseWindow = "10m"
 	nameField             = "name"
 	valueField            = "value"
 	keyField              = "key"
@@ -41,9 +42,20 @@ func CollectionQuery(s Spoke) string {
 // CounterQuery selects model-level Prometheus usage. Identity fields are not
 // Prometheus labels; organization and subscription attribution remains in Loki.
 func CounterQuery(s Spoke, metricNameRE string) string {
-	return fmt.Sprintf(`sum({__name__=~%s,cluster=%s,clusterID=%s,model=%s,ai_grid_collection_path="rhai-collector"})`,
+	return fmt.Sprintf("sum(%s)", counterSelector(s, metricNameRE))
+}
+
+func counterSelector(s Spoke, metricNameRE string) string {
+	return fmt.Sprintf(`{__name__=~%s,cluster=%s,clusterID=%s,model=%s,ai_grid_collection_path="rhai-collector"}`,
 		strconv.Quote(metricNameRE), strconv.Quote(s.ClusterName), strconv.Quote(s.ClusterID),
 		strconv.Quote(s.ModelLabel))
+}
+
+// CounterIncreaseQuery detects model-level counter activity in a reset-aware
+// window. Identity fields are not Prometheus labels; run attribution remains
+// the responsibility of LogQuery.
+func CounterIncreaseQuery(s Spoke, metricNameRE string) string {
+	return fmt.Sprintf("sum(increase(%s[%s]))", counterSelector(s, metricNameRE), counterIncreaseWindow)
 }
 
 // LogQuery selects the run's fresh subscription. Usage fields are Loki structured
@@ -55,11 +67,11 @@ func LogQuery(s Spoke) string {
 	return selector + ` | tokens_total > 0 | tokens_prompt > 0 | tokens_completion > 0 | __error__=""`
 }
 
-// RenderCase requires a post-request increase in model-level Prometheus usage
-// and a usage record attributed to this run's subscription in Loki. The
-// Prometheus assertion is not run-specific because identity is not a metric
-// dimension; Loki provides the run-specific attribution.
-func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started time.Time) ([]byte, error) {
+// RenderCase requires reset-aware model-level Prometheus counter activity in a
+// post-request evaluation and a usage record attributed to this run's
+// subscription in Loki. The Prometheus assertion is not run-specific because
+// identity is not a metric dimension; Loki provides the run-specific attribution.
+func RenderCase(s Spoke, metricNameRE, runID string, started time.Time) ([]byte, error) {
 	if s.Subscription == "" {
 		return nil, errors.New("a subscription must be configured before rendering assertions")
 	}
@@ -67,8 +79,8 @@ func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started t
 	if err != nil {
 		return nil, errors.New("invalid inference URL")
 	}
-	metric := fmt.Sprintf("(%s > %s) and on() (vector(time()) >= %d)",
-		CounterQuery(s, metricNameRE), strconv.FormatFloat(baseline, 'g', -1, 64), started.Unix())
+	metric := fmt.Sprintf("(%s > 0) and on() (vector(time()) >= %d)",
+		CounterIncreaseQuery(s, metricNameRE), started.Unix())
 	attributes := make([]map[string]string, 0, 8)
 	for _, label := range []struct{ key, value string }{
 		{organizationIDField, s.OrganizationID}, {clusterNameLogField, s.ClusterName}, {clusterIDLogField, s.ClusterID},
@@ -84,7 +96,7 @@ func RenderCase(s Spoke, metricNameRE, runID string, baseline float64, started t
 		"tags":    []string{"e2e", "ai-grid"},
 		"fixture": map[string]any{"remote": map[string]string{"endpoint": "default"}},
 		"expected": map[string]any{
-			"metrics": []map[string]string{{"promql": metric, "count": ">= 1", valueField: "> " + strconv.FormatFloat(baseline, 'g', -1, 64)}},
+			"metrics": []map[string]string{{"promql": metric, "count": ">= 1", valueField: "> 0"}},
 			// A structural match forces GCX JSON and OATS' parsed row counter;
 			// text banners or "no results" messages cannot satisfy this assertion.
 			"logs": []map[string]any{{"logql": LogQuery(s), "count": ">= 1", "match": []map[string]any{{
