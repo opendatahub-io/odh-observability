@@ -238,7 +238,8 @@ if [ -n "$sarif_dir" ]; then
   # Scanning category still uses the real profile name via
   # automationDetails.id below.
   sarif_name="${profile//\//-}"
-  jq --arg profile "$profile" --arg entry "$entry" '
+  sarif_tmp="$sarif_dir/$sarif_name.sarif.tmp"
+  if ! jq --arg profile "$profile" --arg entry "$entry" '
     def loc($k): [.locations[0].logicalLocations[]? | select(.kind == $k) | .name] | first // "";
     .runs[0].automationDetails.id = "kube-linter/\($profile)/"
     | .runs[0].results |= ((. // []) | map(
@@ -246,7 +247,14 @@ if [ -n "$sarif_dir" ]; then
           ((.ruleId // "") + ":" + (loc("GVK/Kind") + "/" + loc("Object Namespace") + "/" + loc("Object Name"))
             + ":" + ((.message.text // "") | gsub("\\s+"; " ")))
         | .locations |= ((. // []) | map(.physicalLocation.artifactLocation.uri = $entry))))
-  ' "$report" > "$sarif_dir/$sarif_name.sarif" || die "cannot write the SARIF report"
+  ' "$report" > "$sarif_tmp"; then
+    rm -f -- "$sarif_tmp"
+    die "cannot write the SARIF report"
+  fi
+  if ! mv -- "$sarif_tmp" "$sarif_dir/$sarif_name.sarif"; then
+    rm -f -- "$sarif_tmp"
+    die "cannot publish the SARIF report"
+  fi
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'sarif-ready=true\n' >> "$GITHUB_OUTPUT" || die "cannot publish the SARIF step output"
   fi

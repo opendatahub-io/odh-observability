@@ -9,6 +9,9 @@ IMAGE_BUILDER ?= podman
 IMG_LAST_SEGMENT := $(lastword $(subst /, ,$(IMG)))
 IMG_TAG := $(if $(findstring :,$(IMG_LAST_SEGMENT)),$(lastword $(subst :, ,$(IMG_LAST_SEGMENT))),)
 IMG_REPOSITORY := $(if $(IMG_TAG),$(patsubst %:$(IMG_TAG),%,$(IMG)),$(IMG))
+ifeq (,$(IMG_TAG))
+$(error IMG must include an explicit tag: $(IMG))
+endif
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
