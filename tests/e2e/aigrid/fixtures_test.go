@@ -191,7 +191,7 @@ func TestFixturesHaveDistinctRunIdentities(t *testing.T) {
 	}
 	s := validConfig().Spokes[0]
 	s.Subscription = ""
-	_, err := RenderCase(s, "authorized_hits", "run", time.Now())
+	_, err := RenderCase(s, "authorized_hits", "run")
 	require.ErrorContains(t, err, "subscription must be configured")
 }
 

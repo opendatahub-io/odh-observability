@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -47,9 +46,10 @@ func counterSelector(s Spoke, metricNameRE string) string {
 
 // CounterIncreaseQuery detects model-level Prometheus liveness in a reset-aware
 // window. It can be satisfied by activity before the request because the fixed
-// window may reach before the start gate; run attribution remains the
-// responsibility of LogQuery. The per-series fallback handles a first sample,
-// which increase cannot count without a prior sample.
+// window is not run-specific; run attribution remains the responsibility of
+// LogQuery. The per-series fallback handles a first sample, which increase
+// cannot count without a prior sample, and deliberately accepts a non-zero
+// series that reappears without a sample at the window start.
 func CounterIncreaseQuery(s Spoke, metricNameRE string) string {
 	selector := counterSelector(s, metricNameRE)
 	return fmt.Sprintf("sum((increase(%s[%s]) > 0) or (%s > 0 unless %s offset %s))",
@@ -65,11 +65,10 @@ func LogQuery(s Spoke) string {
 	return selector + ` | tokens_total > 0 | tokens_prompt > 0 | tokens_completion > 0 | __error__=""`
 }
 
-// RenderCase requires model-level Prometheus liveness in an evaluation after
-// the request and a usage record attributed to this run's subscription in Loki.
-// The Prometheus check may include pre-request activity and is not run-specific;
-// Loki provides the run-specific attribution.
-func RenderCase(s Spoke, metricNameRE, runID string, started time.Time) ([]byte, error) {
+// RenderCase requires model-level Prometheus liveness and a usage record
+// attributed to this run's subscription in Loki. The Prometheus check is not
+// run-specific; Loki provides the run-specific attribution.
+func RenderCase(s Spoke, metricNameRE, runID string) ([]byte, error) {
 	if s.Subscription == "" {
 		return nil, errors.New("a subscription must be configured before rendering assertions")
 	}
@@ -77,8 +76,7 @@ func RenderCase(s Spoke, metricNameRE, runID string, started time.Time) ([]byte,
 	if err != nil {
 		return nil, errors.New("invalid inference URL")
 	}
-	metric := fmt.Sprintf("(%s > 0) and on() (vector(time()) >= %d)",
-		CounterIncreaseQuery(s, metricNameRE), started.Unix())
+	metric := fmt.Sprintf("%s > 0", CounterIncreaseQuery(s, metricNameRE))
 	attributes := make([]map[string]string, 0, 8)
 	for _, label := range []struct{ key, value string }{
 		{organizationIDField, s.OrganizationID}, {clusterNameLogField, s.ClusterName}, {clusterIDLogField, s.ClusterID},

@@ -126,7 +126,6 @@ func TestAIGridObservability(t *testing.T) {
 			require.NoError(t, err, "[%s] prepare isolated MaaS traffic", s.Context)
 			credentials = append(credentials, apiKey)
 			s = fixture.Spoke
-			started := time.Now()
 			runID := strings.TrimPrefix(fixture.Name, "aigrid-")
 			inferenceClient, err := aigrid.HTTPClient(s.CAFile)
 			require.NoError(t, err)
@@ -136,7 +135,7 @@ func TestAIGridObservability(t *testing.T) {
 			// Numeric index avoids treating a caller-controlled context as a file path.
 			caseDir := filepath.Join(artifacts, fmt.Sprintf("spoke-%d", i+1))
 			require.NoError(t, os.Mkdir(caseDir, 0o750))
-			caseYAML, err := aigrid.RenderCase(s, cfg.MetricNameRE, runID, started)
+			caseYAML, err := aigrid.RenderCase(s, cfg.MetricNameRE, runID)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(filepath.Join(caseDir, "oats-case.yaml"), caseYAML, 0o600))
 			require.NoError(t, os.WriteFile(filepath.Join(caseDir, "oats-config.yaml"),
@@ -155,8 +154,8 @@ func TestAIGridObservability(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(caseDir, "oats.log"), []byte(redacted), 0o600))
 			require.NoError(t, runErr,
 				"[%s] OATS: ACM Thanos must show model-level liveness "+
-					"(pre-request activity may satisfy this check); Hub Loki must show "+
-					"this fixture subscription's usage log with token fields.\n%s",
+					"(pre-request or reappearing-series activity may satisfy this check); "+
+					"Hub Loki must show this fixture subscription's usage log with token fields.\n%s",
 				s.Context, redacted)
 		})
 	}

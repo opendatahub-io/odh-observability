@@ -96,7 +96,7 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 	c := validConfig()
 	for _, s := range c.Spokes {
 		t.Run(s.Context, func(t *testing.T) {
-			data, err := RenderCase(s, c.MetricNameRE, "unique-run", time.Unix(1800000000, 0))
+			data, err := RenderCase(s, c.MetricNameRE, "unique-run")
 			require.NoError(t, err)
 			var doc struct {
 				Expected struct {
@@ -143,7 +143,7 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 			require.Contains(t, metric.PromQL, "unless")
 			require.Contains(t, metric.PromQL, "offset 10m")
 			require.Contains(t, metric.PromQL, "> 0")
-			require.Contains(t, metric.PromQL, "vector(time()) >= 1800000000")
+			require.NotContains(t, metric.PromQL, "vector(time())")
 			require.Equal(t, "> 0", metric.Value)
 			require.Equal(t, ">= 1", metric.Count)
 			require.Equal(t, ">= 1", log.Count)
