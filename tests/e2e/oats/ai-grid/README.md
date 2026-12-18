@@ -1,4 +1,4 @@
-# AI Grid metrics and usage logs (RHAI-13673)
+# AI Grid metrics and usage logs
 
 `TestAIGridObservability` sends controlled inference traffic through two spoke
 MaaS gateways and checks organization-attributed metrics in ACM Thanos and usage
@@ -332,8 +332,14 @@ reverse proxy on **each spoke**, exposed by an edge-terminated OpenShift Route:
 runner -> HTTPS Route (router certificate) -> proxy -> HTTP MaaS Gateway Service
 ```
 
-Prepare this outside the suite with permission to create a Namespace, ConfigMap,
-Pod, Service and Route on each spoke:
+Prepare this outside the suite with permission to create a Namespace,
+NetworkPolicy, ConfigMap, Pod, Service and Route on each spoke.
+
+The access suite provides a [checked-in proxy template and copyable setup and
+cleanup commands](../../ai-grid-access/README.md#temporary-gateway-proxy) for this
+same Gateway-preserving workaround. When using it for this OATS suite, update
+the nested `spokes[].maas.apiURL` field as shown below; the access suite uses the
+flatter `spokes[].apiURL` schema.
 
 1. Create a dedicated temporary namespace containing the proxy configuration,
    a proxy Pod and its Service. Use an approved image that runs under the
@@ -389,9 +395,12 @@ restoration of the original resource baseline.
 An ordinary setup or assertion failure still runs registered `t.Cleanup` handlers,
 including partial setup. Each spoke gets an independent three-minute cleanup
 context; hub Grafana namespace deletion gets five minutes. Key revocation happens
-before subscription and auth-policy deletion. An ambiguous mint response triggers
-an exact-ownership metadata search, including ephemeral keys. Cleanup failures
-are reported as test failures, even if the OATS assertions passed.
+before subscription and auth-policy deletion. This is the same key fixture used
+by the persona access suite. Mint validation requires the returned name,
+subscription and ephemeral flag to match. An ambiguous mint response triggers
+an exact-ownership metadata search, including ephemeral keys. Cleanup retains
+the subscription and policy while key revocation is unconfirmed, and reports
+cleanup failures even if the OATS assertions passed.
 
 There is no keep-fixtures mode for this suite. Legacy `NO_CLEANUP` or
 `cleanup-test-state` settings do not disable its cleanup. A killed process,
