@@ -14,6 +14,8 @@ endif
 SHELL = /usr/bin/env bash -o pipefail
 .SHELLFLAGS = -ec
 
+include hack/lint-manifests.mk
+
 .PHONY: all
 all: build
 
