@@ -33,6 +33,10 @@ kube-linter: GOFLAGS= GOWORK=off GOTOOLCHAIN=auto go run golang.stackrox.io/kube
 
 The executable version source of truth is
 `hack/kube-linter-versions.env`; the commands above show its current values.
+The lint engine deliberately uses `go run module@version` rather than the
+repository's mutable PATH tools so Helm, yq, and kube-linter are resolved from
+the exact pinned module versions. The stream-filter yq pin is intentionally
+separate from the Makefile's local yq v4.53.2 target.
 
 The check candidates were adapted from the RHAI kube-linter skill baseline,
 attributed to the OpenDataHub operator configuration:
@@ -46,23 +50,29 @@ deploys `charts/odh-observability` with release `odh-observability`,
 namespace `opendatahub`, `operatorNamespace=opendatahub`, and
 `monitoringNamespace=opendatahub`.
 
-## Approved manifest scope
+## Linted scope
 
-The exact approved scope is:
+The enforced kube-linter scope is the shipped Helm chart at
+`charts/odh-observability`.
 
-1. The shipped Helm chart at `charts/odh-observability`.
-2. The 68 embedded controller resource templates at
-   `internal/controller/resources/*.tmpl.yaml`.
+The 68 embedded controller resource templates at
+`internal/controller/resources/*.tmpl.yaml` are approved for future coverage,
+but are not linted by this onboarding. They are an explicit cluster-dependent
+coverage gap, not an enforced part of the current kube-linter scope.
 
 The Helm chart is linted through two external-render profiles:
 
 | Profile | Render inputs | Objects |
 | --- | --- | ---: |
 | `helm/deploy` | Documented `make deploy` values, CRDs included | 14 |
-| `helm/optional` | `helm/deploy` plus `otelOperatorNamespace=opentelemetry-operator` and `metrics.serviceMonitor.enabled=true` | 18 |
+| `helm/optional` | Optional cert-manager RBAC and ServiceMonitor resources; runs the default RHOBS API variant and a coreos-compatible ServiceMonitor variant | 18 per render |
 
-The optional profile exercises the conditional cert-manager RBAC and
-ServiceMonitor resources. Both profiles use the committed
+The optional profile target exercises the conditional cert-manager RBAC and
+ServiceMonitor resources in two renders. Its first render uses the chart
+default `monitoring.rhobs/v1` API. Its second render sets
+`metrics.serviceMonitor.apiVersion=monitoring.coreos.com/v1` so kube-linter's
+`dangling-servicemonitor` check is exercised against the GVK it supports.
+Both profiles use the committed
 `charts/odh-observability/Chart.yaml` as the SARIF entry file; rendered output
 is streamed and never checked in.
 
@@ -88,7 +98,8 @@ namespaces, secrets, and cluster discovery. No checked-in command renders a
 complete production profile without cluster-derived inputs. Raw `.tmpl.yaml`
 files are therefore not passed to kube-linter: doing so would lint Go template
 syntax rather than Kubernetes objects. Existing Go template contract tests
-remain the validation for these templates.
+remain the validation for these templates until a complete render profile is
+available.
 
 The following are intentionally outside the approved scope:
 
@@ -152,6 +163,7 @@ finding and a negative control that must exit 0 silently:
 hack/kube-linter/fixtures/no-system-group-binding-{positive,negative}.yaml
 hack/kube-linter/fixtures/sa-subject-namespace-{positive,negative}.yaml
 hack/kube-linter/fixtures/sa-subject-exists-{positive,negative}.yaml
+hack/kube-linter/fixtures/sa-subject-exists-explicit-namespace-positive.yaml
 hack/kube-linter/fixtures/sa-subject-exists-cluster-role-binding-positive.yaml
 hack/kube-linter/fixtures/sa-subject-exists-no-service-account-positive.yaml
 ```
@@ -166,6 +178,11 @@ absent ServiceAccount is also reported.
 - The Helm profiles cover the documented deployment values and the approved
   conditional resources. Other value combinations, cluster-provided objects,
   admission mutations, and platform defaults are not statically proven.
+- The chart's default ServiceMonitor API is `monitoring.rhobs/v1`, while
+  kube-linter v0.8.3's `dangling-servicemonitor` check recognizes
+  `monitoring.coreos.com/v1`. The optional profile includes both the shipped
+  RHOBS render and a coreos-compatible render; selector wiring for the default
+  RHOBS object is not asserted by that built-in check.
 - Controller templates are production-shipped but cluster-dependent. Their
   rendered resource set, external CRDs, and runtime-generated objects are not
   asserted by kube-linter in this onboarding. Kube-linter does not validate

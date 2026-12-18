@@ -14,10 +14,13 @@ endif
 SHELL = /usr/bin/env bash -o pipefail
 .SHELLFLAGS = -ec
 
-include hack/lint-manifests.mk
+.DEFAULT_GOAL := all
 
 .PHONY: all
 all: build
+
+##@ Manifest Linting
+include hack/lint-manifests.mk
 
 ##@ General
 

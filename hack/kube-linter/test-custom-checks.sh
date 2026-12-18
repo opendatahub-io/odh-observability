@@ -81,6 +81,10 @@ run_control() {
     printf 'FAIL %s: fixture produced no valid objects\n%s\n' "$label" "$output" >&2
     return 1
   fi
+  if grep -qF 'error evaluating CEL check expression:' <<<"$output"; then
+    printf 'FAIL %s: fixture produced a CEL evaluation error\n%s\n' "$label" "$output" >&2
+    return 1
+  fi
   if [ "$status" -ne "$expected_status" ]; then
     printf 'FAIL %s: expected exit %s, got %s\n%s\n' \
       "$label" "$expected_status" "$status" "$output" >&2
@@ -116,6 +120,9 @@ run_control \
 run_control \
   'sa-subject-exists positive' 1 sa-subject-exists 1 1 \
   "$fixtures/sa-subject-exists-positive.yaml"
+run_control \
+  'sa-subject-exists explicit namespace positive' 1 sa-subject-exists 1 1 \
+  "$fixtures/sa-subject-exists-explicit-namespace-positive.yaml"
 run_control \
   'sa-subject-exists ClusterRoleBinding positive' 1 sa-subject-exists 1 1 \
   "$fixtures/sa-subject-exists-cluster-role-binding-positive.yaml"

@@ -11,26 +11,37 @@ LINT_PROFILES := helm/deploy helm/optional
 .PHONY: lint-manifests print-lint-profiles $(addprefix lint-manifests/,$(LINT_PROFILES))
 
 lint-manifests/helm/deploy:
-	bash ./hack/lint-manifests.sh helm/deploy charts/odh-observability/Chart.yaml \
-	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template odh-observability charts/odh-observability \
-	  --namespace opendatahub \
+	bash ./hack/lint-manifests.sh helm/deploy $(HELM_CHART)/Chart.yaml \
+	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template $(HELM_RELEASE) $(HELM_CHART) \
+	  --namespace $(NAMESPACE) \
 	  --include-crds \
-	  --set-string 'operatorNamespace=opendatahub' \
-	  --set-string 'monitoringNamespace=opendatahub' \
-	  --set-string 'image.repository=quay.io/opendatahub/odh-observability' \
-	  --set-string 'image.tag=odh-stable'
+	  --set-string 'operatorNamespace=$(NAMESPACE)' \
+	  --set-string 'monitoringNamespace=$(MONITORING_NAMESPACE)' \
+	  --set-string 'image.repository=$(firstword $(subst :, ,$(IMG)))' \
+	  --set-string 'image.tag=$(lastword $(subst :, ,$(IMG)))'
 
 lint-manifests/helm/optional:
-	bash ./hack/lint-manifests.sh helm/optional charts/odh-observability/Chart.yaml \
-	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template odh-observability charts/odh-observability \
-	  --namespace opendatahub \
+	bash ./hack/lint-manifests.sh helm/optional $(HELM_CHART)/Chart.yaml \
+	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template $(HELM_RELEASE) $(HELM_CHART) \
+	  --namespace $(NAMESPACE) \
 	  --include-crds \
-	  --set-string 'operatorNamespace=opendatahub' \
-	  --set-string 'monitoringNamespace=opendatahub' \
+	  --set-string 'operatorNamespace=$(NAMESPACE)' \
+	  --set-string 'monitoringNamespace=$(MONITORING_NAMESPACE)' \
 	  --set-string 'otelOperatorNamespace=opentelemetry-operator' \
 	  --set 'metrics.serviceMonitor.enabled=true' \
-	  --set-string 'image.repository=quay.io/opendatahub/odh-observability' \
-	  --set-string 'image.tag=odh-stable'
+	  --set-string 'image.repository=$(firstword $(subst :, ,$(IMG)))' \
+	  --set-string 'image.tag=$(lastword $(subst :, ,$(IMG)))'
+	bash ./hack/lint-manifests.sh helm/optional-coreos $(HELM_CHART)/Chart.yaml \
+	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template $(HELM_RELEASE) $(HELM_CHART) \
+	  --namespace $(NAMESPACE) \
+	  --include-crds \
+	  --set-string 'operatorNamespace=$(NAMESPACE)' \
+	  --set-string 'monitoringNamespace=$(MONITORING_NAMESPACE)' \
+	  --set-string 'otelOperatorNamespace=opentelemetry-operator' \
+	  --set 'metrics.serviceMonitor.enabled=true' \
+	  --set-string 'metrics.serviceMonitor.apiVersion=monitoring.coreos.com/v1' \
+	  --set-string 'image.repository=$(firstword $(subst :, ,$(IMG)))' \
+	  --set-string 'image.tag=$(lastword $(subst :, ,$(IMG)))'
 
 lint-manifests: ## Lint every Helm manifest profile.
 	@failed=0; \
