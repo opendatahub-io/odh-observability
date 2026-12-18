@@ -255,9 +255,6 @@ if [ -n "$sarif_dir" ]; then
     rm -f -- "$sarif_tmp"
     die "cannot publish the SARIF report"
   fi
-  if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    printf 'sarif-ready=true\n' >> "$GITHUB_OUTPUT" || die "cannot publish the SARIF step output"
-  fi
 fi
 
 if [ "$findings_level" = ERROR ] && [ "$status" -eq 1 ]; then

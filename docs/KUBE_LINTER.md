@@ -21,11 +21,14 @@ negative controls for the custom checks are run separately with:
 make kube-linter-fixtures
 ```
 
-Lint jobs have only `contents: read` permission. When a report is available,
-they upload a short-lived SARIF artifact; a separate `upload-sarif` matrix job
-downloads that artifact and is the only job granted `security-events: write`.
-The upload job runs for pushes to `main`, manual runs, and same-repository pull
-requests. It skips fork pull requests because their token is read-only.
+Lint jobs have only `contents: read` permission. Each lint job always uploads a
+short-lived artifact containing a `sarif-ready=true|false` status file and any
+SARIF reports that were produced. A separate `upload-sarif` matrix job reads
+that status, fails if it is missing or invalid, and uploads SARIF only when the
+status says a report was produced. It is the only job granted
+`security-events: write`. The upload job runs for pushes to `main`, manual
+runs, and same-repository pull requests. It skips fork pull requests because
+their token is read-only.
 
 ## Assessment provenance
 

@@ -70,7 +70,6 @@ jobs:
             go.sum
             hack/kube-linter-versions.env
       - name: Lint manifests
-        id: lint
         env:
           KUBE_LINTER_SARIF_DIR: ${{ runner.temp }}/kube-linter
           # Keep PR-controlled profile data out of the shell source.
@@ -82,7 +81,7 @@ jobs:
           }
           make "lint-manifests/$LINT_PROFILE"
       - name: Record SARIF status
-        if: ${{ always() && !cancelled() }}
+        if: ${{ !cancelled() }}
         run: |
           shopt -s nullglob
           reports=("${RUNNER_TEMP}/kube-linter"/*.sarif)
