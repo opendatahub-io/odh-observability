@@ -127,8 +127,8 @@ setting to match the CR (or delete and recreate the CR) instead of editing the
 field. On Helm installs, change it through the chart value
 (`make deploy MONITORING_NAMESPACE=<namespace>`) rather than editing the
 Deployment: the metrics NetworkPolicy, the `/metrics` ClusterRoleBinding
-subject, and the Tempo write RBAC are rendered from the same value, and an
-upgrade overwrites direct edits.
+subject, the Tempo write RBAC, and the COO writer Role and RoleBinding are
+rendered from the same value. An upgrade overwrites direct edits.
 
 ## Development
 
