@@ -296,7 +296,7 @@ helm-lint: ## Lint Helm chart.
 	helm lint charts/odh-observability
 
 .PHONY: helm-test-coo-rbac
-helm-test-coo-rbac: $(YQ) ## Verify the Helm chart's namespaced COO write grants.
+helm-test-coo-rbac: yq ## Verify the Helm chart's namespaced COO write grants.
 	bash hack/test-coo-rbac.sh "$(HELM_CHART)" "$(YQ)"
 
 .PHONY: helm-template
