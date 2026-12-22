@@ -194,10 +194,16 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		return nil, err
 	}
 
+	var inferenceNamespaces []string
 	if metrics := monitoring.Spec.Metrics; metrics != nil {
-		secretNamespaces, err := listAllNamespaces(ctx, c, monitoringNamespace)
+		inferenceNamespaces, err = discoverInferenceNamespaces(ctx, c)
 		if err != nil {
-			return nil, fmt.Errorf("listing namespaces for TargetAllocator Secret access: %w", err)
+			return nil, fmt.Errorf("resolving namespaces for TargetAllocator Secret access: discovering inference namespaces: %w", err)
+		}
+
+		secretNamespaces, err := listTargetAllocatorSecretNamespaces(ctx, c, monitoringNamespace, inferenceNamespaces)
+		if err != nil {
+			return nil, fmt.Errorf("resolving namespaces for TargetAllocator Secret access: %w", err)
 		}
 		templateData["TargetAllocatorSecretNamespaces"] = secretNamespaces
 
@@ -242,12 +248,15 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 				log.Error(nil, "All configured inferenceNamespaces are invalid, CLF will use operator namespace only")
 			}
 		} else {
-			var err error
-			namespaces, err = discoverInferenceNamespaces(ctx, c)
-			if err != nil {
-				log.Error(err, "Failed to discover inference namespaces, using fallback")
-				namespaces = nil
+			if monitoring.Spec.Metrics == nil {
+				var discoveryErr error
+				inferenceNamespaces, discoveryErr = discoverInferenceNamespaces(ctx, c)
+				if discoveryErr != nil {
+					log.Error(discoveryErr, "Failed to discover inference namespaces, using fallback")
+					inferenceNamespaces = nil
+				}
 			}
+			namespaces = inferenceNamespaces
 		}
 		templateData["InferenceNamespaces"] = namespaces
 	}

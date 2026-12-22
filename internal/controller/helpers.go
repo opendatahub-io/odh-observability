@@ -108,21 +108,23 @@ func discoverInferenceNamespaces(ctx context.Context, c client.Client) ([]string
 	return namespaces, nil
 }
 
-// listAllNamespaces returns the sorted namespace set used to scope
-// TargetAllocator Secret access. The fallback keeps the monitoring namespace
-// covered even when a fake or eventually consistent API omits it from a list.
-func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([]string, error) {
+// listNamespaceInventory returns the base namespace set and names of all active
+// namespaces. The active set is also used to ensure inference resources from a
+// terminating namespace do not re-add it to the TargetAllocator RBAC scope.
+func listNamespaceInventory(ctx context.Context, c client.Client, fallback string) ([]string, map[string]struct{}, error) {
 	namespaces := map[string]struct{}{}
+	activeNamespaces := map[string]struct{}{}
 	fallbackFound := false
 
 	list := &corev1.NamespaceList{}
 	if err := c.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("listing namespaces: %w", err)
+		return nil, nil, fmt.Errorf("listing namespaces: %w", err)
 	}
 	for _, namespace := range list.Items {
 		if namespace.Name == "" || namespace.DeletionTimestamp != nil {
 			continue
 		}
+		activeNamespaces[namespace.Name] = struct{}{}
 		if namespace.Name == fallback {
 			fallbackFound = true
 			namespaces[namespace.Name] = struct{}{}
@@ -138,6 +140,45 @@ func listAllNamespaces(ctx context.Context, c client.Client, fallback string) ([
 
 	result := make([]string, 0, len(namespaces))
 	for namespace := range namespaces {
+		result = append(result, namespace)
+	}
+	sort.Strings(result)
+	return result, activeNamespaces, nil
+}
+
+// listTargetAllocatorSecretNamespaces returns namespaces where the
+// TargetAllocator receives its namespace-scoped Secret Role. Inference
+// services can run in a namespace classified as system (for example, the
+// configured RHOAI applications namespace), so include namespaces that
+// currently contain a KServe InferenceService or LLMInferenceService. The Role
+// grants get/list/watch on all Secrets in each included namespace, and is
+// removed again when the last inference service there is deleted. The
+// discovered inference namespaces are supplied by the caller so other rendered
+// resources can reuse the same discovery result.
+func listTargetAllocatorSecretNamespaces(
+	ctx context.Context,
+	c client.Client,
+	fallback string,
+	discoveredInferenceNamespaces []string,
+) ([]string, error) {
+	namespaces, activeNamespaces, err := listNamespaceInventory(ctx, c, fallback)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{}, len(namespaces))
+	for _, namespace := range namespaces {
+		seen[namespace] = struct{}{}
+	}
+
+	for _, namespace := range discoveredInferenceNamespaces {
+		if _, active := activeNamespaces[namespace]; active {
+			seen[namespace] = struct{}{}
+		}
+	}
+
+	result := make([]string, 0, len(seen))
+	for namespace := range seen {
 		result = append(result, namespace)
 	}
 	sort.Strings(result)
