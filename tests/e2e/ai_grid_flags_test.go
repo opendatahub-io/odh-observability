@@ -51,3 +51,46 @@ func TestAIGridOptInEnvironmentFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestAIGridAccessOptInConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		config  string
+		wantErr bool
+	}{
+		{name: "disabled by default"},
+		{name: "configuration alone does not enable", config: "/private/access.yaml"},
+		{name: "enabled requires configuration", enabled: true, wantErr: true},
+		{name: "blank configuration rejected", enabled: true, config: " \t", wantErr: true},
+		{name: "enabled with configuration", enabled: true, config: "/private/access.yaml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := TestContextConfig{apiMode: APIModeModule, aiGridAccessEnabled: tc.enabled, aiGridAccessConfig: tc.config}
+			err := cfg.validate()
+			if tc.wantErr {
+				require.ErrorContains(t, err, "ai-grid-access-enabled requires -ai-grid-access-config or E2E_TEST_AI_GRID_ACCESS_CONFIG")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestAIGridAccessOptInEnvironmentFlags(t *testing.T) {
+	for _, value := range []string{"", "false", "true"} {
+		t.Run("enabled="+value, func(t *testing.T) {
+			t.Setenv("E2E_TEST_AI_GRID_ACCESS_ENABLED", value)
+			t.Setenv("E2E_TEST_AI_GRID_ACCESS_CONFIG", "/private/access.yaml")
+			flags := runner.EnvTestFlags()
+			require.Contains(t, flags, "-ai-grid-access-config=/private/access.yaml")
+			if value == "" {
+				for _, flag := range flags {
+					require.False(t, strings.HasPrefix(flag, "-ai-grid-access-enabled="))
+				}
+			} else {
+				require.Contains(t, flags, "-ai-grid-access-enabled="+value)
+			}
+		})
+	}
+}

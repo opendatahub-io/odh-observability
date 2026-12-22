@@ -75,8 +75,9 @@ func fixtureTestClient(ready bool, failSubscription bool, policyMode string) cli
 }
 
 func TestFreshFixtureLifecycle(t *testing.T) {
-	for _, scenario := range []string{"valid lifecycle", "wrong subscription", "ambiguous mint", "readiness timeout", "partial create",
-		"stale token policy", "token policy not enforced", "wrong token policy subscription"} {
+	const suspectID = "9cbc6617-0425-4e5e-83bd-527f28ee07fa"
+	for _, scenario := range []string{"valid lifecycle", "wrong subscription", "verified metadata", "absent mint", "ambiguous mint",
+		"readiness timeout", "partial create", "stale token policy", "token policy not enforced", "wrong token policy subscription"} {
 		t.Run(scenario, func(t *testing.T) {
 			var fixture *Fixture
 			var operations []string
@@ -89,14 +90,31 @@ func TestFreshFixtureLifecycle(t *testing.T) {
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 					assert.Equal(t, true, body.Filters["includeEphemeral"])
 					assert.Equal(t, fixture.Name, body.Filters[subscriptionField])
+					if scenario == "absent mint" || scenario == "verified metadata" {
+						_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+						return
+					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
 						map[string]any{"id": "owned-key", nameField: fixture.Name, subscriptionField: fixture.Name, "ephemeral": true},
 						map[string]any{"id": "unrelated-key", nameField: "someone-else", subscriptionField: "other-sub", "ephemeral": true},
 					}})
 					return
 				}
+				if r.Method == http.MethodGet {
+					assert.Equal(t, keyPath+"/"+suspectID, r.URL.Path)
+					subscription := "other-subscription"
+					if scenario == "verified metadata" {
+						subscription = fixture.Name
+					}
+					_ = json.NewEncoder(w).Encode(keyMetadata{ID: suspectID, Name: fixture.Name, Subscription: subscription, Ephemeral: true})
+					return
+				}
 				if r.Method == http.MethodDelete {
-					assert.Equal(t, keyPath+"/owned-key", r.URL.Path)
+					id := "owned-key"
+					if scenario == "verified metadata" {
+						id = suspectID
+					}
+					assert.Equal(t, keyPath+"/"+id, r.URL.Path)
 					for _, obj := range fixture.objects {
 						assert.NoError(t, fixture.Client.Get(r.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopy()), "revoke before deleting CRs")
 					}
@@ -109,14 +127,19 @@ func TestFreshFixtureLifecycle(t *testing.T) {
 				assert.Equal(t, true, body["ephemeral"])
 				assert.Equal(t, "1h", body["expiresIn"])
 				if scenario == "ambiguous mint" {
-					_, _ = w.Write([]byte("invalid-json-private-key"))
+					_, _ = w.Write([]byte(`{"id":"unrelated-key","key":42}`))
 					return
 				}
-				subscription := fixture.Name
-				if scenario == "wrong subscription" {
-					subscription = "other-subscription"
+				if scenario == "absent mint" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": "owned-key", "key": "private-key",
+				id, subscription := "owned-key", fixture.Name
+				if scenario == "wrong subscription" || scenario == "verified metadata" {
+					// A decoded ID with mismatched metadata cannot authorize revocation.
+					id, subscription = suspectID, "other-subscription"
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "key": "private-key", nameField: fixture.Name,
 					subscriptionField: subscription, "ephemeral": true})
 			}))
 			defer server.Close()
@@ -137,15 +160,33 @@ func TestFreshFixtureLifecycle(t *testing.T) {
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), "private-key")
 			}
-			require.NoError(t, fixture.Cleanup(t.Context()))
+			cleanupErr := fixture.Cleanup(t.Context())
+			if scenario == "wrong subscription" {
+				require.ErrorContains(t, cleanupErr, "cannot verify key ownership")
+				require.False(t, fixture.KeysRevoked())
+				for _, obj := range fixture.objects {
+					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopy()))
+				}
+				require.Equal(t, []string{"POST " + keyPath, "POST " + keyPath + "/search", "GET " + keyPath + "/" + suspectID,
+					"DELETE " + keyPath + "/owned-key"}, operations)
+				return
+			}
+			require.NoError(t, cleanupErr)
 			for _, obj := range fixture.objects {
 				require.True(t, k8serr.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopy())))
 			}
-			if scenario == "readiness timeout" || scenario == "partial create" || strings.Contains(scenario, "token policy") {
+			switch {
+			case scenario == "readiness timeout" || scenario == "partial create" || strings.Contains(scenario, "token policy"):
 				require.Empty(t, operations)
-			} else {
-				require.Equal(t, "POST "+keyPath, operations[0])
-				require.Equal(t, "DELETE "+keyPath+"/owned-key", operations[len(operations)-1])
+			case scenario == "valid lifecycle":
+				require.Equal(t, []string{"POST " + keyPath, "DELETE " + keyPath + "/owned-key"}, operations)
+			case scenario == "verified metadata":
+				require.Equal(t, []string{"POST " + keyPath, "POST " + keyPath + "/search", "GET " + keyPath + "/" + suspectID,
+					"DELETE " + keyPath + "/" + suspectID}, operations)
+			case scenario == "absent mint":
+				require.Equal(t, []string{"POST " + keyPath, "POST " + keyPath + "/search"}, operations)
+			default:
+				require.Equal(t, []string{"POST " + keyPath, "POST " + keyPath + "/search", "DELETE " + keyPath + "/owned-key"}, operations)
 			}
 		})
 	}

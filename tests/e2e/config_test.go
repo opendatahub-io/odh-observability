@@ -46,6 +46,8 @@ type TestContextConfig struct {
 	upgradeReport           string
 	aiGridEnabled           bool
 	aiGridConfig            string
+	aiGridAccessEnabled     bool
+	aiGridAccessConfig      string
 	Timeouts                TestTimeouts
 }
 
@@ -73,6 +75,8 @@ func (c *TestContextConfig) registerFlags() {
 	flag.StringVar(&c.upgradeReport, "upgrade-report", "", "optional path to write JSON upgrade survivability diagnostics (always logged on failure)")
 	flag.BoolVar(&c.aiGridEnabled, "ai-grid-enabled", false, "enable TestAIGridObservability; requires -ai-grid-config")
 	flag.StringVar(&c.aiGridConfig, "ai-grid-config", "", "path to the three-cluster AI Grid YAML configuration")
+	flag.BoolVar(&c.aiGridAccessEnabled, "ai-grid-access-enabled", false, "enable TestAIGridAccess; requires -ai-grid-access-config")
+	flag.StringVar(&c.aiGridAccessConfig, "ai-grid-access-config", "", "path to the AI Grid persona access preparation YAML configuration")
 
 	flag.DurationVar(&c.Timeouts.defaultEventuallyTimeout, "eventually-timeout", 0, "default eventually timeout")
 	flag.DurationVar(&c.Timeouts.defaultEventuallyPollInterval, "eventually-poll-interval", 0, "default eventually poll interval")
@@ -89,6 +93,9 @@ func (c *TestContextConfig) validate() error {
 	}
 	if c.aiGridEnabled && strings.TrimSpace(c.aiGridConfig) == "" {
 		return errors.New("ai-grid-enabled requires -ai-grid-config or E2E_TEST_AI_GRID_CONFIG")
+	}
+	if c.aiGridAccessEnabled && strings.TrimSpace(c.aiGridAccessConfig) == "" {
+		return errors.New("ai-grid-access-enabled requires -ai-grid-access-config or E2E_TEST_AI_GRID_ACCESS_CONFIG")
 	}
 	if c.compatibilityReport != "" {
 		if _, err := resolveCompatibilityReportPath(c.compatibilityReport); err != nil {
