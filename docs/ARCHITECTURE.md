@@ -309,12 +309,16 @@ configure the collector, and setting both produces local and remote writes.
 | `usage-logs-lokistack-network-policy.tmpl.yaml` | Local usage-log LokiStack ingress policy |
 
 MaaS owns the gateway access logger and identity capture. The collector's
-`groupbyattrs/maas` processor promotes `organization_id` and `user_id`, when
+`groupbyattrs/maas` processor promotes `organization_id`, `user_id`,
+`fairness_id`, `priority_class`, and `identity_resolution_outcome`, when
 present, from log attributes to resource attributes. Both logs pipelines run it
 before batching. The local LokiStack indexes these resource attributes for its
 `application` tenant, alongside the existing usage-log attributes and the global
 `service.name` attribute. This supports the identity matchers injected by the
-MaaS API Loki read proxy. Records missing the IDs continue through the collector.
+MaaS API Loki read proxy and makes the inference identity dimensions
+stream-label queryable. `request_id` remains a record attribute for EPP
+correlation and is not indexed as a stream label. Records missing promoted
+attributes continue through the collector.
 
 Source-cluster attributes configured under `usageLogs.attributes` are added only
 to the remote pipeline. The receiving hub owns its Loki indexing configuration;

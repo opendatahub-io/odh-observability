@@ -23,6 +23,9 @@ spec:
             - name: model
             - name: subscription
             - name: response_type
+            - name: fairness_id
+            - name: priority_class
+            - name: identity_resolution_outcome
             - name: gateway_namespace_name
             - name: gateway_deployment_name
             - name: upstream_namespace_name

@@ -36,19 +36,51 @@ func TestUsageLogsGroupingPreservesOptionalIdentityAttributes(t *testing.T) {
 	cases := []struct {
 		name         string
 		identity     map[string]string
+		inference    map[string]string
 		withoutGroup bool
 	}{
-		{name: "both IDs", identity: map[string]string{"organization_id": "org-a", "user_id": "user-a"}},
-		{name: "organization only", identity: map[string]string{"organization_id": "org-a"}},
+		{
+			name:     "complete identity",
+			identity: map[string]string{"organization_id": "org-a", "user_id": "user-a"},
+			inference: map[string]string{
+				"fairness_id":                 "aitenant-a",
+				"priority_class":              "critical",
+				"identity_resolution_outcome": "subscription",
+			},
+		},
+		{
+			name:     "organization and partial inference identity",
+			identity: map[string]string{"organization_id": "org-a"},
+			inference: map[string]string{
+				"fairness_id": "aitenant-b",
+			},
+		},
 		{name: "user only", identity: map[string]string{"user_id": "user-a"}},
-		{name: "neither ID"},
-		{name: "different organization", identity: map[string]string{"organization_id": "org-b", "user_id": "user-a"}},
-		{name: "different user", identity: map[string]string{"organization_id": "org-a", "user_id": "user-b"}},
+		{name: "neither ID", inference: map[string]string{"priority_class": "critical"}},
+		{
+			name:     "different organization",
+			identity: map[string]string{"organization_id": "org-b", "user_id": "user-a"},
+			inference: map[string]string{
+				"fairness_id":                 "aitenant-b",
+				"priority_class":              "sheddable",
+				"identity_resolution_outcome": "subscription",
+			},
+		},
+		{
+			name:     "different user",
+			identity: map[string]string{"organization_id": "org-a", "user_id": "user-b"},
+			inference: map[string]string{
+				"fairness_id":                 "aitenant-c",
+				"priority_class":              "critical",
+				"identity_resolution_outcome": "unattributed",
+			},
+		},
 		{name: "no grouping attributes", withoutGroup: true},
 	}
 	baseResource := map[string]any{"service.name": "models-as-a-service", "cluster_name": "spoke-a"}
 	maasAttributes := map[string]any{"model": "test-model", "subscription": "test-subscription", "response_type": "success"}
 	expectedResources := make(map[string]map[string]any, len(cases))
+	expectedRecords := make(map[string]map[string]any, len(cases))
 
 	// Mix all scenarios under one input Resource so grouping cannot accidentally
 	// inherit an ID from a neighboring record or discard an unattributed record.
@@ -61,16 +93,24 @@ func TestUsageLogsGroupingPreservesOptionalIdentityAttributes(t *testing.T) {
 		record := scopeLogs.LogRecords().AppendEmpty()
 		record.Body().SetStr(tc.name)
 		expectedResource := maps.Clone(baseResource)
+		expectedRecord := map[string]any{"tokens_total": int64(7)}
 		if !tc.withoutGroup {
 			require.NoError(t, record.Attributes().FromRaw(maasAttributes))
 			maps.Copy(expectedResource, maasAttributes)
 		}
 		record.Attributes().PutInt("tokens_total", 7)
+		record.Attributes().PutStr("request_id", "request-"+tc.name)
+		expectedRecord["request_id"] = "request-" + tc.name
 		for key, value := range tc.identity {
 			record.Attributes().PutStr(key, value)
 			expectedResource[key] = value
 		}
+		for key, value := range tc.inference {
+			record.Attributes().PutStr(key, value)
+			expectedResource[key] = value
+		}
 		expectedResources[tc.name] = expectedResource
+		expectedRecords[tc.name] = expectedRecord
 	}
 
 	require.NoError(t, processor.ConsumeLogs(t.Context(), logs))
@@ -93,8 +133,8 @@ func TestUsageLogsGroupingPreservesOptionalIdentityAttributes(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					require.Equal(t, expectedResources[name], resource.Resource().Attributes().AsRaw(),
 						"present IDs must become resource attributes; missing IDs must remain absent")
-					require.Equal(t, map[string]any{"tokens_total": int64(7)}, record.Attributes().AsRaw(),
-						"grouping must preserve unrelated attributes and move grouped attributes off the record")
+					require.Equal(t, expectedRecords[name], record.Attributes().AsRaw(),
+						"grouping must move grouped attributes off the record while preserving request correlation")
 				})
 			}
 		}
@@ -108,7 +148,11 @@ func assertUsageLogsGroupingConfig(t *testing.T, collector *unstructured.Unstruc
 	keys, found, err := unstructured.NestedStringSlice(collector.Object, "spec", "config", "processors", "groupbyattrs/maas", "keys")
 	require.NoError(t, err)
 	require.True(t, found, "rendered collector must configure MaaS grouping keys")
-	require.Subset(t, keys, []string{"model", "subscription", "response_type", "organization_id", "user_id"})
+	require.Subset(t, keys, []string{
+		"model", "subscription", "response_type", "fairness_id", "priority_class",
+		"identity_resolution_outcome", "organization_id", "user_id",
+	})
+	require.NotContains(t, keys, "request_id")
 
 	pipelines, found, err := unstructured.NestedMap(collector.Object, "spec", "config", "service", "pipelines")
 	require.NoError(t, err)
