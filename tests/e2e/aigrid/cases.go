@@ -47,12 +47,17 @@ func counterSelector(s Spoke, metricNameRE string) string {
 // CounterIncreaseQuery detects model-level Prometheus liveness in a reset-aware
 // window. It can be satisfied by activity before the request because the fixed
 // window is not run-specific; run attribution remains the responsibility of
-// LogQuery. The per-series fallback handles a first sample, which increase
-// cannot count without a prior sample, and deliberately accepts a non-zero
-// series that reappears without a sample at the window start.
+// LogQuery. Each branch aggregates away __name__ while preserving all other
+// labels because the configured regex can match both legacy and _total metric
+// names. The increase subquery must aggregate before increase evaluates;
+// aggregating its result is too late because increase drops __name__. The
+// per-series fallback handles a first sample, which increase cannot count
+// without a prior sample, and deliberately accepts a non-zero series that
+// reappears without a sample at the window start.
 func CounterIncreaseQuery(s Spoke, metricNameRE string) string {
 	selector := counterSelector(s, metricNameRE)
-	return fmt.Sprintf("sum((increase(%s[%s]) > 0) or (%s > 0 unless %s offset %s))",
+	return fmt.Sprintf("sum((increase((sum without (__name__) (%s))[%s:]) > 0) "+
+		"or (sum without (__name__) (%s) > 0 unless sum without (__name__) (%s offset %s)))",
 		selector, counterIncreaseWindow, selector, selector, counterIncreaseWindow)
 }
 

@@ -138,11 +138,17 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 			require.Contains(t, metric.PromQL, fmt.Sprintf(`cluster=%q,clusterID=%q`, s.ClusterName, s.ClusterID))
 			require.Contains(t, log.LogQL, fmt.Sprintf(`cluster_name=%q,cluster_id=%q`, s.ClusterName, s.ClusterID))
 			require.Contains(t, metric.PromQL, `ai_grid_collection_path="rhai-collector"`)
-			require.Contains(t, metric.PromQL, "sum((increase(")
-			require.Contains(t, metric.PromQL, "[10m]) > 0)")
-			require.Contains(t, metric.PromQL, "unless")
-			require.Contains(t, metric.PromQL, "offset 10m")
-			require.Contains(t, metric.PromQL, "> 0")
+			wantSelector := fmt.Sprintf(
+				`{__name__=~%q,cluster=%q,clusterID=%q,model=%q,ai_grid_collection_path="rhai-collector"}`,
+				c.MetricNameRE, s.ClusterName, s.ClusterID, s.ModelLabel,
+			)
+			wantPromQL := fmt.Sprintf(
+				"sum((increase((sum without (__name__) (%s))[10m:]) > 0) "+
+					"or (sum without (__name__) (%s) > 0 unless "+
+					"sum without (__name__) (%s offset 10m))) > 0",
+				wantSelector, wantSelector, wantSelector,
+			)
+			require.Equal(t, wantPromQL, metric.PromQL)
 			require.NotContains(t, metric.PromQL, "vector(time())")
 			require.Equal(t, "> 0", metric.Value)
 			require.Equal(t, ">= 1", metric.Count)
