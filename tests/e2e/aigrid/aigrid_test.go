@@ -16,8 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/prometheus/promql/parser"
-	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -198,63 +196,6 @@ func TestRunSpecificOATSContracts(t *testing.T) {
 					require.Equal(t, scenario.want, match, "generated OATS regexp row contract")
 				})
 			}
-		})
-	}
-}
-
-func TestCounterIncreaseQueryParses(t *testing.T) {
-	c := validConfig()
-	for _, s := range c.Spokes {
-		t.Run(s.Context, func(t *testing.T) {
-			for _, query := range []string{
-				CounterIncreaseQuery(s, c.MetricNameRE),
-				CounterIncreaseQuery(s, c.MetricNameRE) + " > 0",
-			} {
-				_, err := parser.ParseExpr(query)
-				require.NoError(t, err)
-			}
-		})
-	}
-}
-
-func TestCounterIncreaseQueryEvaluatesLivenessCases(t *testing.T) {
-	c := validConfig()
-	s := c.Spokes[0]
-	query := CounterIncreaseQuery(s, c.MetricNameRE) + " > 0"
-	labels := `cluster="source-one",clusterID="cluster-id-one",model="served-model",ai_grid_collection_path="rhai-collector"`
-	tests := []struct {
-		name     string
-		series   []string
-		expected string
-	}{
-		{
-			name: "duplicate metric names with counter reset",
-			series: []string{
-				`authorized_hits{` + labels + `} 0 1 2 3 4 5 6 7 8 9 10`,
-				`authorized_hits_total{` + labels + `} 0 1 2 3 4 5 0 1 2 3 4`,
-			},
-			expected: "{} 24",
-		},
-		{
-			name: "first sample uses fallback",
-			series: []string{
-				`authorized_hits{` + labels + `} _ _ _ _ _ _ _ _ _ _ 5`,
-			},
-			expected: "{} 5",
-		},
-		{
-			name: "flat series is not liveness",
-			series: []string{
-				`authorized_hits_total{` + labels + `} 5 5 5 5 5 5 5 5 5 5 5`,
-			},
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			input := fmt.Sprintf("load 1m\n%s\n\neval instant at 10m %s\n%s\n",
-				strings.Join(tc.series, "\n"), query, tc.expected)
-			engine := promqltest.NewTestEngine(t, false, 5*time.Minute, promqltest.DefaultMaxSamplesPerQuery)
-			promqltest.RunTest(t, input, engine)
 		})
 	}
 }

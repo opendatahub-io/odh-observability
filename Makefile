@@ -49,22 +49,26 @@ E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseF
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
 # tests and the cluster-free DCGM fixture guards that share their package.
 # Resolve packages in recipes so discovery failures stop the target.
-test: manifests generate fmt vet logs-query-test billing-csv-test ## Run tests with coverage (full pipeline).
+test: manifests generate fmt vet logs-query-test billing-csv-test aigrid-promql-test ## Run tests with coverage (full pipeline).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: unit-test
-unit-test: logs-query-test billing-csv-test ## Run unit tests (no codegen prerequisites).
+unit-test: logs-query-test billing-csv-test aigrid-promql-test ## Run unit tests (no codegen prerequisites).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: test-verbose
-test-verbose: logs-query-test ## Run unit tests with verbose output.
+test-verbose: logs-query-test aigrid-promql-test ## Run unit tests with verbose output.
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test -v $$packages ./tests/e2e/aigrid; \
 		go test -v ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
+
+.PHONY: aigrid-promql-test
+aigrid-promql-test: ## Run isolated AI Grid PromQL parser and evaluator tests.
+	cd tests/e2e/aigrid/promqlcontract && go test ./...
 
 .PHONY: logs-query-test
 logs-query-test: ## Run the observability Python skill tests.
