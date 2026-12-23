@@ -5,13 +5,17 @@ CGO_ENABLED ?= 1
 IMAGE_BUILDER ?= podman
 
 # A registry port is part of the repository, not an image tag. Only split a
-# colon from the final slash-separated segment, where a tag can occur.
+# colon from the final slash-separated segment, where a tag can occur. Image
+# builds continue to accept untagged references; deployment and manifest
+# linting require an explicit tag.
 IMG_LAST_SEGMENT := $(lastword $(subst /, ,$(IMG)))
-IMG_TAG := $(if $(findstring :,$(IMG_LAST_SEGMENT)),$(lastword $(subst :, ,$(IMG_LAST_SEGMENT))),)
+IMG_HAS_DIGEST := $(findstring @,$(IMG))
+IMG_TAG := $(if $(IMG_HAS_DIGEST),,$(if $(findstring :,$(IMG_LAST_SEGMENT)),$(lastword $(subst :, ,$(IMG_LAST_SEGMENT))),))
 IMG_REPOSITORY := $(if $(IMG_TAG),$(patsubst %:$(IMG_TAG),%,$(IMG)),$(IMG))
-ifeq (,$(IMG_TAG))
-$(error IMG must include an explicit tag: $(IMG))
-endif
+
+.PHONY: require-img-tag
+require-img-tag:
+	$(if $(IMG_TAG),,$(error IMG must include an explicit tag and must not use a digest: $(IMG)))
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -63,13 +67,13 @@ E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseF
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
 # tests and the cluster-free DCGM fixture guards that share their package.
 # Resolve packages in recipes so discovery failures stop the target.
-test: manifests generate fmt vet logs-query-test billing-csv-test ## Run tests with coverage (full pipeline).
+test: manifests generate fmt vet logs-query-test billing-csv-test makefile-tests kube-linter-tests ## Run tests with coverage (full pipeline).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: unit-test
-unit-test: logs-query-test billing-csv-test ## Run unit tests (no codegen prerequisites).
+unit-test: logs-query-test billing-csv-test makefile-tests kube-linter-tests ## Run unit tests (no codegen prerequisites).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid; \
 		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
@@ -95,6 +99,10 @@ logs-query-test: ## Run the observability Python skill tests.
 .PHONY: billing-csv-test
 billing-csv-test: ## Run the billing CSV converter tests.
 	python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+.PHONY: makefile-tests
+makefile-tests: ## Test Makefile target contracts.
+	bash ./hack/test-make-image-contract.sh
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint against code.
@@ -288,7 +296,7 @@ NAMESPACE              ?= opendatahub
 MONITORING_NAMESPACE   ?= $(NAMESPACE)
 
 .PHONY: deploy
-deploy: manifests helm-update-crds ## Deploy operator to cluster via Helm chart.
+deploy: require-img-tag manifests helm-update-crds ## Deploy operator to cluster via Helm chart.
 	helm upgrade --install $(HELM_RELEASE) $(HELM_CHART) \
 		-n $(NAMESPACE) --create-namespace \
 		--set operatorNamespace=$(NAMESPACE) \

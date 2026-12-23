@@ -27,12 +27,12 @@ HELM_OPTIONAL_RENDER_ARGS = \
 HELM_OPTIONAL_COREOS_RENDER_ARGS = \
 	--set-string 'metrics.serviceMonitor.apiVersion=monitoring.coreos.com/v1'
 
-lint-manifests/helm/deploy:
+lint-manifests/helm/deploy: require-img-tag
 	bash ./hack/lint-manifests.sh helm/deploy $(HELM_CHART)/Chart.yaml \
 	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template $(HELM_RELEASE) $(HELM_CHART) \
 	  $(HELM_BASE_RENDER_ARGS)
 
-lint-manifests/helm/optional:
+lint-manifests/helm/optional: require-img-tag
 	@rc=0; \
 	bash ./hack/lint-manifests.sh helm/optional $(HELM_CHART)/Chart.yaml \
 	  helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) template $(HELM_RELEASE) $(HELM_CHART) \
@@ -56,3 +56,7 @@ print-lint-profiles: ## Print the lint profile list, one per line.
 .PHONY: kube-linter-fixtures
 kube-linter-fixtures: ## Run positive and negative custom-check controls.
 	bash ./hack/kube-linter/test-custom-checks.sh
+
+.PHONY: kube-linter-tests
+kube-linter-tests: ## Test kube-linter report handling.
+	bash ./hack/kube-linter/test-report-status.sh

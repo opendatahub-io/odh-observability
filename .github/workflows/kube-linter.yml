@@ -82,14 +82,13 @@ jobs:
           make "lint-manifests/$LINT_PROFILE"
       - name: Record SARIF status
         if: ${{ !cancelled() }}
+        env:
+          LINT_PROFILE: ${{ matrix.profile }}
         run: |
-          shopt -s nullglob
-          reports=("${RUNNER_TEMP}/kube-linter"/*.sarif)
-          if ((${#reports[@]} > 0)); then
-            printf 'sarif-ready=true\n' > "${RUNNER_TEMP}/kube-linter/status"
-          else
-            printf 'sarif-ready=false\n' > "${RUNNER_TEMP}/kube-linter/status"
-          fi
+          bash ./hack/kube-linter/record-sarif-status.sh \
+            "$LINT_PROFILE" \
+            "${RUNNER_TEMP}/kube-linter" \
+            "${RUNNER_TEMP}/kube-linter/status"
       - name: Upload kube-linter artifact
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -103,7 +102,6 @@ jobs:
     needs: [profiles, kube-linter]
     if: >-
       ${{
-        always() &&
         needs.profiles.result == 'success' &&
         !cancelled() &&
         (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
@@ -166,3 +164,5 @@ jobs:
             hack/kube-linter-versions.env
       - name: Run custom-check fixtures
         run: make kube-linter-fixtures
+      - name: Test SARIF report handling
+        run: make kube-linter-tests
