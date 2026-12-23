@@ -1,6 +1,6 @@
 module github.com/opendatahub-io/odh-observability
 
-go 1.26.7
+go 1.26.12
 
 tool gotest.tools/gotestsum
 
