@@ -1,0 +1,20 @@
+# Positive control: the only "worker" ServiceAccount is in team-b, while the
+# namespace-less RoleBinding subject resolves to team-a/worker.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: worker
+  namespace: team-b
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rb-cross-ns
+  namespace: team-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: some-role
+subjects:
+  - kind: ServiceAccount
+    name: worker

@@ -1,0 +1,157 @@
+# kube-linter policy for the shipped odh-observability Helm chart.
+#
+# Assessment:
+#   docs/KUBE_LINTER.md
+#
+# Attribution:
+#   The check candidates were adapted from the OpenDataHub operator baseline:
+#   https://raw.githubusercontent.com/red-hat-data-services/rhoai-guardrail-skills/main/.agents/skills/rhai-kube-linter/templates/kube-linter.yaml
+#   and validated with kube-linter v0.8.3.
+#
+# This repository also embeds controller-rendered templates under
+# internal/controller/resources. Those templates require cluster-derived
+# Monitoring state and are recorded in docs/KUBE_LINTER.md as an explicit
+# coverage gap; they are not linted as raw Go templates.
+
+checks:
+  # Do not silently inherit a moving kube-linter default set. Every check
+  # below is selected deliberately for the chart render profiles.
+  doNotAutoAddDefaults: true
+  addAllBuiltIn: false
+
+  include:
+    # Container security and isolation.
+    - "privileged-container"
+    - "privilege-escalation-container"
+    - "run-as-non-root"
+    - "host-network"
+    - "host-pid"
+    - "host-ipc"
+    - "docker-sock"
+    - "sensitive-host-mounts"
+    - "writable-host-mount"
+    - "no-read-only-root-fs"
+    - "drop-net-raw-capability"
+    - "unsafe-proc-mount"
+    - "unsafe-sysctls"
+
+    # RBAC and identity. The four checks also listed in `exclude` remain in
+    # this include list so deleting one exclusion re-arms the signal.
+    - "cluster-admin-role-binding"
+    - "access-to-secrets"
+    - "wildcard-in-rules"
+    - "access-to-create-pods"
+    - "no-system-group-binding"
+    - "sa-subject-namespace"
+    - "sa-subject-exists"
+
+    # Secret and ServiceAccount handling.
+    - "env-var-secret"
+    - "read-secret-from-env-var"
+    - "default-service-account"
+    - "non-existent-service-account"
+
+    # Network exposure and isolation.
+    - "privileged-ports"
+    - "ssh-port"
+    - "exposed-services"
+    - "non-isolated-pod"
+
+    # Workload probes, resources, and cross-resource wiring.
+    - "no-liveness-probe"
+    - "no-readiness-probe"
+    - "liveness-port"
+    - "readiness-port"
+    - "dangling-servicemonitor"
+    - "dangling-service"
+    - "dangling-networkpolicy"
+    - "mismatching-selector"
+    - "schema-validation"
+    - "unset-cpu-requirements"
+    - "unset-memory-requirements"
+
+    # Namespace, environment, and image hygiene.
+    - "use-namespace"
+    - "duplicate-env-var"
+    - "latest-tag"
+
+  exclude:
+    # Expected operator permission: the manager creates Deployments,
+    # ReplicaSets, and Jobs for operand components. The rendered ClusterRole
+    # is the evidence; re-arm by deleting this line if the deployment model
+    # changes.
+    - "access-to-create-pods"
+
+    # Expected operator permission: the manager reads and manages storage and
+    # TLS credentials needed by the rendered observability components. The
+    # ClusterRole's core Secret rule is the evidence; re-arm by deleting this
+    # line if secret access is narrowed.
+    - "access-to-secrets"
+
+    # Expected delegated operand permission: the manager must hold the
+    # monitoring.coreos.com permissions granted to the collector, including
+    # its wildcard verb rule. The ClusterRole comments and resource scope are
+    # the evidence; re-arm by deleting this line after replacing the wildcard.
+    - "wildcard-in-rules"
+
+    # Expected external identity: the metrics-reader binding names the
+    # MonitoringStack-created Prometheus ServiceAccount, which is not shipped
+    # by this chart. The check is retained and fixture-tested, but the chart
+    # corpus cannot prove an external object exists; re-arm by deleting this
+    # line when the complete platform render is linted.
+    - "sa-subject-exists"
+
+customChecks:
+  # Fixture controls live under hack/kube-linter/fixtures and are run by
+  # `make kube-linter-fixtures`.
+  - name: "no-system-group-binding"
+    description: "Ensure ClusterRoleBindings do not target system groups"
+    remediation: "Remove references to system groups (for example, system:authenticated or system:unauthenticated) from ClusterRoleBinding subjects"
+    template: "cel-expression"
+    scope:
+      objectKinds:
+        - ClusterRoleBinding
+    params:
+      check: |
+        has(object.subjects) && dyn(object.subjects).exists(s, s.kind == "Group" && s.name.startsWith("system:"))
+          ? "ClusterRoleBinding references system group"
+          : ""
+
+  - name: "sa-subject-namespace"
+    description: "ServiceAccount subjects in ClusterRoleBindings must have a namespace"
+    remediation: "Set subjects[].namespace for ServiceAccount subjects in ClusterRoleBindings"
+    template: "cel-expression"
+    scope:
+      objectKinds:
+        - ClusterRoleBinding
+    params:
+      check: |
+        has(object.subjects) && dyn(object.subjects).exists(s, s.kind == "ServiceAccount" && !has(s.namespace))
+          ? "ServiceAccount subject is missing its namespace"
+          : ""
+
+  - name: "sa-subject-exists"
+    description: "ServiceAccount subjects in role bindings must reference a ServiceAccount created by the linted manifests"
+    remediation: "Create the ServiceAccount in the same lint corpus, fix the subject name or namespace, or explicitly classify the platform-provided identity"
+    template: "cel-expression"
+    scope:
+      objectKinds:
+        - RoleBinding
+        - ClusterRoleBinding
+    params:
+      check: |
+        has(object.subjects)
+          && dyn(object.subjects).exists(s,
+               s.kind == "ServiceAccount"
+               && !dyn(objects).exists(o,
+                    o.kind == "ServiceAccount"
+                    && has(o.metadata)
+                    && o.metadata.name == s.name
+                    && (has(s.namespace)
+                        ? (has(o.metadata.namespace) && o.metadata.namespace == s.namespace)
+                        : (object.kind == "RoleBinding"
+                           && has(object.metadata.namespace)
+                           && has(o.metadata.namespace)
+                           && o.metadata.namespace == object.metadata.namespace))))
+          ? "ServiceAccount subject is not created by any manifest in this lint run"
+          : ""
