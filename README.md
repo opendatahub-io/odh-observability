@@ -110,8 +110,11 @@ monitoring resources into a namespace other than `opendatahub`, set
 `MONITORING_NAMESPACE` to that namespace and set the same namespace in
 `Monitoring.spec.namespace`:
 
-- `make deploy` — pass `MONITORING_NAMESPACE=<namespace>`; the Helm chart
-  renders it onto the operator Deployment.
+- `make deploy` — if the monitoring namespace differs from `NAMESPACE` and does
+  not exist, create it first (`oc create namespace <monitoring-ns>`). Then run
+  `make deploy MONITORING_NAMESPACE=<monitoring-ns>`. The chart sets the
+  operator's monitoring namespace and installs the COO writer Role and
+  RoleBinding there.
 - `make run` — set `MONITORING_NAMESPACE` in the shell environment, for example
   `POD_NAMESPACE=<operator-ns> MONITORING_NAMESPACE=<monitoring-ns> make run`
   (see [Run Locally](#run-locally)).
@@ -127,8 +130,8 @@ setting to match the CR (or delete and recreate the CR) instead of editing the
 field. On Helm installs, change it through the chart value
 (`make deploy MONITORING_NAMESPACE=<namespace>`) rather than editing the
 Deployment: the metrics NetworkPolicy, the `/metrics` ClusterRoleBinding
-subject, and the Tempo write RBAC are rendered from the same value, and an
-upgrade overwrites direct edits.
+subject, the Tempo write RBAC, and the COO writer Role and RoleBinding are
+rendered from the same value. An upgrade overwrites direct edits.
 
 ## Development
 
@@ -198,9 +201,13 @@ make docker-push       # Push to registry
 The operator is deployed via the Helm chart in `charts/odh-observability/`.
 
 ```bash
-make helm-lint         # Lint the chart
-make helm-template     # Render templates locally
+make helm-lint           # Lint the chart
+make helm-template       # Render templates locally
+make helm-test-coo-rbac  # Verify the namespaced COO writer Role and RoleBinding
 ```
+
+`make helm-test-coo-rbac` requires Helm, `jq`, and Go. Make installs the pinned
+`yq` version if needed.
 
 ## Architecture
 
