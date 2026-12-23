@@ -107,9 +107,10 @@ Edit the `releaseGateContract` struct in `tests/e2e/config_test.go` (three field
 `make e2e-test-ai-grid` runs the opt-in `TestAIGridObservability` suite against an
 externally prepared three-cluster environment. It provisions temporary Grafana
 datasources for ACM Thanos and hub Loki, sends identifiable inference traffic on
-both spokes, and asserts organization-attributed metrics and usage logs using
-OATS. It creates a fresh MaaS policy/subscription/key per spoke and removes them
-after each case. The expected tenant label is `organization_id`.
+both spokes, and asserts model-scoped metrics and organization-attributed usage
+logs using OATS. Prometheus assertions use the retained model dimension; organization and
+subscription attribution is asserted from Loki structured metadata. It creates
+a fresh MaaS policy/subscription/key per spoke and removes them after each case.
 
 Opt in with `-ai-grid-enabled=true` or `E2E_TEST_AI_GRID_ENABLED=true`, and
 provide the configuration through `-ai-grid-config` or `E2E_TEST_AI_GRID_CONFIG`.
