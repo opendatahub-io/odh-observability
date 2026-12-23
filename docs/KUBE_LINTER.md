@@ -160,12 +160,18 @@ The following operator-specific candidates are deliberately not included:
 
 The baseline assessment on `helm/deploy` produced these findings:
 
+The `exclude` entries in `.kube-linter.yaml` are check-wide, not
+resource-scoped. The resource column identifies the baseline evidence for each
+disposition; any matching resource in an enforced profile is excluded from
+that check. Re-arm each signal by deleting its check from `exclude` when the
+stated exception no longer applies.
+
 | Check | Resource | Evidence-backed disposition |
 | --- | --- | --- |
-| `access-to-create-pods` | `ClusterRoleBinding/odh-observability-manager` | Expected: the manager creates operand Deployments, ReplicaSets, and Jobs. Excluded narrowly in config; re-arm by deleting that exclusion. |
-| `access-to-secrets` | `ClusterRoleBinding/odh-observability-manager` | Expected: the manager reads and manages storage/TLS credentials for its operands. Excluded narrowly in config; re-arm by deleting that exclusion. |
-| `wildcard-in-rules` | `ClusterRole/odh-observability-manager` | Expected delegated access: the manager holds the collector's `monitoring.coreos.com` permissions. Excluded narrowly in config; re-arm by deleting that exclusion after replacing the wildcard. |
-| `sa-subject-exists` | `ClusterRoleBinding/odh-observability-metrics-reader` | External dependency: the Prometheus ServiceAccount is created by MonitoringStack, outside this chart corpus. The check remains defined and fixture-tested but is excluded until a complete platform render is available. |
+| `access-to-create-pods` | `ClusterRoleBinding/odh-observability-manager` | Expected: the manager creates operand Deployments, ReplicaSets, and Jobs. The check is globally excluded for the enforced profiles; re-arm it when this exception no longer applies. |
+| `access-to-secrets` | `ClusterRoleBinding/odh-observability-manager` | Expected: the manager reads and manages storage/TLS credentials for its operands. The check is globally excluded for the enforced profiles; re-arm it when this exception no longer applies. |
+| `wildcard-in-rules` | `ClusterRole/odh-observability-manager` | Expected delegated access: the manager holds the collector's `monitoring.coreos.com` permissions. The check is globally excluded for the enforced profiles; re-arm it after replacing the wildcard. |
+| `sa-subject-exists` | `ClusterRoleBinding/odh-observability-metrics-reader` | External dependency: the Prometheus ServiceAccount is created by MonitoringStack, outside this chart corpus. The check remains defined and fixture-tested but is globally excluded until a complete platform render is available. |
 
 No manifest changes or ignore annotations were needed to make the selected
 profiles clean.

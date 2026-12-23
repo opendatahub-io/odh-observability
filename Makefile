@@ -301,8 +301,8 @@ deploy: require-img-tag manifests helm-update-crds ## Deploy operator to cluster
 		-n $(NAMESPACE) --create-namespace \
 		--set operatorNamespace=$(NAMESPACE) \
 		--set monitoringNamespace=$(MONITORING_NAMESPACE) \
-		--set image.repository=$(IMG_REPOSITORY) \
-		--set image.tag=$(IMG_TAG)
+		--set 'image.repository=$(IMG_REPOSITORY)' \
+		--set 'image.tag=$(IMG_TAG)'
 
 .PHONY: undeploy
 undeploy: ## Remove operator from cluster.

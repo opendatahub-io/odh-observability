@@ -57,4 +57,19 @@ grep -F -- 'image.tag=dev' <<<"$output" >/dev/null || {
   exit 1
 }
 
+if ! output="$("${make_args[@]}" -n deploy \
+  'IMG=localhost:5000/odh-observability:dev;printf-PWNED' 2>&1)"; then
+  printf 'FAIL deploy rejected a shell-quoting contract image:\n%s\n' "$output" >&2
+  exit 1
+fi
+grep -F -- "--set 'image.repository=localhost:5000/odh-observability'" \
+  <<<"$output" >/dev/null || {
+  printf 'FAIL deploy repository argument was not shell-quoted:\n%s\n' "$output" >&2
+  exit 1
+}
+grep -F -- "--set 'image.tag=dev;printf-PWNED'" <<<"$output" >/dev/null || {
+  printf 'FAIL deploy tag argument was not shell-quoted:\n%s\n' "$output" >&2
+  exit 1
+}
+
 printf 'PASS Makefile image contract checks\n'

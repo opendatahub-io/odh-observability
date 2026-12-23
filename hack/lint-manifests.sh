@@ -120,7 +120,7 @@ set +e
       eval --header-preprocess=false 'select(. != null)' -
 ) 2> "$render_err" |
   env GOFLAGS= GOWORK=off GOTOOLCHAIN=auto go run "golang.stackrox.io/kube-linter/cmd/kube-linter@$KUBE_LINTER_VERSION" lint \
-    --config "$config" --fail-if-no-objects-found \
+    --config "$config" --fail-if-no-objects-found --fail-on-invalid-resource \
     --format plain --output "$text" --format sarif --output "$report" - \
     > "$lint_err" 2>&1
 statuses=("${PIPESTATUS[@]}")
@@ -181,10 +181,11 @@ fi
 # go<v>` to stderr before exec'ing the switch. Informational, not a
 # failure.
 known=true
-if ! awk -v status="$status" -v count="$count" '
+deprecated_diagnostic="Flag --fail-on-invalid-resource has been deprecated, Use 'schema-validation' builtin check or kubeconform template for better schema validation."
+if ! awk -v deprecated="$deprecated_diagnostic" -v status="$status" -v count="$count" '
   !NF || /^go: downloading / || /^go: toolchain / ||
     /^go: .* requires go >= .*; switching to go/ ||
-    /^Wrote (plain|sarif) output to / { next }
+    /^Wrote (plain|sarif) output to / || $0 == deprecated { next }
   /^Error: found [0-9]+ lint errors?$/ && status == 1 && $3 == count && count > 0 { next }
   /^exit status 1$/ && status == 1 && count > 0 { next }
   { bad=1 }
