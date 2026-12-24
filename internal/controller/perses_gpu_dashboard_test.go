@@ -31,8 +31,8 @@ import (
 
 // Fleet GPU panels read unattributed accelerator_* series through the
 // cluster-wide Data Science lane. The by-project panel separately uses the
-// namespace-scoped lane for verified workload attribution.
-const dataScienceClusterPrometheusDatasourceName = "data-science-cluster-prometheus-datasource"
+// namespace-scoped lane for verified workload attribution. The datasource
+// names come from the production constants (actions.go).
 const dataSciencePrometheusDatasourceName = "data-science-prometheus-datasource"
 
 // The capacity panel is the one query the Data Science stack cannot answer:
@@ -188,7 +188,7 @@ func TestPersesGPUHealthDashboardTemplateContract(t *testing.T) {
 			queries := gpuDashboardQueries(t, dashboard, tt.configPath...)
 			gotQueries := make([]string, 0, len(queries))
 			for _, q := range queries {
-				wantDatasource := dataScienceClusterPrometheusDatasourceName
+				wantDatasource := persesDataScienceClusterPrometheusDatasourceName
 				if slices.Contains(ocpLaneQueries, q.query) {
 					wantDatasource = openShiftClusterPrometheusDatasourceName
 				} else if slices.Contains(namespaceScopedQueries, q.query) {
