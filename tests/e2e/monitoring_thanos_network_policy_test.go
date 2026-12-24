@@ -66,6 +66,7 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierIngressConnectivity(t *testing
 			},
 			allowed: false,
 		},
+		// Korrel8r reads metrics through the namespace-gated proxy only.
 		{
 			name:      "korrel8r",
 			podPrefix: korrel8rName + "-",
@@ -74,7 +75,7 @@ func (tc *MonitoringTestCtx) ValidateThanosQuerierIngressConnectivity(t *testing
 				"app.kubernetes.io/component": "correlation",
 				"app.kubernetes.io/part-of":   "monitoring",
 			},
-			allowed: true,
+			allowed: false,
 		},
 		{
 			name:      "authenticated-proxy",

@@ -356,10 +356,34 @@ func wantAttributionGroups() []attributionGroupSpec {
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
-					record: "accelerator_pod_owner",
+					record: "accelerator_gpu_pod_generation",
+					expr: `max by (namespace, pod, uid) ` +
+						`(kube_pod_status_scheduled_time{odh_federation_source="model-resources"} ` +
+						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
+					noLabel: true,
+				},
+				{
+					record: "accelerator_pod_controller_owner",
 					expr: `max by (namespace, pod, owner_kind, owner_name) ` +
 						`(kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} ` +
-						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
+						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)) ` +
+						`and on (namespace, pod, uid) ` +
+						`(accelerator_gpu_pod_generation ` +
+						`== on (namespace, pod) group_left ` +
+						`max by (namespace, pod) (accelerator_gpu_pod_generation)) ` +
+						`and on (namespace, pod) ` +
+						`(count by (namespace, pod) ` +
+						`(accelerator_gpu_pod_generation ` +
+						`== on (namespace, pod) group_left ` +
+						`max by (namespace, pod) (accelerator_gpu_pod_generation)) ` +
+						`== 1))`,
+					noLabel: true,
+				},
+				{
+					record: "accelerator_pod_owner",
+					expr: `accelerator_pod_controller_owner ` +
+						`and on (namespace, pod) ` +
+						`(count by (namespace, pod) (accelerator_pod_controller_owner) == 1)`,
 					noLabel: true,
 				},
 			},
@@ -413,7 +437,7 @@ func wantAttributionGroups() []attributionGroupSpec {
 				},
 				{
 					record: "accelerator_gpu_hours_allocated_by_model",
-					expr:   `sum by (modelName) (accelerator_gpu_hours_allocated)`,
+					expr:   `sum by (namespace, modelName) (accelerator_gpu_hours_allocated)`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
@@ -424,6 +448,16 @@ func wantAttributionGroups() []attributionGroupSpec {
 				{
 					record: "accelerator_gpu_hours_allocated_by_namespace_queue",
 					expr:   `sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_owner",
+					expr: `sum by (namespace, owner_kind, owner_name) ` +
+						`((accelerator_gpu_hours_allocated ` +
+						`* on (namespace, pod) group_left (owner_kind, owner_name) ` +
+						`accelerator_pod_owner) or ` +
+						`(accelerator_gpu_hours_allocated ` +
+						`unless on (namespace, pod) accelerator_pod_owner))`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
@@ -1357,8 +1391,8 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 		t.Fatalf("Thanos proxy NetworkPolicy must select the proxy pods: found=%t value=%q error=%v", found, selector, err)
 	}
 	ingress := nestedSlice(t, policy, "spec", "ingress")
-	if len(ingress) != 3 {
-		t.Fatalf("Thanos proxy NetworkPolicy must have gateway and both Perses ingress rules, got %d", len(ingress))
+	if len(ingress) != 4 {
+		t.Fatalf("Thanos proxy NetworkPolicy must have gateway, both Perses and the Korrel8r ingress rules, got %d", len(ingress))
 	}
 
 	gatewayRule := asMap(t, ingress[0])
@@ -1401,7 +1435,9 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 		t.Fatalf("Thanos proxy NetworkPolicy Perses rule must allow HTTPS 8443: %#v", persesRule["ports"])
 	}
 
-	adminRule := asMap(t, ingress[2])
+	assertThanosProxyKorrel8rIngressRule(t, asMap(t, ingress[2]))
+
+	adminRule := asMap(t, ingress[3])
 	adminFrom, ok := adminRule["from"].([]any)
 	if !ok || len(adminFrom) != 1 {
 		t.Fatalf("Thanos proxy NetworkPolicy cluster-wide rule must have one ingress source, got %#v", adminRule["from"])
@@ -1413,6 +1449,30 @@ func TestThanosQuerierProxyNetworkPolicyTemplateContract(t *testing.T) {
 	adminPorts, ok := adminRule["ports"].([]any)
 	if !ok || len(adminPorts) != 1 || asMap(t, adminPorts[0])["port"] != int64(8444) {
 		t.Fatalf("Thanos proxy NetworkPolicy must allow Perses on the cluster-wide port 8444: %#v", adminRule["ports"])
+	}
+}
+
+// assertThanosProxyKorrel8rIngressRule checks that Korrel8r reaches only the
+// proxy's namespaced lane.
+func assertThanosProxyKorrel8rIngressRule(t *testing.T, korrel8rRule map[string]any) {
+	t.Helper()
+
+	korrel8rFrom, ok := korrel8rRule["from"].([]any)
+	if !ok || len(korrel8rFrom) != 1 {
+		t.Fatalf("Thanos proxy NetworkPolicy Korrel8r rule must have one ingress source, got %#v", korrel8rRule["from"])
+	}
+	korrel8rLabels, found, err := unstructured.NestedStringMap(asMap(t, asMap(t, korrel8rFrom[0])["podSelector"]), "matchLabels")
+	wantKorrel8r := map[string]string{
+		"app.kubernetes.io/name":      "korrel8r",
+		"app.kubernetes.io/component": "correlation",
+		"app.kubernetes.io/part-of":   "monitoring",
+	}
+	if err != nil || !found || !reflect.DeepEqual(korrel8rLabels, wantKorrel8r) {
+		t.Fatalf("Thanos proxy NetworkPolicy must allow Korrel8r pods: got %#v, error=%v", korrel8rLabels, err)
+	}
+	korrel8rPorts, ok := korrel8rRule["ports"].([]any)
+	if !ok || len(korrel8rPorts) != 1 || asMap(t, korrel8rPorts[0])["port"] != int64(8443) {
+		t.Fatalf("Korrel8r must reach only the namespaced lane 8443: %#v", korrel8rRule["ports"])
 	}
 }
 
@@ -1453,8 +1513,8 @@ func TestThanosQuerierNetworkPolicyTemplateContract(t *testing.T) {
 	}
 
 	peers, ok := rule["from"].([]any)
-	if !ok || len(peers) != 3 {
-		t.Fatalf("Thanos Querier NetworkPolicy must allow only three internal sources (no Perses bypass), got %#v", rule["from"])
+	if !ok || len(peers) != 2 {
+		t.Fatalf("Thanos Querier NetworkPolicy must allow only two internal sources (no Perses or Korrel8r bypass), got %#v", rule["from"])
 	}
 	prometheusPolicy := findRenderedResource(t,
 		renderObservabilityTemplate(t, PrometheusNetworkPolicyTemplate, map[string]any{"Namespace": testMonitoringNamespace}),
@@ -1467,7 +1527,6 @@ func TestThanosQuerierNetworkPolicyTemplateContract(t *testing.T) {
 	wantSources := []map[string]string{
 		prometheusSelector,
 		{"app": "data-science-thanos-querier-proxy"},
-		{"app.kubernetes.io/name": "korrel8r", "app.kubernetes.io/component": "correlation", "app.kubernetes.io/part-of": "monitoring"},
 	}
 	for _, rawPeer := range peers {
 		peer := asMap(t, rawPeer)
@@ -1644,22 +1703,71 @@ func TestTempoMonolithicNetworkPolicyUsesOpenShiftIngressByDefault(t *testing.T)
 func TestKorrel8rNetworkPolicyTemplateContract(t *testing.T) {
 	t.Parallel()
 
-	resources := renderObservabilityTemplate(t, Korrel8rNetworkPolicyTemplate, map[string]any{
-		"Namespace":              testMonitoringNamespace,
-		"Korrel8rServiceName":    "korrel8r",
-		"Korrel8rAPIServerCIDRs": []string{"172.20.0.1/32"},
-	})
-	policy := findRenderedResource(t, resources, "NetworkPolicy", "korrel8r")
+	for _, tt := range []struct {
+		name            string
+		metricsStorage  bool
+		wantProxyEgress int
+	}{
+		{name: "metrics storage reaches only the gated proxy", metricsStorage: true, wantProxyEgress: 1},
+		// The Thanos proxy is deployed only with metrics storage.
+		{name: "trace and log only has no proxy egress", metricsStorage: false, wantProxyEgress: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	selector, found, err := unstructured.NestedStringMap(policy.Object, "spec", "podSelector", "matchLabels")
-	wantSelector := map[string]string{"app.kubernetes.io/name": "korrel8r"}
-	if err != nil || !found || !reflect.DeepEqual(selector, wantSelector) {
-		t.Fatalf("Korrel8r NetworkPolicy must select only Korrel8r pods: got %#v, error=%v", selector, err)
+			resources := renderObservabilityTemplate(t, Korrel8rNetworkPolicyTemplate, map[string]any{
+				"Namespace":              testMonitoringNamespace,
+				"Korrel8rServiceName":    "korrel8r",
+				"Korrel8rAPIServerCIDRs": []string{"172.20.0.1/32"},
+				"MetricsStorage":         tt.metricsStorage,
+			})
+			policy := findRenderedResource(t, resources, "NetworkPolicy", "korrel8r")
+
+			selector, found, err := unstructured.NestedStringMap(policy.Object, "spec", "podSelector", "matchLabels")
+			wantSelector := map[string]string{"app.kubernetes.io/name": "korrel8r"}
+			if err != nil || !found || !reflect.DeepEqual(selector, wantSelector) {
+				t.Fatalf("Korrel8r NetworkPolicy must select only Korrel8r pods: got %#v, error=%v", selector, err)
+			}
+
+			ingress := nestedSlice(t, policy, "spec", "ingress")
+			if len(ingress) != 0 {
+				t.Fatalf("Korrel8r NetworkPolicy must deny ingress because no stable in-cluster caller exists, got %#v", ingress)
+			}
+
+			assertKorrel8rMetricEgressOnlyViaThanosProxy(t, policy, tt.wantProxyEgress)
+		})
 	}
+}
 
-	ingress := nestedSlice(t, policy, "spec", "ingress")
-	if len(ingress) != 0 {
-		t.Fatalf("Korrel8r NetworkPolicy must deny ingress because no stable in-cluster caller exists, got %#v", ingress)
+// assertKorrel8rMetricEgressOnlyViaThanosProxy checks that metrics flow only
+// through the namespace-gated proxy lane, never the raw Querier port.
+func assertKorrel8rMetricEgressOnlyViaThanosProxy(t *testing.T, policy unstructured.Unstructured, wantProxyEgress int) {
+	t.Helper()
+
+	proxyEgress := 0
+	for _, rawRule := range nestedSlice(t, policy, "spec", "egress") {
+		rule := asMap(t, rawRule)
+		for _, rawPort := range asSlice(t, rule["ports"]) {
+			port := asMap(t, rawPort)["port"]
+			if port == int64(10902) {
+				t.Fatalf("Korrel8r must not reach the raw Thanos Querier port 10902: %#v", rule)
+			}
+			if port != int64(8443) {
+				continue
+			}
+			peers := asSlice(t, rule["to"])
+			if len(peers) != 1 {
+				t.Fatalf("Korrel8r 8443 egress must target only the Thanos proxy, got %#v", rule["to"])
+			}
+			labels, found, err := unstructured.NestedStringMap(asMap(t, peers[0]), "podSelector", "matchLabels")
+			if err != nil || !found || !reflect.DeepEqual(labels, map[string]string{"app": "data-science-thanos-querier-proxy"}) {
+				t.Fatalf("Korrel8r 8443 egress must target the Thanos proxy pods, got %#v, error=%v", peers[0], err)
+			}
+			proxyEgress++
+		}
+	}
+	if proxyEgress != wantProxyEgress {
+		t.Fatalf("Korrel8r NetworkPolicy must have %d egress rule(s) to the Thanos proxy on 8443, got %d", wantProxyEgress, proxyEgress)
 	}
 }
 

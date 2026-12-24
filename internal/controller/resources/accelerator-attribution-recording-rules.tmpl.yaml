@@ -36,12 +36,20 @@ spec:
         # jitter cannot empty it, while staying far below the ~5m lookback
         # that would keep released GPUs counted. max (not sum) deduplicates
         # duplicate collector views during TargetAllocator failover.
-        # The timestamp freshness guard prevents double-counting across a
-        # reassignment: while the previous pod's samples are still inside the
-        # 45s window, only the assignment(s) carrying the device's newest
-        # sample timestamp are kept, so a handoff takes effect at the first
-        # scrape of the new pod. Simultaneous time-sliced sharers have equal
-        # timestamps and stay counted.
+        # The timestamp freshness guard drops a superseded assignment only
+        # when the exporter supplies distinct sample timestamps: of the
+        # assignments inside the 45s window, it keeps those carrying the
+        # device's newest timestamp. The built-in collector's Prometheus
+        # exporter does not send timestamps (send_timestamps defaults to
+        # false), so Prometheus stamps the old cached series and the new
+        # assignment at the same scrape time; both can be counted until the old
+        # series expires metric_expiration (90s) after its last collection and a
+        # later scrape marks it stale. The overlap therefore depends on the old
+        # series' remaining lifetime plus one scrape interval, not on the
+        # reassignment; that bounded window is documented in
+        # docs/ACCELERATOR_METRICS.md. The guard remains effective for
+        # timestamp-preserving exporter configurations, and time-sliced sharers
+        # with equal timestamps stay counted.
         # The workload-label matchers exclude unattributed devices: DCGM
         # exports hardware series for every physical GPU, free or not, and
         # only workloads carry namespace/pod labels. The trusted receiver
@@ -72,8 +80,8 @@ spec:
         # occupancy (not rescaled by transform/gpu_metrics, unlike
         # DCGM_FI_DEV_GPU_UTIL), so the instantaneous value is already the
         # utilization fraction. avg_over_time applies the same 45s staleness
-        # bound, the same timestamp freshness guard drops superseded
-        # assignments after a reassignment, and the same workload-label
+        # bound, the same timestamp freshness guard applies (with the same
+        # bounded handoff window described above), and the same workload-label
         # matchers exclude unattributed devices. Requires the DCGM profiling
         # module on the exporter.
         - record: accelerator_gpu_hours_utilized
@@ -301,13 +309,69 @@ spec:
 {{- if .ClusterName }}
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
+        # GPU-scoped generation map: one scheduled time per (namespace, pod, uid)
+        # for Pods that hold an allocation. The owner rule and future joins read
+        # this instead of scanning federated kube_pod_status_scheduled_time per
+        # matcher, which keeps the 15s evaluation proportional to GPU workloads
+        # rather than to every Pod in the cluster. max collapses duplicate
+        # reports of the same Pod.
+        - record: accelerator_gpu_pod_generation
+          expr: >-
+            max by (namespace, pod, uid)
+            (kube_pod_status_scheduled_time{odh_federation_source="model-resources"}
+            and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
         # Owner map scoped to GPU-attributed pods only, so kube_pod_owner
         # cardinality stays proportional to GPU workloads, not cluster size.
-        # Same provenance restriction as the Kueue join above. max collapses
-        # duplicate reports of the same owner after report-only labels are
-        # removed by the aggregation.
+        # Same provenance restriction as the Kueue join above. Keep only the
+        # controller owner and only for the current Pod generation: kube_pod_owner
+        # can retain a deleted pod's controller row for up to the federation
+        # exporter's metric_expiration, so a same-name replacement (including an
+        # ownerless one) must not inherit the old controller. Join on the Pod UID
+        # and select the newest scheduled time from accelerator_gpu_pod_generation,
+        # matching the application and served-model joins. max collapses duplicate
+        # reports of the same owner. Scheduled time has second resolution, so a
+        # fast same-name replacement can tie with the cached old Pod. A tie is
+        # not a generation selector: the only surviving owner row in that window
+        # belongs to the stale generation, so the pair is dropped and its
+        # allocation stays a namespace residual instead of being attributed to
+        # the old controller. This filtering is only as fresh as the federation
+        # scrape: DCGM and the federation scrape independently, so if the
+        # replacement's allocation appears before its scheduled_time, the cached
+        # old generation is still the newest visible one and its owner can win
+        # until the new scheduled time arrives or the old metadata expires. That
+        # bounded gap is documented in docs/ACCELERATOR_METRICS.md.
+        - record: accelerator_pod_controller_owner
+          expr: >-
+            max by (namespace, pod, owner_kind, owner_name)
+            (kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"}
+            and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated))
+            and on (namespace, pod, uid)
+            (accelerator_gpu_pod_generation
+            == on (namespace, pod) group_left
+            max by (namespace, pod) (accelerator_gpu_pod_generation))
+            and on (namespace, pod)
+            (count by (namespace, pod)
+            (accelerator_gpu_pod_generation
+            == on (namespace, pod) group_left
+            max by (namespace, pod) (accelerator_gpu_pod_generation))
+            == 1))
+{{- if .ClusterName }}
+          labels:
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # A Pod can still expose two distinct controllers for its current UID
+        # (for example during an owner change). Drop such ambiguous
+        # (namespace, pod) pairs so the by_owner join stays one-to-one; their
+        # allocation remains a namespace residual.
         - record: accelerator_pod_owner
-          expr: max by (namespace, pod, owner_kind, owner_name) (kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))
+          expr: >-
+            accelerator_pod_controller_owner
+            and on (namespace, pod)
+            (count by (namespace, pod) (accelerator_pod_controller_owner) == 1)
 {{- if .ClusterName }}
           labels:
             cluster: {{ printf "%q" .ClusterName }}
@@ -580,9 +644,12 @@ spec:
 {{- if .ClusterName }}
             cluster: {{ printf "%q" .ClusterName }}
 {{- end }}
-        # Shape 6: GPU-hours per GPU family (modelName).
+        # Shape 6: GPU-hours per GPU family (modelName). Keep namespace:
+        # the RHOAI namespace proxy requires a namespace label on every
+        # tenant-visible series, so a namespace-less model shape would be
+        # invisible to authorized workload queries.
         - record: accelerator_gpu_hours_allocated_by_model
-          expr: sum by (modelName) (accelerator_gpu_hours_allocated)
+          expr: sum by (namespace, modelName) (accelerator_gpu_hours_allocated)
           labels:
             vendor: nvidia
 {{- if .ClusterName }}
@@ -599,6 +666,26 @@ spec:
         # Kueue slice of Shape 2; non-Kueue pods appear as the queueless series.
         - record: accelerator_gpu_hours_allocated_by_namespace_queue
           expr: sum by (namespace, label_kueue_x_k8s_io_cluster_queue_name) (accelerator_gpu_hours_allocated_kueue)
+          labels:
+            vendor: nvidia
+{{- if .ClusterName }}
+            cluster: {{ printf "%q" .ClusterName }}
+{{- end }}
+        # Shape 16: GPU-hours per workload owner. accelerator_pod_owner keeps
+        # only the current generation's controller owner and drops ambiguous
+        # same-name replacements, so this join is unambiguous. Pods without
+        # owner metadata (or dropped as ambiguous) keep their base allocation
+        # and appear as a per-namespace residual with no owner_kind/owner_name
+        # labels; no owner is invented for them, and the namespace totals above
+        # still include them.
+        - record: accelerator_gpu_hours_allocated_by_owner
+          expr: >-
+            sum by (namespace, owner_kind, owner_name)
+            ((accelerator_gpu_hours_allocated
+            * on (namespace, pod) group_left (owner_kind, owner_name)
+            accelerator_pod_owner)
+            or (accelerator_gpu_hours_allocated
+            unless on (namespace, pod) accelerator_pod_owner))
           labels:
             vendor: nvidia
 {{- if .ClusterName }}

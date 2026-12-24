@@ -43,7 +43,7 @@ vet: ## Run go vet against code.
 
 # Cluster-free DCGM fixture guards that share the e2e package: run them in CI
 # even though the live e2e suite itself needs an OpenShift cluster.
-E2E_DCGM_FIXTURE_GUARD := ^TestDCGM.*Exposition$$
+E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseFixtureName)$$
 
 .PHONY: test
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
@@ -294,6 +294,10 @@ helm-update-crds: manifests ## Copy generated CRDs into the Helm chart crds/ dir
 .PHONY: helm-lint
 helm-lint: ## Lint Helm chart.
 	helm lint charts/odh-observability
+
+.PHONY: helm-test-coo-rbac
+helm-test-coo-rbac: yq ## Verify the Helm chart's namespaced COO write grants.
+	bash hack/test-coo-rbac.sh "$(HELM_CHART)" "$(YQ)"
 
 .PHONY: helm-template
 helm-template: ## Render Helm chart templates.
