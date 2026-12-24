@@ -157,17 +157,7 @@ func (tc *MonitoringTestCtx) ValidateAcceleratorGPUHoursRecording(t *testing.T) 
 		"DCGM_FI_PROF_GR_ENGINE_ACTIVE{namespace=%q,pod=\"monitor-control\",modelName=\"E2E-MONITOR-GPU\",UUID=%q,gpu=\"2\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 0.5\n",
 		namespace, gpu, freeGPU, tc.MonitoringNamespace, monitorGPU,
 		namespace, gpu, freeGPU, tc.MonitoringNamespace, monitorGPU)
-	failureData := fmt.Sprintf(
-		"# TYPE DCGM_FI_DEV_XID_ERRORS gauge\n"+
-			"DCGM_FI_DEV_XID_ERRORS{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 79\n"+
-			"# TYPE DCGM_FI_DEV_ECC_SBE_VOL_TOTAL counter\n"+
-			"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 3\n"+
-			"# TYPE DCGM_FI_DEV_ECC_DBE_VOL_TOTAL counter\n"+
-			"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 5\n"+
-			"# TYPE DCGM_FI_DEV_CLOCK_THROTTLE_REASONS gauge\n"+
-			"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS{namespace=%q,pod=\"model\",modelName=\"E2E-GPU\",UUID=%q,gpu=\"0\",Hostname=\"gpu-node-e2e\",node=\"gpu-node-e2e\"} 38\n",
-		namespace, gpu, namespace, gpu, namespace, gpu, namespace, gpu)
-	data += failureData
+	data += dcgmFailureMetricsExposition(namespace, gpu)
 	exporter := "nvidia-dcgm-exporter-e2e-" + id
 	tc.dcgmFixtureExporter(t, exporter, data, "", namespace)
 
@@ -224,7 +214,7 @@ func (tc *MonitoringTestCtx) ValidateAcceleratorGPUHoursRecording(t *testing.T) 
 	// Reserved names: a workload-supplied series seeding a recording-rule
 	// output name must be dropped at ingestion, leaving billing unchanged.
 	t.Run("Reserved recording-rule names", func(t *testing.T) {
-		tc.awaitReservedNameRejection(t, rootCAs, host, viewer, namespace, forge)
+		tc.awaitReservedNameRejection(t, rootCAs, host, viewer, monitorViewer, namespace, forge)
 	})
 
 	// Unattributed device: a free GPU — hardware series with no workload
@@ -392,6 +382,18 @@ func (tc *MonitoringTestCtx) sweepGPUHoursFixtureLeftovers(t *testing.T) {
 // cluster label collision between the static rule label and externalLabels.
 func (tc *MonitoringTestCtx) awaitGPUHoursAllocation(t *testing.T, rootCAs *x509.CertPool, host, viewer, namespace, gpu string) {
 	t.Helper()
+	rawQuery := fmt.Sprintf(`DCGM_FI_DEV_GPU_UTIL{UUID=%q, odh_dcgm_source="verified"}`, gpu)
+	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, rawQuery, func(response prometheusQueryResponse) error {
+		if len(response.Data.Result) != 1 {
+			return fmt.Errorf("expected one verified raw GPU sample: count=%d", len(response.Data.Result))
+		}
+		result := response.Data.Result[0]
+		if result.Metric["hostname"] != "gpu-node-e2e" || result.Metric["Hostname"] != "" {
+			return fmt.Errorf("verified raw DCGM hostname was not normalized: %v", result.Metric)
+		}
+		return nil
+	})
+
 	query := fmt.Sprintf(`accelerator_gpu_hours_allocated{UUID=%q}`, gpu)
 	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
 		if len(response.Data.Result) != 1 {
@@ -401,6 +403,9 @@ func (tc *MonitoringTestCtx) awaitGPUHoursAllocation(t *testing.T, rootCAs *x509
 		if result.Metric["namespace"] != namespace || result.Metric["pod"] != "model" || result.Metric["modelName"] != "E2E-GPU" ||
 			len(result.Value) != 2 || result.Value[1] != "1" {
 			return fmt.Errorf("incorrect allocation attribution or value: %v %v", result.Metric, result.Value)
+		}
+		if result.Metric["hostname"] != "gpu-node-e2e" || result.Metric["Hostname"] != "" {
+			return fmt.Errorf("legacy Hostname label was not normalized: %v", result.Metric)
 		}
 		if cluster := result.Metric["cluster"]; cluster != "" && result.Metric["exported_cluster"] != "" {
 			return fmt.Errorf("cluster label collision: cluster=%q exported_cluster=%q", cluster, result.Metric["exported_cluster"])
@@ -465,10 +470,14 @@ func (tc *MonitoringTestCtx) awaitDCGMFailureMetrics(t *testing.T, rootCAs *x509
 		{metric: "accelerator_gpu_xid_errors", value: "79"},
 		{metric: "accelerator_gpu_ecc_sbe_volatile_total", value: "3"},
 		{metric: "accelerator_gpu_ecc_dbe_volatile_total", value: "5"},
+		// Constant fixture counters must converge to zero error rate after
+		// enough scrapes, while the normalized totals above remain nonzero.
+		{metric: "accelerator_gpu_ecc_sbe_errors_per_second", value: "0"},
+		{metric: "accelerator_gpu_ecc_dbe_errors_per_second", value: "0"},
 	} {
 		query := fmt.Sprintf(`%s{UUID=%q}`, sample.metric, gpu)
 		tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, query, func(response prometheusQueryResponse) error {
-			if len(response.Data.Result) != 1 || response.Data.Result[0].Value[1] != sample.value {
+			if len(response.Data.Result) != 1 || len(response.Data.Result[0].Value) != 2 || response.Data.Result[0].Value[1] != sample.value {
 				return fmt.Errorf("expected %s=%s: results=%v", sample.metric, sample.value, response.Data.Result)
 			}
 			return nil
@@ -880,7 +889,9 @@ func (tc *MonitoringTestCtx) awaitKueueRealAdmission(t *testing.T, rootCAs *x509
 // aggregate. A control probe series on the same endpoint lets the rejection
 // test distinguish "the drop worked" from "the scrape never happened", and an
 // unrelated accelerator_-prefixed series proves the drop is narrowed to the
-// reserved names rather than the whole prefix. Returns the forge pod's name.
+// reserved names rather than the whole prefix. Raw DCGM counter names also
+// attempt to bypass the recording-name filter with forged provenance labels.
+// Returns the forge pod's name.
 func (tc *MonitoringTestCtx) createReservedNameForge(t *testing.T, namespace, gpu, id string) string {
 	t.Helper()
 	forge := "reserved-name-forge-" + id
@@ -889,7 +900,15 @@ func (tc *MonitoringTestCtx) createReservedNameForge(t *testing.T, namespace, gp
 		"# TYPE accelerator_workload_custom gauge\n"+
 		"accelerator_workload_custom{lane=\"unrelated\"} 7\n"+
 		"# TYPE gpu_hours_reserved_name_probe gauge\n"+
-		"gpu_hours_reserved_name_probe 1\n", gpu)
+		"gpu_hours_reserved_name_probe{fixture_forge_id=%q} 1\n"+
+		// Attempt both the canonical raw name and the translated counter name.
+		// The workload pipeline must strip the forged provenance marker.
+		"# TYPE DCGM_FI_DEV_ECC_SBE_VOL_TOTAL counter\n"+
+		"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL{fixture_forge_id=%q,odh_dcgm_source=\"verified\",attack=\"canonical\"} 100\n"+
+		"# TYPE DCGM_FI_DEV_ECC_DBE_VOL_TOTAL_total counter\n"+
+		"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL_total{fixture_forge_id=%q,odh_dcgm_source=\"verified\",attack=\"translated\"} 200\n"+
+		"# TYPE DCGM_FI_DEV_GPU_UTIL gauge\n"+
+		"DCGM_FI_DEV_GPU_UTIL{fixture_forge_id=%q,odh_dcgm_source=\"verified\"} 100\n", gpu, forge, forge, forge, forge)
 	server := fmt.Sprintf(`from http.server import BaseHTTPRequestHandler, HTTPServer
 class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
@@ -968,9 +987,10 @@ httpd.serve_forever()
 // must appear first: its visibility proves the scrape reached Prometheus, so
 // the reserved name's absence is the drop working, not a missing scrape. The
 // forged -1 must not have been summed into the billing aggregate.
-func (tc *MonitoringTestCtx) awaitReservedNameRejection(t *testing.T, rootCAs *x509.CertPool, host, viewer, namespace, forgePod string) {
+func (tc *MonitoringTestCtx) awaitReservedNameRejection(t *testing.T, rootCAs *x509.CertPool, host, viewer, monitorViewer, namespace, forgePod string) {
 	t.Helper()
-	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, "gpu_hours_reserved_name_probe", func(response prometheusQueryResponse) error {
+	probeQuery := fmt.Sprintf(`gpu_hours_reserved_name_probe{fixture_forge_id=%q}`, forgePod)
+	tc.awaitPrometheusQuery(t, rootCAs, host, viewer, namespace, probeQuery, func(response prometheusQueryResponse) error {
 		if len(response.Data.Result) != 1 || response.Data.Result[0].Value[1] != "1" {
 			return fmt.Errorf("expected the forge endpoint's control probe: results=%v", response.Data.Result)
 		}
@@ -982,6 +1002,19 @@ func (tc *MonitoringTestCtx) awaitReservedNameRejection(t *testing.T, rootCAs *x
 	status, response, err := queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, host, viewer, namespace, query)
 	if err != nil || status != http.StatusOK || len(response.Data.Result) != 0 {
 		t.Fatalf("forged reserved-name series was ingested: status=%d count=%d error=%v", status, len(response.Data.Result), err)
+	}
+	// Reject raw DCGM inputs too, including ECC names translated by the shared
+	// exporter. Otherwise the recording rules could legitimize forged inputs.
+	query = fmt.Sprintf(`{__name__=~"DCGM_FI_.*|accelerator_gpu_ecc_.*|accelerator_gpu_utilization",fixture_forge_id=%q}`, forgePod)
+	// A surviving forged verified marker clears pod. Use an independent marker
+	// and cover both workload enrichment and the monitoring-namespace fallback.
+	for _, scope := range []struct{ token, namespace string }{
+		{viewer, namespace}, {monitorViewer, tc.MonitoringNamespace},
+	} {
+		status, response, err = queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, host, scope.token, scope.namespace, query)
+		if err != nil || status != http.StatusOK || len(response.Data.Result) != 0 {
+			t.Fatalf("forged DCGM input or derived record was ingested in %s: status=%d results=%v error=%v", scope.namespace, status, response.Data.Result, err)
+		}
 	}
 	status, response, err = queryMetricsViaNamespaceProxy(tc.Context(), rootCAs, host, viewer, namespace, "accelerator_gpu_hours_allocated_by_namespace")
 	if err != nil || status != http.StatusOK {

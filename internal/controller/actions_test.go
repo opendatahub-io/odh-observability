@@ -4230,7 +4230,36 @@ func TestDeployKorrel8r_RendersOwnedResourcesAndConfiguredStores(t *testing.T) {
 
 	resources := findKorrel8rRenderedResources(t, objects)
 	assertKorrel8rConfiguration(t, resources.config, resources.metricsRule)
+	assertKorrel8rMetricStoreUsesThanosProxy(t, resources.config)
 	assertKorrel8rTLSEndpoint(t, resources.deployment, resources.service, resources.networkPolicy)
+}
+
+// assertKorrel8rMetricStoreUsesThanosProxy pins both metric URLs to the
+// namespace-gated proxy lane and the CA that verifies its serving certificate.
+// A URL pointing at the raw Querier would bypass per-namespace authorization.
+func assertKorrel8rMetricStoreUsesThanosProxy(t *testing.T, config string) {
+	t.Helper()
+	var parsed struct {
+		Stores []map[string]any `yaml:"stores"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &parsed); err != nil {
+		t.Fatalf("Korrel8r config is not valid YAML: %v", err)
+	}
+	want := map[string]any{
+		"domain":               "metric",
+		"metric":               "https://data-science-thanos-querier-proxy.test-ns.svc:8443",
+		"namespaced":           "https://data-science-thanos-querier-proxy.test-ns.svc:8443",
+		"certificateAuthority": "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+	}
+	var metricStores []map[string]any
+	for _, store := range parsed.Stores {
+		if store["domain"] == "metric" {
+			metricStores = append(metricStores, store)
+		}
+	}
+	if len(metricStores) != 1 || !maps.Equal(metricStores[0], want) {
+		t.Errorf("Korrel8r must have exactly one metric store, wired only to the gated Thanos proxy:\nwant: %v\n got: %v", want, metricStores)
+	}
 }
 
 type korrel8rRenderedResources struct {
@@ -4887,6 +4916,65 @@ func TestDeployDCGMExporterDependency_ScrapeDisabled(t *testing.T) {
 	}
 	if c.Severity != platformcommon.ConditionSeverityInfo {
 		t.Errorf("the documented opt-out must stay at Info severity, got %q", c.Severity)
+	}
+}
+
+func TestDeployDCGMExporterDependency_UsesLiveReaderForGPUOperatorNamespace(t *testing.T) {
+	t.Parallel()
+
+	// The Service and EndpointSlice informer caches are scoped to the
+	// monitoring namespace, so a cached read of nvidia-gpu-operator must fail;
+	// the probe must fall back to the live reader (RHAI-137864).
+	cachedClient := dcgmTestClientWith(t, interceptor.Funcs{
+		Get: func(
+			ctx context.Context,
+			c client.WithWatch,
+			key client.ObjectKey,
+			obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			if key.Namespace == dcgmExporterNamespace {
+				return errors.New("unknown namespace for the cache")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(
+			ctx context.Context,
+			c client.WithWatch,
+			list client.ObjectList,
+			opts ...client.ListOption,
+		) error {
+			for _, o := range opts {
+				if ns, ok := o.(client.InNamespace); ok && string(ns) == dcgmExporterNamespace {
+					return errors.New("unknown namespace for the cache")
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	liveClient := dcgmTestClient(t, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dcgmExporterNamespace, Name: dcgmExporterService},
+	})
+	cli := &targetedCacheClient{
+		Client:     cachedClient,
+		liveReader: liveClient,
+		targets:    map[schema.GroupVersionKind]struct{}{},
+	}
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{}
+	cm := conditions.NewConditionsManager(m, m.Generation)
+
+	var sources []rendertemplate.TemplateSource
+	if err := deployDCGMExporterDependency(context.Background(), cli, m, cm, &sources); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The live reader served the Service get; with no ready endpoints the
+	// documented result is the not-ready warning, not an Unknown check failure.
+	c := mustFindCondition(t, m, conditions.ConditionDCGMExporterAvailable)
+	if c.Status != metav1.ConditionFalse || c.Reason != conditions.DCGMExporterNotReadyReason {
+		t.Errorf("expected False/%s, got %s/%s", conditions.DCGMExporterNotReadyReason, c.Status, c.Reason)
 	}
 }
 

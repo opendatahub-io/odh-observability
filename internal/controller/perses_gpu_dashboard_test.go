@@ -401,11 +401,8 @@ func validatePersesPlugin(
 	}
 }
 
-func TestPersesGPUHealthDashboardPromQL(t *testing.T) {
-	promtool, err := exec.LookPath("promtool")
-	if err != nil {
-		t.Skip("promtool is not installed")
-	}
+func TestPromtoolPersesGPUHealthDashboard(t *testing.T) {
+	promtool := resolvePromtool(t)
 
 	for _, path := range []string{
 		PersesGPUHealthDashboardV1Alpha1Template,

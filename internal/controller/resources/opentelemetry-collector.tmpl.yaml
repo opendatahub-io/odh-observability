@@ -179,12 +179,24 @@ spec:
                   target_label: job
               metric_relabel_configs:
                 - source_labels: [__name__]
-                  # Keep both the legacy and current DCGM field names for XID
-                  # and clock-event reasons. DCGM treats the legacy names as
-                  # aliases, but exporter versions expose one spelling or the
-                  # other depending on their metric configuration.
-                  regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS)'
+                  # Keep both XID spellings, the exporter-owned, label-based
+                  # clock-event metric, and the typed field names newer
+                  # exporters emit (unit suffix: _RATIO, _BYTES, _CELSIUS,
+                  # _WATTS, _HERTZ). Current DCGM Exporter versions reject the
+                  # raw clock-event bitmask field. transform/gpu_metrics
+                  # converts and renames the typed fields to the canonical
+                  # legacy names the recording rules consume.
+                  regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_EXP_CLOCK_EVENTS_COUNT|DCGM_FI_DEV_GPU_TEMP_CELSIUS|DCGM_FI_DEV_GPU_UTIL_RATIO|DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO|DCGM_FI_DEV_MEMORY_UTIL_RATIO|DCGM_FI_DEV_FB_USED_BYTES|DCGM_FI_DEV_FB_FREE_BYTES|DCGM_FI_DEV_BOARD_POWER_WATTS|DCGM_FI_DEV_SM_CLOCK_HERTZ|DCGM_FI_DEV_MEMORY_CLOCK_HERTZ)'
                   action: keep
+                # DCGM Exporter has emitted both Hostname and hostname over
+                # time. Normalize the legacy spelling before recording rules
+                # join or retain device labels.
+                - source_labels: [Hostname]
+                  regex: '(.+)'
+                  target_label: hostname
+                  action: replace
+                - action: labeldrop
+                  regex: '^Hostname$'
                 # Do not let the exporter set internal labels, including when
                 # the actual workload namespace or pod is missing.
                 - action: labeldrop
@@ -219,23 +231,72 @@ spec:
               scrape_timeout: 10s
               scheme: https
               metrics_path: /federate
+              # Preserve upstream sample timestamps so a stale source series
+              # returned by federation cannot be refreshed as new data.
+              honor_timestamps: true
               params:
                 'match[]':
+                  # Per-container CPU usage in cores, calculated by the
+                  # OpenShift recording rule from cAdvisor CPU seconds.
                   - '{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}'
+                  # Per-container memory working set in bytes from the
+                  # OpenShift cAdvisor recording rule. This is runtime
+                  # working-set usage, not a request or limit.
+                  - '{__name__="node_namespace_pod_container:container_memory_working_set_bytes"}'
                   # Namespace quota accounting (requests and limits) is not
-                  # runtime CPU usage or an individual container's CPU limit.
-                  - '{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu", type=~"hard|used"}'
+                  # runtime CPU/memory usage or an individual container
+                  # resource limit. Keep cpu and requests.cpu distinct even
+                  # though Kubernetes treats them as aliases. The memory
+                  # resource is likewise an alias for requests.memory.
+                  - '{__name__="kube_resourcequota", resource=~"cpu|memory|requests[.]cpu|limits[.]cpu|requests[.]memory|limits[.]memory", type=~"hard|used"}'
+                  # Container resource contracts. kube-state-metrics reports
+                  # CPU in cores and memory in bytes. These are container
+                  # values and do not claim pod-level or init-container
+                  # semantics.
                   - '{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}'
+                  - '{__name__="kube_pod_container_resource_requests", resource="cpu", unit="core"}'
+                  - '{__name__="kube_pod_container_resource_requests", resource="memory", unit="byte"}'
+                  - '{__name__="kube_pod_container_resource_limits", resource="memory", unit="byte"}'
+                  # Curated lifecycle families for the workload-lifecycle
+                  # rules. Exact allowlist, not a KSM mirror; kube_pod_labels
+                  # stays out (workload-controlled cardinality). Owner families
+                  # are always federated because the rules need the owner graph.
+                  - '{__name__=~"kube_deployment_(spec_replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}'
+                  - '{__name__=~"kube_statefulset_(replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}'
+                  - '{__name__=~"kube_pod_status_(phase|ready|unschedulable|scheduled_time|unscheduled_time)"}'
+                  - '{__name__=~"kube_pod_container_status_(restarts_total|waiting_reason|terminated_reason|last_terminated_reason)"}'
+                  - '{__name__="kube_pod_start_time"}'
+                  - '{__name__="kube_pod_owner"}'
+                  - '{__name__="kube_replicaset_owner"}'
+                  # Kueue labels and queue metrics feed the gated GPU-hours
+                  # rules; with attribution disabled they would be pure
+                  # ingestion cost. Filtering kube_pod_labels to Kueue-managed
+                  # pods bounds its cardinality. kube_pod_owner is unconditional
+                  # because the lifecycle rules also consume it.
                   # Kueue attribution for the accelerator GPU-hours recording
                   # rules, gated on the same condition as the rules that
                   # consume them: with attribution disabled no rule joins
                   # these series and federating them is pure ingestion cost.
                   # Filtering kube_pod_labels to Kueue-managed pods bounds
                   # its cardinality; kube_pod_owner is one series per pod
-                  # and is scoped to GPU pods by the recording rules.
+                  # and is scoped to GPU pods by the recording rules. The
+                  # Kueue queue/resource metrics provide the LocalQueue
+                  # mapping, Cohort, ResourceFlavor, usage, and nominal
+                  # quota dimensions used by the Tier 2/3 rules.
                   {{- if and .AcceleratorMetrics .BuiltinDCGMScrapeEnabled }}
                   - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}'
-                  - '{__name__="kube_pod_owner"}'
+                  - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_app_kubernetes_io_name=~".+"}'
+                  - '{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application=~".+"}'
+                  - '{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice=~".+"}'
+                  - '{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice=~".+"}'
+                  # KubeRay worker Pods are owned by a RayCluster. This
+                  # optional operator metric identifies RayClusters created
+                  # by a RayJob so the workload-type rule can follow that
+                  # ownership chain.
+                  - '{__name__="kuberay_cluster_info", owner_kind="RayJob"}'
+                  - '{__name__=~"kueue_cluster_queue_resource_usage|kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|kueue_local_queue_resource_usage|kueue_local_queue_unadmitted_workloads"}'
                   {{- end }}
               bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
               tls_config:
@@ -249,6 +310,18 @@ spec:
                 - action: replace
                   target_label: odh_federation_source
                   replacement: model-resources
+                # OpenShift Monitoring uses the scrape target namespace for
+                # Kueue metrics and preserves the LocalQueue namespace as
+                # exported_namespace when those labels collide. Normalize
+                # only the trusted LocalQueue metric families before they
+                # reach the recording rules; the scoped matcher prevents
+                # unrelated exported_namespace labels from changing tenant
+                # identity.
+                - source_labels: [__name__, exported_namespace]
+                  regex: '^kueue_local_queue_(admission_fair_sharing_usage|resource_usage|unadmitted_workloads);(.+)$'
+                  target_label: namespace
+                  replacement: '$2'
+                  action: replace
                 # The service can load-balance between Prometheus replicas.
                 # Drop source replica identity so it does not become another
                 # aggregation dimension. Models dashboard queries also max
@@ -259,7 +332,42 @@ spec:
               static_configs:
                 - targets:
                     - prometheus-k8s.openshift-monitoring.svc:9091
-      {{- end }}
+            - job_name: 'cluster-prometheus-workload-platform-context'
+              # Keep platform-context inputs separate so their high-cardinality
+              # source labels can be reduced before they enter the tenant store.
+              scrape_interval: 30s
+              scrape_timeout: 10s
+              scheme: https
+              metrics_path: /federate
+              # Preserve upstream sample timestamps so a stale source series
+              # returned by federation cannot be refreshed as new data.
+              honor_timestamps: true
+              params:
+                'match[]':
+                  - '{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}'
+                  - '{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}'
+              bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+              tls_config:
+                ca_file: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
+                server_name: prometheus-k8s.openshift-monitoring.svc
+              honor_labels: true
+              metric_relabel_configs:
+                - action: replace
+                  target_label: odh_federation_source
+                  replacement: model-resources
+                - action: labeldrop
+                  regex: 'prometheus(_replica)?'
+                # kube_pod_info carries host/pod IPs, ownership, and other
+                # metadata that must not enter the tenant Prometheus.
+                # Recording rules need only these identity dimensions. This
+                # also prevents cAdvisor IDs, images, container names, and
+                # scrape metadata from entering the tenant Prometheus.
+                - action: labelkeep
+                  regex: '__name__|namespace|pod|uid|node|reason|odh_federation_source'
+              static_configs:
+                - targets:
+                    - prometheus-k8s.openshift-monitoring.svc:9091
+       {{- end }}
       otlp:
         protocols:
           grpc:
@@ -344,6 +452,12 @@ spec:
               - set(attributes["odh_collector_attributed"], true) where attributes["k8s.namespace.name"] != nil
       resourcedetection:
         detectors: [openshift]
+      # Normalize both DCGM Exporter naming schemes to the canonical legacy
+      # field names the accelerator recording rules consume. Legacy fields are
+      # DCGM percentages, MiB, and MHz; typed fields are ratios, bytes, and
+      # hertz. Convert typed values to the legacy units, then rename. The
+      # datapoint statements run before the metric renames in this list, so a
+      # typed ratio is never divided again by the legacy percentage scaler.
       transform/gpu_metrics:
         error_mode: propagate
         metric_statements:
@@ -351,6 +465,32 @@ spec:
             statements:
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"
               - set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"
+              - set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"
+              - set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"
+              - set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"
+              - set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"
+          - context: metric
+            statements:
+              - set(metric.name, "DCGM_FI_DEV_GPU_UTIL") where metric.name == "DCGM_FI_DEV_GPU_UTIL_RATIO"
+              - set(metric.name, "DCGM_FI_PROF_GR_ENGINE_ACTIVE") where metric.name == "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"
+              - set(metric.name, "DCGM_FI_DEV_MEM_COPY_UTIL") where metric.name == "DCGM_FI_DEV_MEMORY_UTIL_RATIO"
+              - set(metric.name, "DCGM_FI_DEV_GPU_TEMP") where metric.name == "DCGM_FI_DEV_GPU_TEMP_CELSIUS"
+              - set(metric.name, "DCGM_FI_DEV_FB_USED") where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"
+              - set(metric.name, "DCGM_FI_DEV_FB_FREE") where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"
+              - set(metric.name, "DCGM_FI_DEV_POWER_USAGE") where metric.name == "DCGM_FI_DEV_BOARD_POWER_WATTS"
+              - set(metric.name, "DCGM_FI_DEV_SM_CLOCK") where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"
+              - set(metric.name, "DCGM_FI_DEV_MEM_CLOCK") where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"
+      # The Prometheus receiver creates up and scrape_* report metrics after
+      # metric relabeling, so they do not receive the federation marker from
+      # the scrape config. Stamp those trusted source-health metrics here so
+      # the resource-only ServiceMonitor retains them with the federated data.
+      transform/mark_federation_health:
+        error_mode: propagate
+        metric_statements:
+          - context: datapoint
+            statements:
+              - set(datapoint.attributes["odh_federation_source"], "model-resources") where metric.name == "up"
+              - set(datapoint.attributes["odh_federation_source"], "model-resources") where IsMatch(metric.name, "^scrape_")
       # Source markers are internal trust-boundary labels. Remove any marker
       # supplied by workload scrapes or OTLP clients before export. Match
       # alternate spellings too: the Prometheus exporter normalizes characters
@@ -490,6 +630,12 @@ spec:
         # here for the default 5m after the platform Prometheus stops
         # supplying them.
         metric_expiration: 90s
+        # This endpoint contains only trusted federated samples. Preserve
+        # their source timestamps so recording rules can distinguish an old
+        # UID-less counter returned by federation's lookback window from a
+        # sample collected from the replacement pod. The shared workload
+        # exporter above deliberately does not enable this.
+        send_timestamps: true
       {{- end }}
       {{- if .MetricsExporterNames }}
       {{- range .MetricsExporterNames }}
@@ -559,7 +705,7 @@ spec:
       {{- if .MetricsStorage }}
         metrics/federation:
           receivers: [prometheus/cluster_resources]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, transform/mark_federation_health, batch]
           # Every replica federates; only the ordinal-0 MonitoringStack scrape
           # deduplicates these samples. Do not send them to custom exporters.
           exporters: [prometheus/federation]

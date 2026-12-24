@@ -103,6 +103,36 @@ spec:
 | `alerting` | Enables PrometheusRules (requires `metrics.storage`) |
 | `collectorReplicas` | OTel Collector replica count (requires metrics or traces) |
 
+### Standalone and split-namespace installs
+
+When you run the operator without the OpenShift AI Helm chart and render
+monitoring resources into a namespace other than `opendatahub`, set
+`MONITORING_NAMESPACE` to that namespace and set the same namespace in
+`Monitoring.spec.namespace`:
+
+- `make deploy` — if the monitoring namespace differs from `NAMESPACE` and does
+  not exist, create it first (`oc create namespace <monitoring-ns>`). Then run
+  `make deploy MONITORING_NAMESPACE=<monitoring-ns>`. The chart sets the
+  operator's monitoring namespace and installs the COO writer Role and
+  RoleBinding there.
+- `make run` — set `MONITORING_NAMESPACE` in the shell environment, for example
+  `POD_NAMESPACE=<operator-ns> MONITORING_NAMESPACE=<monitoring-ns> make run`
+  (see [Run Locally](#run-locally)).
+
+Reconcile compares the two values before provisioning. If they differ it sets
+`MonitoringNamespaceMismatch` on `Ready`, `ProvisioningSucceeded`,
+`MonitoringAvailable`, and `Korrel8rAvailable`, and creates no operand
+resources. The gate only runs for `Managed`: with `managementState: Removed`
+the operator deletes owned resources and reports `Removed` conditions instead.
+
+`spec.namespace` is immutable, so correct the operator's `MONITORING_NAMESPACE`
+setting to match the CR (or delete and recreate the CR) instead of editing the
+field. On Helm installs, change it through the chart value
+(`make deploy MONITORING_NAMESPACE=<namespace>`) rather than editing the
+Deployment: the metrics NetworkPolicy, the `/metrics` ClusterRoleBinding
+subject, the Tempo write RBAC, and the COO writer Role and RoleBinding are
+rendered from the same value. An upgrade overwrites direct edits.
+
 ## Development
 
 ### Trace query skill
@@ -171,9 +201,13 @@ make docker-push       # Push to registry
 The operator is deployed via the Helm chart in `charts/odh-observability/`.
 
 ```bash
-make helm-lint         # Lint the chart
-make helm-template     # Render templates locally
+make helm-lint           # Lint the chart
+make helm-template       # Render templates locally
+make helm-test-coo-rbac  # Verify the namespaced COO writer Role and RoleBinding
 ```
+
+`make helm-test-coo-rbac` requires Helm, `jq`, and Go. Make installs the pinned
+`yq` version if needed.
 
 ## Architecture
 
@@ -242,7 +276,7 @@ scraping and ClusterLogForwarder-to-Loki delivery do not require this label.
 | Variable | Description |
 |----------|-------------|
 | `POD_NAMESPACE` | Operator's own namespace (required for local run) |
-| `MONITORING_NAMESPACE` | Namespace the operator renders Monitoring resources into. Required in supported deployments (set by the Helm chart). When unset (standalone/local dev only), Secret and NetworkPolicy caches stay unfiltered cluster-wide and other caches fall back to cluster-wide label selectors — opted-out unlabeled singletons (`opendatahub.io/managed: "false"` without the `part-of` label) then become unreadable from the Deployment, Service, and Route caches |
+| `MONITORING_NAMESPACE` | Namespace the operator renders Monitoring resources into. Required in supported deployments (set by the Helm chart) and must match `Monitoring.spec.namespace`; see [Standalone and split-namespace installs](#standalone-and-split-namespace-installs). When unset (standalone/local dev only), Secret and NetworkPolicy caches stay unfiltered cluster-wide and other caches fall back to cluster-wide label selectors — opted-out unlabeled singletons (`opendatahub.io/managed: "false"` without the `part-of` label) then become unreadable from the Deployment, Service, and Route caches |
 | `GATEWAY_NAMESPACE` | Optional namespace containing the router or gateway that reaches monitoring proxy routes |
 | `OPERATOR_VERSION` | Stamped into release status |
 | `RELATED_IMAGE_*` | Container image overrides for managed components |

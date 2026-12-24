@@ -8,10 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"strconv"
 	"testing"
 	"time"
 
@@ -20,9 +17,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/portforward"
-	"k8s.io/client-go/transport/spdy"
 	ctrlcfg "sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"github.com/opendatahub-io/odh-observability/internal/controller/conditions"
@@ -292,8 +286,8 @@ func (tc *MonitoringTestCtx) ValidateUsageLogsCollectorServingCertificateRotatio
 		return errors.New("no ready Usage Logs collector pod found")
 	}, 2*time.Minute, 5*time.Second).Should(Succeed(), "a ready Usage Logs collector pod should exist")
 
-	portForwardAddress, stopPortForward, err := startUsageLogsCollectorPortForward(
-		t, config, clientset, tc.MonitoringNamespace, collectorPod.Name,
+	portForwardAddress, stopPortForward, err := startPodPortForward(
+		t, tc.MonitoringNamespace, collectorPod.Name, 4318,
 	)
 	if err != nil {
 		t.Fatalf("port-forward to Usage Logs collector pod: %v", err)
@@ -410,69 +404,6 @@ func usageLogsCollectorContainerRestartCount(pod *corev1.Pod) int32 {
 		restarts += container.RestartCount
 	}
 	return restarts
-}
-
-func startUsageLogsCollectorPortForward(
-	t *testing.T,
-	config *rest.Config,
-	clientset *kubernetes.Clientset,
-	namespace, podName string,
-) (string, func(), error) {
-	t.Helper()
-
-	requestURL := clientset.CoreV1().RESTClient().Post().
-		Resource("pods").Name(podName).Namespace(namespace).SubResource("portforward").URL()
-	transport, upgrader, err := spdy.RoundTripperFor(config)
-	if err != nil {
-		return "", nil, fmt.Errorf("create SPDY transport: %w", err)
-	}
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, requestURL)
-	stopChannel := make(chan struct{})
-	readyChannel := make(chan struct{})
-	forwarder, err := portforward.NewOnAddresses(
-		dialer, []string{"127.0.0.1"}, []string{"0:4318"}, stopChannel, readyChannel, io.Discard, io.Discard,
-	)
-	if err != nil {
-		return "", nil, fmt.Errorf("create port-forwarder: %w", err)
-	}
-	forwarderErrors := make(chan error, 1)
-	go func() {
-		forwarderErrors <- forwarder.ForwardPorts()
-	}()
-
-	select {
-	case <-readyChannel:
-	case err := <-forwarderErrors:
-		return "", nil, fmt.Errorf("start port-forward: %w", err)
-	case <-time.After(30 * time.Second):
-		close(stopChannel)
-		<-forwarderErrors
-		return "", nil, errors.New("timed out waiting for port-forward readiness")
-	}
-
-	ports, err := forwarder.GetPorts()
-	if err != nil {
-		close(stopChannel)
-		<-forwarderErrors
-		return "", nil, fmt.Errorf("get forwarded port: %w", err)
-	}
-	if len(ports) != 1 {
-		close(stopChannel)
-		<-forwarderErrors
-		return "", nil, fmt.Errorf("expected one forwarded port, got %d", len(ports))
-	}
-	stop := func() {
-		close(stopChannel)
-		select {
-		case err := <-forwarderErrors:
-			if err != nil {
-				t.Logf("port-forward stopped with error: %v", err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Log("timed out waiting for port-forward to stop")
-		}
-	}
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(int(ports[0].Local))), stop, nil
 }
 
 func usageLogsCertificateFingerprint(certificatePEM []byte) ([sha256.Size]byte, error) {
