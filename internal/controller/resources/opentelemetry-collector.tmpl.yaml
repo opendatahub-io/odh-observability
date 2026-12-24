@@ -391,15 +391,65 @@ spec:
       batch:
         send_batch_size: 10000
       k8sattributes: {}
-      # OTLP pushers control the resource attributes they send, so the OTLP
-      # pipeline must never take pod identity from them: associate pods from
-      # the network connection (the collector's own view). The default
-      # association order would otherwise consult client-supplied
-      # k8s.pod.ip and host.name attributes first.
+      # OTLP pushers control the resource attributes they send, so pipelines
+      # fed by the otlp receiver must never take pod identity from them:
+      # associate pods from the network connection (the collector's own
+      # view). The default association order would otherwise consult
+      # client-supplied k8s.pod.ip and host.name attributes first. Used by
+      # both metrics/otlp and traces.
       k8sattributes/otlp:
         pod_association:
           - sources:
               - from: connection
+      # Traces drive per-user authorization downstream (the tempo query
+      # proxy scopes reads on resource.k8s.namespace.name and requires the
+      # resource.odh_collector_attributed provenance marker), so the traces
+      # pipeline must strip every client-supplied spelling of the identity
+      # AND trust attributes BEFORE trusted, connection-based enrichment
+      # refills them. k8sattributes only fills absent/empty attributes, so
+      # without this sanitizer a workload could stamp a foreign namespace on
+      # its own spans, or forge the trust marker. Without trusted attribution
+      # a trace stays namespace-less and is invisible to project readers
+      # (fail closed); it is never taken from the pusher.
+      transform/sanitize_trace_identity:
+        error_mode: propagate
+        trace_statements:
+          - context: resource
+            statements:
+              - delete_key(attributes, "k8s.namespace.name")
+              - delete_key(attributes, "k8s.pod.name")
+              - delete_key(attributes, "k8s.pod.uid")
+              - delete_key(attributes, "k8s.pod.ip")
+              - delete_key(attributes, "k8s.pod.start_time")
+              - delete_key(attributes, "k8s.node.name")
+              - delete_key(attributes, "k8s.deployment.name")
+              - delete_key(attributes, "k8s.container.name")
+              - delete_key(attributes, "container.id")
+              - delete_key(attributes, "k8s_namespace_name")
+              - delete_key(attributes, "k8s_pod_name")
+              - delete_matching_keys(attributes, "^k8s[^a-zA-Z0-9]+namespace[^a-zA-Z0-9]+name$$")
+              - delete_matching_keys(attributes, "^k8s[^a-zA-Z0-9]+pod[^a-zA-Z0-9]+name$$")
+              - delete_key(attributes, "namespace")
+              - delete_key(attributes, "pod")
+              # Every spelling of the provenance marker a pusher could send:
+              # only transform/mark_trace_trust (after enrichment) may set it.
+              - delete_key(attributes, "odh_collector_attributed")
+              - delete_key(attributes, "odh-collector-attributed")
+              - delete_key(attributes, "odh.collector.attributed")
+              - delete_matching_keys(attributes, "^odh[^a-zA-Z0-9]*collector[^a-zA-Z0-9]*attributed$$")
+      # Provenance marker for the traces read path: set ONLY after the
+      # identity sanitizer and connection-based enrichment above, so its
+      # presence proves resource.k8s.namespace.name came from the collector's
+      # own view of the sender — never from the pusher. The tempo query proxy
+      # serves restricted callers only spans/batches that carry it; data
+      # stored before this chain shipped (which lacks it) is invisible to
+      # project users (fail closed).
+      transform/mark_trace_trust:
+        error_mode: propagate
+        trace_statements:
+          - context: resource
+            statements:
+              - set(attributes["odh_collector_attributed"], true) where attributes["k8s.namespace.name"] != nil
       resourcedetection:
         detectors: [openshift]
       # Normalize both DCGM Exporter naming schemes to the canonical legacy
@@ -632,7 +682,13 @@ spec:
       {{- if .Traces }}
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, k8sattributes, resourcedetection, batch]
+          # Client-supplied identity and trust attributes are stripped before
+          # connection-based enrichment, which then stamps the verified
+          # namespace and the provenance marker (see
+          # transform/sanitize_trace_identity, k8sattributes/otlp and
+          # transform/mark_trace_trust): the namespace that authorizes trace
+          # reads downstream comes from the collector, never the pusher.
+          processors: [memory_limiter, transform/sanitize_trace_identity, k8sattributes/otlp, transform/mark_trace_trust, resourcedetection, batch]
           exporters: [{{- if .TempoStorage }}otlp/tempo{{- if .TracesExporterNames }}, {{ end }}{{- end }}{{- range $i, $name := .TracesExporterNames }}{{- if $i }}, {{ end }}{{ $name }}{{- end }}]
       {{- end }}
       {{- if .Metrics }}

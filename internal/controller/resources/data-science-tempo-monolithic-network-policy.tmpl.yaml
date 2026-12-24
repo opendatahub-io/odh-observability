@@ -45,6 +45,15 @@ spec:
           port: 4317
         - protocol: TCP
           port: 4318
+    # The tempo query proxy reads traces through the Tempo gateway query
+    # endpoint on behalf of authorized project users.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: data-science-tempo-query-proxy
+      ports:
+        - protocol: TCP
+          port: 8080
     # Prometheus scrapes the Tempo metrics endpoint.
     - from:
         - podSelector:
