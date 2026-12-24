@@ -1857,17 +1857,22 @@ func TestDeployPersesPrometheusIntegration_RecreatedDatasourceResetsEntry(t *tes
 // bookkeeping record cannot be treated as "nothing pending", because a
 // demoted datasource may still be awaiting Perses sync and promotion would
 // race it. Corruption includes values that decode without error but are not
-// a state this controller writes ("null", "[]") — save deletes the
-// annotation once the last entry clears, so zero entries behind a non-empty
-// annotation is corruption too.
+// a state this controller writes ("null", "[]", or an entry missing the
+// fields stamped together at record time) — save deletes the annotation once
+// the last entry clears, and an incomplete entry's zero Since satisfies the
+// fallback settle check immediately.
 func TestDeployPersesPrometheusIntegration_CorruptedPendingStateFailsClosed(t *testing.T) {
 	t.Parallel()
 
 	for name, raw := range map[string]string{
-		"invalid JSON":      "{not json",
-		"JSON null":         "null",
-		"empty array":       "[]",
-		"present but empty": "",
+		"invalid JSON":                       "{not json",
+		"JSON null":                          "null",
+		"empty array":                        "[]",
+		"present but empty":                  "",
+		"entry missing generation and since": `[{"name":"cluster-prometheus-datasource"}]`,
+		"entry missing name and since":       `[{"generation":1}]`,
+		"entry with zero generation":         `[{"name":"cluster-prometheus-datasource","generation":0,"since":"2026-12-01T00:00:00Z"}]`,
+		"entry with zero since":              `[{"name":"cluster-prometheus-datasource","generation":1}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1910,6 +1915,67 @@ func TestDeployPersesPrometheusIntegration_CorruptedPendingStateFailsClosed(t *t
 				t.Fatalf("expected %s condition, got %#v", persesDemotionStateUnreadableReason, c)
 			}
 		})
+	}
+}
+
+// A transient lookup failure on one pending entry must not discard state
+// stamped for earlier entries in the same round: persesDemotionSynced stamps
+// MissingSince for the first entry before the second entry's Get fails, and
+// the partially updated state is persisted so the retry does not restart the
+// already-started grace window on every failing reconcile — which could
+// extend the wait indefinitely under a persistent transient error.
+func TestDeployPersesPrometheusIntegration_SyncErrorKeepsStampedState(t *testing.T) {
+	t.Parallel()
+
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesDatasourceV1Alpha2)
+
+	m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+	m.Spec.Namespace = "opendatahub"
+	m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+
+	// Two pending entries recorded a day ago: the first CR is absent (its
+	// MissingSince is stamped this round), the second one's lookup fails.
+	withPersesDemotionPending(t, m,
+		persesDemotionPendingEntry{
+			Name:       "team-custom-prometheus",
+			Generation: 1,
+			Since:      metav1.Time{Time: time.Now().Add(-24 * time.Hour)},
+		},
+		persesDemotionPendingEntry{
+			Name:       persesClusterPrometheusDatasourceName,
+			Generation: 1,
+			Since:      metav1.Time{Time: time.Now().Add(-24 * time.Hour)},
+		},
+	)
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Name == persesClusterPrometheusDatasourceName {
+				return errors.New("transient API error")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+	withheld, err := deployPersesPrometheusIntegration(context.Background(), cli, m, cm, &sources, "v1alpha2", true)
+	if err == nil {
+		t.Fatal("the transient lookup failure must fail the reconcile")
+	}
+	if withheld || len(sources) != 0 {
+		t.Fatalf("nothing may be promoted while a pending entry cannot be checked, withheld=%v sources=%d", withheld, len(sources))
+	}
+	// Both entries must survive the failed reconcile — dropping the unchecked
+	// one would let promotion race Perses on the retry.
+	pending := mustLoadPersesDemotionPendingEntries(t, m)
+	if len(pending) != 2 {
+		t.Fatalf("both pending entries must survive the failed reconcile, got %#v", pending)
+	}
+	// The absence stamped for the first entry before the failure must be
+	// persisted: the retry must measure the grace from this observation.
+	if pending[0].MissingSince == nil || pending[0].MissingSince.Time.Before(time.Now().Add(-time.Minute)) {
+		t.Fatalf("the absence stamped before the failure must be persisted, got %#v", pending[0])
 	}
 }
 

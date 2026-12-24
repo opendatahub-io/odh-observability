@@ -892,6 +892,19 @@ func loadPersesDemotionPendingEntries(monitoring *v1alpha1.Monitoring) ([]perses
 		return nil, fmt.Errorf("%w: annotation %s decodes to no entries, expected at least one: %q",
 			errPersesDemotionPendingUnreadable, persesDemotionPendingAnnotation, raw)
 	}
+	for i := range pending {
+		e := &pending[i]
+		if e.Name == "" || e.Generation <= 0 || e.Since.IsZero() {
+			// Structurally valid JSON can still be an entry this controller never
+			// writes: name, generation, and since are stamped together when an
+			// entry is recorded. An incomplete entry decodes cleanly but its zero
+			// Since satisfies the fallback settle check immediately (Perses
+			// operators without observedGeneration), promoting before Perses has
+			// synced the demotion — so treat it like any other unreadable state.
+			return nil, fmt.Errorf("%w: annotation %s entry %d is incomplete: name, generation, and since are required: %q",
+				errPersesDemotionPendingUnreadable, persesDemotionPendingAnnotation, i, raw)
+		}
+	}
 	return pending, nil
 }
 
@@ -1069,6 +1082,16 @@ func reconcilePersesPrometheusDefaultDemotion(
 	// Sync gate: wait until Perses has processed every recorded demotion.
 	pendingName, remaining, syncedChanged, err := persesDemotionSynced(ctx, c, monitoring, datasourceGVK, pending)
 	if err != nil {
+		// Persist the state accumulated before the failure: persesDemotionSynced
+		// may have stamped MissingSince/ClearedAt/PluginChangedAt for earlier
+		// entries before a later entry's lookup failed, and discarding those
+		// would restart their settle windows on every retry — potentially
+		// extending the wait indefinitely.
+		if syncedChanged {
+			if saveErr := savePersesDemotionPendingEntries(ctx, c, monitoring, remaining); saveErr != nil {
+				return "", nil, errors.Join(err, fmt.Errorf("persisting partially updated Perses demotion pending state: %w", saveErr))
+			}
+		}
 		return "", nil, err
 	}
 	if syncedChanged {
@@ -1083,8 +1106,12 @@ func reconcilePersesPrometheusDefaultDemotion(
 // processed and reports the first entry still waiting. Entries whose CR was
 // deleted, or whose plugin kind changed away from Prometheus, are released
 // only after the same sync proof as a demotion clear — Perses may still serve
-// the old Prometheus default until it processes that change. changed reports
-// whether the pending slice was mutated so the caller persists it.
+// old Prometheus default until it processes that change. changed reports
+// whether the pending slice was mutated so the caller persists it — including
+// on error, where remaining carries the state accumulated so far (kept
+// entries with their new timestamps plus the unprocessed tail) so a transient
+// failure on one entry cannot discard another entry's freshly stamped
+// timestamps and restart its settle window on every retry.
 func persesDemotionSynced(
 	ctx context.Context,
 	c client.Client,
@@ -1096,7 +1123,8 @@ func persesDemotionSynced(
 	changed := false
 	pendingName := ""
 	kept := make([]persesDemotionPendingEntry, 0, len(pending))
-	for _, entry := range pending {
+	for i := range pending {
+		entry := pending[i]
 		ds := &unstructured.Unstructured{}
 		ds.SetGroupVersionKind(datasourceGVK)
 		err := c.Get(ctx, types.NamespacedName{Name: entry.Name, Namespace: namespace}, ds)
@@ -1122,7 +1150,11 @@ func persesDemotionSynced(
 				}
 				continue
 			}
-			return "", nil, changed, fmt.Errorf("getting PersesDatasource %s/%s for demotion sync: %w", namespace, entry.Name, err)
+			// Transient lookup failure: keep this entry as-is and carry the state
+			// accumulated so far (kept entries + the unprocessed tail) back to the
+			// caller so timestamps stamped for earlier entries are persisted.
+			return "", append(append(kept, entry), pending[i+1:]...), changed,
+				fmt.Errorf("getting PersesDatasource %s/%s for demotion sync: %w", namespace, entry.Name, err)
 		}
 		// The CR reappeared (e.g. recreated after deletion): forget the
 		// previously observed absence.
@@ -1145,7 +1177,10 @@ func persesDemotionSynced(
 		}
 		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
 		if err != nil {
-			return "", nil, changed, fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", namespace, entry.Name, err)
+			// The entry may already carry mutations from this round (UID reset,
+			// cleared MissingSince); carry them back with the unprocessed tail.
+			return "", append(append(kept, entry), pending[i+1:]...), changed,
+				fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", namespace, entry.Name, err)
 		}
 		// A tracked datasource whose plugin kind changed (e.g. a reserved name
 		// recreated as TempoDatasource) may still be served by Perses as the old
@@ -1174,7 +1209,8 @@ func persesDemotionSynced(
 		}
 		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
 		if err != nil {
-			return "", nil, changed, fmt.Errorf("reading PersesDatasource %s/%s default: %w", namespace, entry.Name, err)
+			return "", append(append(kept, entry), pending[i+1:]...), changed,
+				fmt.Errorf("reading PersesDatasource %s/%s default: %w", namespace, entry.Name, err)
 		}
 		if found && isDefault {
 			// Still default: the demotion write has not landed (or the user has not
