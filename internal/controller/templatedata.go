@@ -162,6 +162,8 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"MetricsStorage":           monitoring.Spec.Metrics != nil && monitoring.Spec.Metrics.Storage != nil,
 		"BuiltinDCGMScrapeEnabled": builtinDCGMScrapeEnabled(monitoring.Spec.Metrics),
 		"BuiltinDCGMTLS":           (*v1alpha1.DCGMTLS)(nil),
+		// Templates use missingkey=error; the Perses gate can override this default.
+		"PersesPrometheusPromotionWithheld": false,
 		// Always set: templates use missingkey=error; metrics-only never calls addTracesTemplateData.
 		"TempoStorage":                    false,
 		"Logs":                            monitoring.Spec.Logs != nil,
@@ -345,6 +347,10 @@ func addKorrel8rConfigChecksum(templateData map[string]any) error {
 	}
 	templateData["Korrel8rConfigChecksum"] = hex.EncodeToString(hash.Sum(nil))
 	return nil
+}
+
+func withholdPersesPrometheusPromotion(templateData map[string]any) {
+	templateData["PersesPrometheusPromotionWithheld"] = true
 }
 
 func addKorrel8rAPIServerData(ctx context.Context, c client.Client, monitoring *v1alpha1.Monitoring, templateData map[string]any) error {

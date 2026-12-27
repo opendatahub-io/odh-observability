@@ -94,8 +94,11 @@ const (
 	// storage, separate conditions and separate endpoints, and withholding one
 	// from collection on the other's account would stop the user's deletion of
 	// it from taking effect for as long as the other kept failing.
-	componentLokiUsageLogs = "loki-usage-logs"
-	componentLokiLogs      = "loki-logs"
+	componentLokiUsageLogs       = "loki-usage-logs"
+	componentLokiLogs            = "loki-logs"
+	componentPersesPrometheus    = "perses-prometheus"
+	componentPersesGPUHealth     = "perses-gpu-health"
+	persesGPUHealthDashboardName = "dashboard-2-gpu-health-admin"
 )
 
 // lokiComponents is every component value a LokiStack-owned resource can
@@ -214,7 +217,9 @@ func (r *MonitoringReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	log := logf.FromContext(ctx)
 
 	monitoring := &v1alpha1.Monitoring{}
-	if err := r.Get(ctx, req.NamespacedName, monitoring); err != nil {
+	// Read the pending Perses marker from the API: a cached Monitoring can
+	// predate the marker while the datasource read already sees the demotion.
+	if err := uncachedReader(r.Client).Get(ctx, req.NamespacedName, monitoring); err != nil {
 		if k8serr.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
@@ -355,7 +360,7 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 	cm.MarkTrue(conditions.ConditionMonitoringAvailable)
 
 	// Pre-resolve Perses API version once to avoid redundant API calls across
-	// the three Perses action functions.
+	// the Perses action functions.
 	persesVersion, persesFound, err := resolvePersesAPIVersion(ctx, r.Client)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("resolving Perses API version: %w", err)
@@ -448,7 +453,7 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 	// retried instead of standing until some unrelated event arrives; a settled
 	// non-True verdict gets the slower bounded refresh added in the defer, since
 	// installing the operator without an exporter Service produces no event.
-	if requeueNeeded || usageLogsAwaitingCredential(monitoring) || dcgmExporterCheckPending(monitoring) {
+	if requeueNeeded || usageLogsAwaitingCredential(monitoring) || dcgmExporterCheckPending(monitoring) || persesPrometheusDemotionPending(monitoring) {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
@@ -633,7 +638,7 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	persesVersion string,
 	persesFound bool,
 ) ([]unstructured.Unstructured, map[string]struct{}, error, error) {
-	// Run the action functions to collect template sources. The three Perses
+	// Run the action functions to collect template sources. The two Perses
 	// ones are closures because they also take the pre-resolved API version;
 	// they are otherwise ordinary actions and belong in the same list.
 	var sources []rendertemplate.TemplateSource
@@ -659,16 +664,25 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 			cm *conditions.ConditionsManager, sources *[]rendertemplate.TemplateSource) error {
 			return deployPersesTempoIntegration(ctx, c, m, cm, sources, persesVersion, persesFound)
 		},
-		func(ctx context.Context, c client.Client, m *v1alpha1.Monitoring,
-			cm *conditions.ConditionsManager, sources *[]rendertemplate.TemplateSource) error {
-			return deployPersesPrometheusIntegration(ctx, c, m, cm, sources, persesVersion, persesFound)
-		},
-		func(ctx context.Context, c client.Client, m *v1alpha1.Monitoring,
-			cm *conditions.ConditionsManager, sources *[]rendertemplate.TemplateSource) error {
-			return deployPersesGPUHealthDashboard(ctx, c, m, cm, sources, persesVersion, persesFound)
-		},
 	} {
 		if err := action(ctx, r.Client, monitoring, cm, &sources); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+
+	// The datasource verdict controls both the scoped endpoint and the GPU
+	// dashboard. On error (including unreadable pending state), neither is
+	// reapplied; unrelated resources still reconcile before the error is returned.
+	promotionBlocked, persesErr := deployPersesPrometheusIntegration(
+		ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound)
+	if promotionBlocked {
+		// Update the namespace-scoped route even while promotion is blocked.
+		// Keeping the legacy endpoint would leave isolation to NetworkPolicy alone.
+		withholdPersesPrometheusPromotion(data)
+		sources = append(sources, src(PersesDatasourcePrometheusTemplate))
+	}
+	if !promotionBlocked && persesErr == nil {
+		if err := deployPersesGPUHealthDashboard(ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -678,6 +692,15 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	// verdict on the spec, not a failure of the reconcile, so Deploy, the
 	// shielded sweep, the endpoints and the Ready aggregation all still run.
 	withheldComponents, storageErr := validateStorageIsolation(ctx, r.Client, monitoring, cm)
+	if withheldComponents == nil {
+		withheldComponents = map[string]struct{}{}
+	}
+	if promotionBlocked || persesErr != nil {
+		withheldComponents[componentPersesPrometheus] = struct{}{}
+	}
+	if persesErr != nil {
+		withheldComponents[componentPersesGPUHealth] = struct{}{}
+	}
 
 	if err := deployLokiStacks(ctx, r.Client, monitoring, cm, &sources, withheldComponents); err != nil {
 		return nil, nil, nil, err
@@ -687,7 +710,7 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("rendering templates: %w", err)
 	}
-	return desired, withheldComponents, storageErr, nil
+	return desired, withheldComponents, errors.Join(storageErr, persesErr), nil
 }
 
 func (r *MonitoringReconciler) preparePrometheusWebTLSCA(
@@ -1062,6 +1085,39 @@ func shouldCollectOwnedResource(
 		return false
 	}
 
+	// Perses Prometheus datasources created before componentLabel existed still
+	// need a shield while demotion/promotion is withheld, or GC deletes them
+	// (including the cluster-wide DS datasource used by the GPU dashboard).
+	// This preserves datasource CRs independently of the dashboard.
+	// The Kind check keeps the fallback to PersesDatasources: shielding any
+	// owned resource with one of these names would also protect an unrelated
+	// stale resource that happens to share a name. Unlike the LokiStack fallback
+	// below, this matches group+kind across BOTH API versions (v1alpha1 and
+	// v1alpha2): which one is installed depends on the Perses operator version
+	// (see persesGVKs), so a full-GVK comparison would miss one of them.
+	if _, persesWithheld := withheldComponents[componentPersesPrometheus]; persesWithheld {
+		objGVK := obj.GroupVersionKind()
+		if objGVK.Group == controllergvk.PersesDatasource.Group && objGVK.Kind == controllergvk.PersesDatasource.Kind {
+			switch obj.GetName() {
+			case persesDataSciencePrometheusDatasourceName,
+				persesClusterPrometheusDatasourceName,
+				persesClusterPrometheusTenancyDatasourceName,
+				persesDataScienceClusterPrometheusDatasourceName:
+				return false
+			}
+		}
+	}
+
+	// Preserve the existing GPU dashboard on Perses errors, but not when the
+	// gate has confirmed that promotion is blocked.
+	if _, held := withheldComponents[componentPersesGPUHealth]; held {
+		gvk := obj.GroupVersionKind()
+		if (gvk == controllergvk.PersesDashboardV1Alpha1 || gvk == controllergvk.PersesDashboardV1Alpha2) &&
+			obj.GetNamespace() == namespace && obj.GetName() == persesGPUHealthDashboardName {
+			return false
+		}
+	}
+
 	// A LokiStack created before componentLabel existed does not carry it, so an
 	// upgrade landing straight into a storage conflict would not be shielded by
 	// the label alone. LokiStack is the one resource here that cannot be
@@ -1137,8 +1193,11 @@ func isTargetAllocatorSecretRBAC(obj metav1.Object, gvk schema.GroupVersionKind)
 
 // patchStatus uses MergePatch to update the status subresource.
 func (r *MonitoringReconciler) patchStatus(ctx context.Context, orig, updated *v1alpha1.Monitoring) error {
-	patch := client.MergeFrom(orig)
-	return r.Status().Patch(ctx, updated, patch)
+	// Keep in-round metadata writes, including their resourceVersion, out of
+	// the status diff without changing the concurrency of those writes.
+	base := updated.DeepCopy()
+	base.Status = orig.Status
+	return r.Status().Patch(ctx, updated, client.MergeFrom(base))
 }
 
 // readPlatformVersion reads the platformVersion from the platform config
@@ -1285,6 +1344,22 @@ func usageLogsAwaitingCredential(monitoring *v1alpha1.Monitoring) bool {
 	return condition != nil &&
 		condition.Status == metav1.ConditionFalse &&
 		condition.Reason == conditions.CredentialNotFoundReason
+}
+
+// persesPrometheusDemotionPending is true while deployPersesPrometheusIntegration
+// withholds the DS default until Perses reconciles an operator-managed demotion
+// or a user-managed default conflict is cleared.
+func persesPrometheusDemotionPending(monitoring *v1alpha1.Monitoring) bool {
+	for i := range monitoring.Status.Conditions {
+		condition := &monitoring.Status.Conditions[i]
+		if condition.Type == conditions.ConditionPersesPrometheusDataSourceAvailable &&
+			condition.Status == metav1.ConditionFalse &&
+			(condition.Reason == persesDemotionPendingReason ||
+				condition.Reason == persesUserManagedDefaultConflictReason) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPrometheusWebTLSCASecret(obj client.Object) bool {

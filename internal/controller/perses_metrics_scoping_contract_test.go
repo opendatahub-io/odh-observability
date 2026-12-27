@@ -42,8 +42,9 @@ func TestPersesMetricsScopingContract_DataScienceDatasourceUsesAuthorizedProxy(t
 		t.Run(apiVersion, func(t *testing.T) {
 			t.Parallel()
 			resources := renderObservabilityTemplate(t, PersesDatasourcePrometheusTemplate, map[string]any{
-				"Namespace":        testMonitoringNamespace,
-				"PersesAPIVersion": apiVersion,
+				"Namespace":                         testMonitoringNamespace,
+				"PersesAPIVersion":                  apiVersion,
+				"PersesPrometheusPromotionWithheld": false,
 			})
 			datasource := findRenderedResource(t, resources, "PersesDatasource", "data-science-prometheus-datasource")
 
@@ -80,6 +81,46 @@ func TestPersesMetricsScopingContract_DataScienceDatasourceUsesAuthorizedProxy(t
 				if resource.GetKind() == "Secret" {
 					t.Fatalf("Data Science datasource template must not render a bearer Secret (TLS CA is created by Perses operator), found %q", resource.GetName())
 				}
+			}
+		})
+	}
+}
+
+// Every operator-rendered Perses Prometheus datasource template must carry
+// the perses-prometheus component label: while demotion/promotion is withheld,
+// that label is what shields the live CR from garbage collection — the
+// name-based fallback in shouldCollectOwnedResource only covers CRs created
+// before the label existed. A template missing the label gets its live CR
+// deleted mid-wait (the GPU-dashboard regression this guards against).
+func TestPersesMetricsScopingContract_DatasourceTemplatesCarryComponentLabel(t *testing.T) {
+	t.Parallel()
+
+	for _, template := range []string{
+		PersesDatasourcePrometheusTemplate,
+		PersesDatasourceDataScienceClusterTemplate,
+		PersesDatasourceClusterPrometheusTemplate,
+		PersesDatasourceClusterPrometheusTenancyTemplate,
+	} {
+		t.Run(template, func(t *testing.T) {
+			t.Parallel()
+			resources := renderObservabilityTemplate(t, template, map[string]any{
+				"Namespace":                         testMonitoringNamespace,
+				"PersesAPIVersion":                  "v1alpha2",
+				"PersesPrometheusPromotionWithheld": false,
+			})
+			found := false
+			for _, resource := range resources {
+				if resource.GetKind() != "PersesDatasource" {
+					continue
+				}
+				found = true
+				if got := resource.GetLabels()[componentLabel]; got != componentPersesPrometheus {
+					t.Fatalf("%s must carry %s=%s so GC shields it while Perses demotion is withheld, got %q",
+						resource.GetName(), componentLabel, componentPersesPrometheus, got)
+				}
+			}
+			if !found {
+				t.Fatalf("%s rendered no PersesDatasource", template)
 			}
 		})
 	}
@@ -301,7 +342,7 @@ func TestPersesMetricsScopingContract_DeploySelectsOnlyScopedDatasources(t *test
 	conditionsManager := conditions.NewConditionsManager(monitoring, monitoring.Generation)
 	var sources []rendertemplate.TemplateSource
 
-	err := deployPersesPrometheusIntegration(
+	_, err := deployPersesPrometheusIntegration(
 		t.Context(),
 		fake.NewClientBuilder().WithScheme(scheme).Build(),
 		monitoring,

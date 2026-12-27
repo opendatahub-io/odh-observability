@@ -27,6 +27,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster/olm"
 	libconditions "github.com/opendatahub-io/odh-platform-utilities/pkg/controller/conditions"
@@ -125,6 +126,35 @@ const (
 	legacyClusterPrometheusTenancyDatasourceSecret = "cluster-prometheus-tenancy-datasource-secret"
 	legacyPersesDatasourceServiceAccount           = "data-science-prometheus-cluster-proxy"
 
+	// Desired Perses Prometheus default after scoping restore. Operator-managed
+	// legacy Prometheus datasources still marked default:true must be demoted
+	// and Perses-reconciled before this CR is applied, or Perses can reject the
+	// upgrade (dual-default).
+	persesDataSciencePrometheusDatasourceName = "data-science-prometheus-datasource"
+	persesPrometheusDatasourcePluginKind      = "PrometheusDatasource"
+	persesDatasourceAvailableConditionType    = "Available"
+	persesDemotionPendingReason               = "WaitingForPersesDemotion"
+	persesUserManagedDefaultConflictReason    = "UserManagedPrometheusDefaultConflict"
+	persesDemotionStateUnreadableReason       = "PersesDemotionPendingStateUnreadable"
+	persesDemotionFailedReason                = "PersesDemotionFailed"
+	// Annotation on the Monitoring CR listing foreign Prometheus PersesDatasource
+	// defaults whose demotion this controller is waiting on. Pending state lives
+	// here — never on the datasource CRs — so user-managed CRs are not mutated and
+	// a crash between recording and demoting fails closed (the entry keeps
+	// blocking promotion until the demotion is synced).
+	persesDemotionPendingAnnotation = "platform.opendatahub.io/perses-prometheus-demotion-pending"
+	// Perses Operator v0.5.0 and v0.6.1 set the Available condition without
+	// observedGeneration, so generation-based proof of sync is impossible there.
+	// Use a settle delay as a fallback, not as confirmation of Perses sync.
+	// TODO(RHOAIENG-103303): validate this delay against a live Perses cluster.
+	persesDemotionSettleDelay    = 2 * time.Minute
+	persesDatasourceDefaultField = "default"
+
+	// Operator-rendered Perses Prometheus datasources that must stay non-default.
+	persesClusterPrometheusDatasourceName            = "cluster-prometheus-datasource"
+	persesClusterPrometheusTenancyDatasourceName     = "cluster-prometheus-tenancy-datasource"
+	persesDataScienceClusterPrometheusDatasourceName = "data-science-cluster-prometheus-datasource"
+
 	PersesTempoDatasourceName = "tempo-datasource"
 	PersesTempoDashboardName  = "data-science-tempo-traces"
 
@@ -141,6 +171,12 @@ const (
 	openTelemetryCollectorName           = "data-science-collector"
 	tlsSecretPendingReason               = "TLSSecretPending"
 )
+
+// errPersesDemotionPendingUnreadable marks a Monitoring CR whose demotion
+// pending-state annotation cannot be trusted. The reconcile fails closed on
+// it; deployPersesPrometheusIntegration surfaces it as a condition so the
+// operator can see which annotation to fix.
+var errPersesDemotionPendingUnreadable = errors.New("perses demotion pending state unreadable")
 
 //go:embed resources monitoring
 var resourcesFS embed.FS
@@ -688,6 +724,8 @@ func deployPersesTempoIntegration(
 // built-in metrics storage is configured (Thanos Querier URL).
 // persesVersion and persesFound are pre-resolved by the reconciler to avoid
 // redundant API calls across the three Perses action functions.
+// The returned bool reports a confirmed promotion block. An error means the
+// gate could not be evaluated; the caller must preserve existing resources.
 func deployPersesPrometheusIntegration(
 	ctx context.Context,
 	c client.Client,
@@ -696,35 +734,75 @@ func deployPersesPrometheusIntegration(
 	sources *[]rendertemplate.TemplateSource,
 	persesVersion string,
 	persesFound bool,
-) error {
+) (bool, error) {
 	if monitoring.Spec.Metrics == nil || monitoring.Spec.Metrics.Storage == nil {
 		cm.MarkNotConfigured(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			conditions.MetricsNotConfiguredReason,
 			"Prometheus datasource requires metrics.storage to be configured")
-		return nil
+		return false, nil
 	}
 
 	if !persesFound {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			"PersesDatasourceCRDNotFoundReason",
 			"PersesDatasource CRD not found in any supported version")
-		return nil
+		return false, nil
 	}
 
 	_, datasourceGVK, _ := persesGVKs(persesVersion)
 	exists, err := hasCRD(ctx, c, datasourceGVK)
 	if err != nil {
-		return fmt.Errorf("checking PersesDatasource CRD: %w", err)
+		err = fmt.Errorf("checking PersesDatasource CRD: %w", err)
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, persesDemotionFailedReason, err.Error())
+		return false, err
 	}
 	if !exists {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			datasourceGVK.Kind+"CRDNotFoundReason",
 			fmt.Sprintf("%s CRD not found", datasourceGVK.Kind))
-		return nil
+		return false, nil
 	}
 
 	if err := cleanupLegacyPersesDatasourceSATokenSecrets(ctx, c, monitoring); err != nil {
-		return err
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, persesDemotionFailedReason, err.Error())
+		return false, err
+	}
+
+	// Demote foreign Prometheus defaults, then wait for Perses to reconcile the
+	// demotion before promoting DS. Only datasources owned by this Monitoring CR
+	// are demoted; user-managed defaults are never mutated and surface as an
+	// explicit conflict.
+	pendingName, userConflicts, err := reconcilePersesPrometheusDefaultDemotion(ctx, c, monitoring, datasourceGVK)
+	if err != nil {
+		// Every demotion-path failure gets a Perses condition, not just the
+		// unreadable-state one: a transient API error during the demotion Update
+		// would otherwise leave this condition stale from a previous round. The
+		// reconciler's deferred handler also surfaces the error on Ready as
+		// ReconcileFailed; this condition is the specific, per-subsystem signal
+		// for anyone watching only the Perses datasource.
+		reason := persesDemotionFailedReason
+		if errors.Is(err, errPersesDemotionPendingUnreadable) {
+			reason = persesDemotionStateUnreadableReason
+		}
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, reason, err.Error())
+		return false, err
+	}
+	if len(userConflicts) > 0 {
+		message := fmt.Sprintf("user-managed Prometheus PersesDatasource default(s) block promoting %s: %s; clear spec.config.default on those CRs",
+			persesDataSciencePrometheusDatasourceName, strings.Join(userConflicts, ", "))
+		if pendingName != "" {
+			message += fmt.Sprintf("; also waiting for Perses to process the change to datasource %s (default clear or plugin change)", pendingName)
+		}
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
+			persesUserManagedDefaultConflictReason, message)
+		return true, nil
+	}
+	if pendingName != "" {
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
+			persesDemotionPendingReason,
+			fmt.Sprintf("Waiting for Perses to process the change to datasource %s before promoting the data-science default; "+
+				"if this persists, check the datasource Available condition and the Perses operator logs", pendingName))
+		return true, nil
 	}
 
 	cm.MarkTrue(conditions.ConditionPersesPrometheusDataSourceAvailable)
@@ -735,13 +813,15 @@ func deployPersesPrometheusIntegration(
 	// (not this append order); the CR names are chosen so lexicographic order keeps
 	// cluster-prometheus-* (default:false) before data-science-prometheus-datasource
 	// (default:true). See TestPersesDatasourceApplyOrder_SortKeepsNonDefaultFirst.
+	// Demotion + Perses Available sync above coordinate the live-object transition;
+	// apply order is defense in depth.
 	*sources = append(*sources,
 		src(PersesDatasourceClusterPrometheusTemplate),
 		src(PersesDatasourceClusterPrometheusTenancyTemplate),
 		src(PersesDatasourceDataScienceClusterTemplate),
 		src(PersesDatasourcePrometheusTemplate),
 	)
-	return nil
+	return false, nil
 }
 
 // deployPersesGPUHealthDashboard deploys the GPU health dashboard when built-in
