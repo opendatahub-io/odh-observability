@@ -42,8 +42,9 @@ func TestPersesMetricsScopingContract_DataScienceDatasourceUsesAuthorizedProxy(t
 		t.Run(apiVersion, func(t *testing.T) {
 			t.Parallel()
 			resources := renderObservabilityTemplate(t, PersesDatasourcePrometheusTemplate, map[string]any{
-				"Namespace":        testMonitoringNamespace,
-				"PersesAPIVersion": apiVersion,
+				"Namespace":                         testMonitoringNamespace,
+				"PersesAPIVersion":                  apiVersion,
+				"PersesPrometheusPromotionWithheld": false,
 			})
 			datasource := findRenderedResource(t, resources, "PersesDatasource", "data-science-prometheus-datasource")
 
@@ -103,8 +104,9 @@ func TestPersesMetricsScopingContract_DatasourceTemplatesCarryComponentLabel(t *
 		t.Run(template, func(t *testing.T) {
 			t.Parallel()
 			resources := renderObservabilityTemplate(t, template, map[string]any{
-				"Namespace":        testMonitoringNamespace,
-				"PersesAPIVersion": "v1alpha2",
+				"Namespace":                         testMonitoringNamespace,
+				"PersesAPIVersion":                  "v1alpha2",
+				"PersesPrometheusPromotionWithheld": false,
 			})
 			found := false
 			for _, resource := range resources {

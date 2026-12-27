@@ -40,7 +40,6 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -163,6 +162,8 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"MetricsStorage":           monitoring.Spec.Metrics != nil && monitoring.Spec.Metrics.Storage != nil,
 		"BuiltinDCGMScrapeEnabled": builtinDCGMScrapeEnabled(monitoring.Spec.Metrics),
 		"BuiltinDCGMTLS":           (*v1alpha1.DCGMTLS)(nil),
+		// Templates use missingkey=error; the Perses gate can override this default.
+		"PersesPrometheusPromotionWithheld": false,
 		// Always set: templates use missingkey=error; metrics-only never calls addTracesTemplateData.
 		"TempoStorage":                    false,
 		"Logs":                            monitoring.Spec.Logs != nil,
@@ -348,6 +349,10 @@ func addKorrel8rConfigChecksum(templateData map[string]any) error {
 	return nil
 }
 
+func withholdPersesPrometheusPromotion(templateData map[string]any) {
+	templateData["PersesPrometheusPromotionWithheld"] = true
+}
+
 func addKorrel8rAPIServerData(ctx context.Context, c client.Client, monitoring *v1alpha1.Monitoring, templateData map[string]any) error {
 	templateData["Korrel8rAPIServerCIDRs"] = []string{}
 	templateData["KubernetesAPIServerCIDRs"] = []string{}
@@ -357,7 +362,7 @@ func addKorrel8rAPIServerData(ctx context.Context, c client.Client, monitoring *
 
 	endpointSlices := &discoveryv1.EndpointSliceList{}
 	if err := c.List(ctx, endpointSlices,
-		client.InNamespace(metav1.NamespaceDefault),
+		client.InNamespace("default"),
 		client.MatchingLabels{discoveryv1.LabelServiceName: kubernetesServiceName},
 	); err != nil {
 		return fmt.Errorf("listing Kubernetes API EndpointSlices for Korrel8r: %w", err)

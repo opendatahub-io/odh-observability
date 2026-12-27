@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -45,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/discovery"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -2630,16 +2632,29 @@ func TestPersesPrometheusDemotionPending(t *testing.T) {
 	}
 }
 
+type preferredResourceDiscovery struct {
+	discovery.DiscoveryInterface
+
+	resources []*metav1.APIResourceList
+}
+
+func (d preferredResourceDiscovery) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
+	return d.resources, nil
+}
+
 func TestReconcile_PersesDefaultTransition(t *testing.T) {
 	for _, tt := range []struct {
-		name               string
-		reason             string
-		conflict           bool
-		observedGeneration int64
-		settleElapsed      bool
-		priorSettle        bool
-		unreadablePending  bool
-		wantPromotion      bool
+		name                string
+		reason              string
+		conflict            bool
+		observedGeneration  int64
+		settleElapsed       bool
+		priorSettle         bool
+		unreadablePending   bool
+		transientError      bool
+		missingAvailability bool
+		unavailable         bool
+		wantPromotion       bool
 	}{
 		{name: "legacy Perses waits despite Available=True", reason: persesDemotionPendingReason},
 		{name: "legacy Perses promotes after settle delay", settleElapsed: true, wantPromotion: true},
@@ -2647,7 +2662,10 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 		{name: "expired clear from older generation restarts wait", settleElapsed: true, priorSettle: true, reason: persesDemotionPendingReason},
 		{name: "current generation promotes without settle delay", observedGeneration: 2, wantPromotion: true},
 		{name: "user conflict", reason: persesUserManagedDefaultConflictReason, conflict: true},
-		{name: "unreadable pending state", reason: persesDemotionStateUnreadableReason, unreadablePending: true},
+		{name: "unreadable pending state preserves live resources", reason: persesDemotionStateUnreadableReason, unreadablePending: true},
+		{name: "transient cleanup error preserves live resources", reason: persesDemotionFailedReason, transientError: true},
+		{name: "missing availability stays pending", reason: persesDemotionPendingReason, missingAvailability: true, settleElapsed: true},
+		{name: "unavailable current generation stays pending", reason: persesDemotionPendingReason, observedGeneration: 2, unavailable: true, settleElapsed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -2667,10 +2685,19 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 			}
 
 			ds := persesDatasourceUnstructured(t, "other-prometheus", m.Spec.Namespace, tt.conflict)
-			if !tt.conflict {
+			if !tt.conflict && !tt.transientError {
 				ds.SetGeneration(2)
-				// Legacy Perses reports Available=True but omits observedGeneration.
-				setPersesDatasourceAvailable(t, ds, tt.observedGeneration)
+				if !tt.missingAvailability {
+					// Legacy Perses reports Available=True but omits observedGeneration.
+					setPersesDatasourceAvailable(t, ds, tt.observedGeneration)
+				}
+				if tt.unavailable {
+					if err := unstructured.SetNestedSlice(ds.Object, []any{map[string]any{
+						"type": "Available", "status": "False", "observedGeneration": tt.observedGeneration,
+					}}, "status", "conditions"); err != nil {
+						t.Fatal(err)
+					}
+				}
 				ds.SetUID("tracked-datasource")
 				entry := persesDemotionPendingEntry{Name: ds.GetName(), UID: string(ds.GetUID()), Generation: 1, Since: metav1.Now()}
 				if tt.settleElapsed {
@@ -2694,17 +2721,24 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 			caConfigMap := &corev1.ConfigMap{ObjectMeta: caMeta, Data: map[string]string{serviceCACertificateKey: "test-ca"}}
 			caSecret := &corev1.Secret{ObjectMeta: caMeta, Type: corev1.SecretTypeOpaque,
 				Data: map[string][]byte{serviceCACertificateKey: []byte("test-ca")}}
-			var dashboardApplied, scopedDatasourceApplied bool
+			preserve := tt.transientError || tt.unreadablePending
+			var dashboardApplied, scopedDatasourceApplied, unrelatedApplied bool
 			interceptors := selfSubjectRulesReviewInterceptor(nil)
+			if preserve {
+				interceptors.Create = allowPersesGarbageCollection
+			}
+			interceptors.SubResourcePatch = assertStatusOnlyPatch(t)
 			// The fake client does not implement SSA for mixed typed/unstructured resources.
 			interceptors.Apply = func(_ context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
 				if resource, ok := obj.(client.Object); ok {
 					switch resource.GetName() {
-					case "dashboard-2-gpu-health-admin":
+					case persesGPUHealthDashboardName:
 						dashboardApplied = true
 					case persesDataSciencePrometheusDatasourceName:
 						assertScopedPersesDatasourceApply(t, resource, m.Spec.Namespace, tt.wantPromotion)
 						scopedDatasourceApplied = true
+					default:
+						unrelatedApplied = true
 					}
 				}
 				return nil
@@ -2716,52 +2750,151 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 				newClusterServiceVersion("cluster-observability-operator.v1.5.2", "Succeeded"),
 				kubernetesAPIServerEndpointSlice(),
 			).WithStatusSubresource(m).Build()
-			if tt.reason == persesDemotionPendingReason {
-				// The cached Monitoring has not seen the pending marker, but a
-				// live datasource read already sees default:false.
-				interceptors.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if err := c.Get(ctx, key, obj, opts...); err != nil {
-						return err
-					}
-					if cached, ok := obj.(*v1alpha1.Monitoring); ok {
-						cached.SetAnnotations(nil)
-					}
-					return nil
-				}
-			}
+			cleanupErr := errors.New("temporary secret read failure")
+			interceptors.Get = persesTransitionGet(tt.transientError, tt.reason == persesDemotionPendingReason, cleanupErr)
 			cli := NewTargetedCacheClient(interceptor.NewClient(liveClient, interceptors), liveClient, nil, nil)
 			r := newTestReconciler(t, s, cli)
+			if preserve {
+				seedPromotedPersesResources(t, ctx, r, liveClient, m)
+			}
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-			if tt.unreadablePending {
-				if !errors.Is(err, errPersesDemotionPendingUnreadable) {
-					t.Fatalf("expected unreadable pending state error, got %v", err)
-				}
-			} else if err != nil {
-				t.Fatal(err)
+			var wantErr error
+			switch {
+			case tt.transientError:
+				wantErr = cleanupErr
+			case tt.unreadablePending:
+				wantErr = errPersesDemotionPendingUnreadable
 			}
-			if dashboardApplied != tt.wantPromotion || !scopedDatasourceApplied {
-				t.Fatalf("want dashboard applied=%t and scoped datasource always applied; got dashboard=%t datasource=%t", tt.wantPromotion, dashboardApplied, scopedDatasourceApplied)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("reconcile error = %v, want %v", err, wantErr)
 			}
-			if err := liveClient.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
-				t.Fatal(err)
+			if dashboardApplied != tt.wantPromotion || scopedDatasourceApplied == preserve || !unrelatedApplied {
+				t.Fatalf("applied (dashboard, datasource, unrelated) = (%t, %t, %t), want (%t, %t, true)",
+					dashboardApplied, scopedDatasourceApplied, unrelatedApplied, tt.wantPromotion, !preserve)
 			}
-			condition := mustFindCondition(t, m, conditions.ConditionPersesPrometheusDataSourceAvailable)
-			if tt.wantPromotion {
-				if condition.Status != metav1.ConditionTrue || len(mustLoadPersesDemotionPendingEntries(t, m)) != 0 {
-					t.Fatalf("promotion must set the condition True and remove pending state, got %s/%s", condition.Status, condition.Reason)
-				}
-			} else {
-				if condition.Status != metav1.ConditionFalse || condition.Reason != tt.reason {
-					t.Fatalf("expected False/%s, got %s/%s", tt.reason, condition.Status, condition.Reason)
-				}
-				if !tt.unreadablePending && result.RequeueAfter != 30*time.Second {
-					t.Fatalf("expected a 30s retry, got %s", result.RequeueAfter)
-				}
-				if tt.priorSettle {
-					assertPersesClearRecentlyStamped(t, m, ds.GetGeneration())
-				}
+			if preserve {
+				assertPromotedPersesResourcesPreserved(t, ctx, liveClient, m.Spec.Namespace)
+			}
+			assertPersesTransitionStatus(t, ctx, liveClient, m, tt.reason, tt.wantPromotion)
+			if !tt.wantPromotion && !preserve && result.RequeueAfter != 30*time.Second {
+				t.Fatalf("expected a 30s retry, got %s", result.RequeueAfter)
+			}
+			if tt.priorSettle {
+				assertPersesClearRecentlyStamped(t, m, ds.GetGeneration())
 			}
 		})
+	}
+}
+
+func persesTransitionGet(failCleanup, staleMonitoring bool, cleanupErr error) func(
+	context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption,
+) error {
+	return func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.Secret); failCleanup && ok && key.Name == legacyDataSciencePrometheusDatasourceSecret {
+			return cleanupErr
+		}
+		if err := c.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		// The cached Monitoring has not seen the pending marker, but a
+		// live datasource read already sees default:false.
+		if cached, ok := obj.(*v1alpha1.Monitoring); staleMonitoring && ok {
+			cached.SetAnnotations(nil)
+		}
+		return nil
+	}
+}
+
+func assertPersesTransitionStatus(t *testing.T, ctx context.Context, c client.Client, m *v1alpha1.Monitoring, reason string, promoted bool) {
+	t.Helper()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
+		t.Fatal(err)
+	}
+	condition := mustFindCondition(t, m, conditions.ConditionPersesPrometheusDataSourceAvailable)
+	if promoted {
+		if condition.Status != metav1.ConditionTrue || len(mustLoadPersesDemotionPendingEntries(t, m)) != 0 {
+			t.Fatalf("promotion must set the condition True and remove pending state, got %s/%s", condition.Status, condition.Reason)
+		}
+	} else if condition.Status != metav1.ConditionFalse || condition.Reason != reason {
+		t.Fatalf("expected False/%s, got %s/%s", reason, condition.Status, condition.Reason)
+	}
+}
+
+func allowPersesGarbageCollection(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+	if review, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+		review.Status.ResourceRules = []authorizationv1.ResourceRule{{
+			APIGroups: []string{controllergvk.PersesDashboardV1Alpha2.Group},
+			Resources: []string{"persesdashboards", "persesdatasources"},
+			Verbs:     []string{"list", "delete"},
+		}}
+		return nil
+	}
+	return c.Create(ctx, obj, opts...)
+}
+
+func seedPromotedPersesResources(t *testing.T, ctx context.Context, r *MonitoringReconciler, c client.Client, m *v1alpha1.Monitoring) {
+	t.Helper()
+	promoted := persesDatasourceUnstructured(t, persesDataSciencePrometheusDatasourceName, m.Spec.Namespace, true)
+	dashboard := &unstructured.Unstructured{}
+	dashboard.SetGroupVersionKind(controllergvk.PersesDashboardV1Alpha2)
+	dashboard.SetNamespace(m.Spec.Namespace)
+	dashboard.SetName(persesGPUHealthDashboardName)
+	for _, obj := range []*unstructured.Unstructured{promoted, dashboard} {
+		obj.SetLabels(map[string]string{odhLabels.PlatformPartOf: monitoringPartOf})
+		obj.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(m, v1alpha1.GroupVersion.WithKind("Monitoring"))})
+	}
+	stale := dashboard.DeepCopy()
+	stale.SetName("stale-dashboard")
+	r.DynamicClient = fakedynamic.NewSimpleDynamicClient(r.Scheme, promoted, dashboard, stale)
+	// GC lists through the dynamic client but deletes through the typed client.
+	for _, obj := range []*unstructured.Unstructured{promoted, dashboard, stale} {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.DiscoveryClient = preferredResourceDiscovery{DiscoveryInterface: r.DiscoveryClient, resources: []*metav1.APIResourceList{{
+		GroupVersion: dashboard.GetAPIVersion(),
+		APIResources: []metav1.APIResource{
+			{Name: "persesdatasources", Kind: promoted.GetKind(), Namespaced: true, Verbs: metav1.Verbs{"list", "delete"}},
+			{Name: "persesdashboards", Kind: dashboard.GetKind(), Namespaced: true, Verbs: metav1.Verbs{"list", "delete"}},
+		},
+	}}}
+}
+
+func assertPromotedPersesResourcesPreserved(t *testing.T, ctx context.Context, c client.Client, namespace string) {
+	t.Helper()
+	dashboard := &unstructured.Unstructured{}
+	dashboard.SetGroupVersionKind(controllergvk.PersesDashboardV1Alpha2)
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: persesGPUHealthDashboardName}, dashboard); err != nil {
+		t.Fatalf("GPU dashboard must survive Perses errors: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "stale-dashboard"}, dashboard); !k8serr.IsNotFound(err) {
+		t.Fatalf("GC must still collect unrelated dashboards: %v", err)
+	}
+	promoted := &unstructured.Unstructured{}
+	promoted.SetGroupVersionKind(controllergvk.PersesDatasourceV1Alpha2)
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: persesDataSciencePrometheusDatasourceName}, promoted); err != nil {
+		t.Fatalf("promoted datasource must survive Perses errors: %v", err)
+	}
+	if value, found, err := unstructured.NestedBool(promoted.Object, "spec", "config", "default"); err != nil || !found || !value {
+		t.Fatalf("datasource must stay default: value=%t found=%t err=%v", value, found, err)
+	}
+}
+
+func assertStatusOnlyPatch(t *testing.T) func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+	t.Helper()
+	return func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+		if subResource == "status" {
+			payload, err := patch.Data(obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(payload, &fields); err != nil || len(fields) != 1 || fields["status"] == nil {
+				t.Fatalf("expected a status-only patch, got %s (error: %v)", payload, err)
+			}
+		}
+		return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 	}
 }
 

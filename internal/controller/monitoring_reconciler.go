@@ -94,9 +94,11 @@ const (
 	// storage, separate conditions and separate endpoints, and withholding one
 	// from collection on the other's account would stop the user's deletion of
 	// it from taking effect for as long as the other kept failing.
-	componentLokiUsageLogs    = "loki-usage-logs"
-	componentLokiLogs         = "loki-logs"
-	componentPersesPrometheus = "perses-prometheus"
+	componentLokiUsageLogs       = "loki-usage-logs"
+	componentLokiLogs            = "loki-logs"
+	componentPersesPrometheus    = "perses-prometheus"
+	componentPersesGPUHealth     = "perses-gpu-health"
+	persesGPUHealthDashboardName = "dashboard-2-gpu-health-admin"
 )
 
 // lokiComponents is every component value a LokiStack-owned resource can
@@ -668,25 +670,18 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 		}
 	}
 
-	persesPrometheusWithheld, persesErr := deployPersesPrometheusIntegration(
+	// The datasource verdict controls both the scoped endpoint and the GPU
+	// dashboard. On error (including unreadable pending state), neither is
+	// reapplied; unrelated resources still reconcile before the error is returned.
+	promotionBlocked, persesErr := deployPersesPrometheusIntegration(
 		ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound)
-	data["PersesPrometheusPromotionWithheld"] = persesPrometheusWithheld
-	if persesPrometheusWithheld {
+	if promotionBlocked {
 		// Update the namespace-scoped route even while promotion is blocked.
 		// Keeping the legacy endpoint would leave isolation to NetworkPolicy alone.
+		withholdPersesPrometheusPromotion(data)
 		sources = append(sources, src(PersesDatasourcePrometheusTemplate))
 	}
-	if persesErr != nil {
-		// Hold the error the way the storage gate holds its verdict: a Perses
-		// demotion failure (including unreadable pending state) must not brick
-		// the whole operator. Withhold and GC-shield the Perses Prometheus
-		// datasources, let every other component render, deploy and collect,
-		// then surface the error so the round still retries.
-		persesPrometheusWithheld = true
-	}
-
-	// The dashboard depends on the datasource verdict from this reconcile.
-	if !persesPrometheusWithheld {
+	if !promotionBlocked && persesErr == nil {
 		if err := deployPersesGPUHealthDashboard(ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound); err != nil {
 			return nil, nil, nil, err
 		}
@@ -700,8 +695,11 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	if withheldComponents == nil {
 		withheldComponents = map[string]struct{}{}
 	}
-	if persesPrometheusWithheld {
+	if promotionBlocked || persesErr != nil {
 		withheldComponents[componentPersesPrometheus] = struct{}{}
+	}
+	if persesErr != nil {
+		withheldComponents[componentPersesGPUHealth] = struct{}{}
 	}
 
 	if err := deployLokiStacks(ctx, r.Client, monitoring, cm, &sources, withheldComponents); err != nil {
@@ -1090,7 +1088,7 @@ func shouldCollectOwnedResource(
 	// Perses Prometheus datasources created before componentLabel existed still
 	// need a shield while demotion/promotion is withheld, or GC deletes them
 	// (including the cluster-wide DS datasource used by the GPU dashboard).
-	// This preserves datasource CRs, not the dashboard itself.
+	// This preserves datasource CRs independently of the dashboard.
 	// The Kind check keeps the fallback to PersesDatasources: shielding any
 	// owned resource with one of these names would also protect an unrelated
 	// stale resource that happens to share a name. Unlike the LokiStack fallback
@@ -1107,6 +1105,16 @@ func shouldCollectOwnedResource(
 				persesDataScienceClusterPrometheusDatasourceName:
 				return false
 			}
+		}
+	}
+
+	// Preserve the existing GPU dashboard on Perses errors, but not when the
+	// gate has confirmed that promotion is blocked.
+	if _, held := withheldComponents[componentPersesGPUHealth]; held {
+		gvk := obj.GroupVersionKind()
+		if (gvk == controllergvk.PersesDashboardV1Alpha1 || gvk == controllergvk.PersesDashboardV1Alpha2) &&
+			obj.GetNamespace() == namespace && obj.GetName() == persesGPUHealthDashboardName {
+			return false
 		}
 	}
 
@@ -1185,8 +1193,11 @@ func isTargetAllocatorSecretRBAC(obj metav1.Object, gvk schema.GroupVersionKind)
 
 // patchStatus uses MergePatch to update the status subresource.
 func (r *MonitoringReconciler) patchStatus(ctx context.Context, orig, updated *v1alpha1.Monitoring) error {
-	patch := client.MergeFrom(orig)
-	return r.Status().Patch(ctx, updated, patch)
+	// Keep in-round metadata writes, including their resourceVersion, out of
+	// the status diff without changing the concurrency of those writes.
+	base := updated.DeepCopy()
+	base.Status = orig.Status
+	return r.Status().Patch(ctx, updated, client.MergeFrom(base))
 }
 
 // readPlatformVersion reads the platformVersion from the platform config

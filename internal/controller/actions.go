@@ -724,8 +724,8 @@ func deployPersesTempoIntegration(
 // built-in metrics storage is configured (Thanos Querier URL).
 // persesVersion and persesFound are pre-resolved by the reconciler to avoid
 // redundant API calls across the three Perses action functions.
-// withheld is true when templates are skipped so collectGarbage must shield
-// existing perses-prometheus resources (do not append default:true meanwhile).
+// The returned bool reports a confirmed promotion block. An error means the
+// gate could not be evaluated; the caller must preserve existing resources.
 func deployPersesPrometheusIntegration(
 	ctx context.Context,
 	c client.Client,
@@ -752,7 +752,9 @@ func deployPersesPrometheusIntegration(
 	_, datasourceGVK, _ := persesGVKs(persesVersion)
 	exists, err := hasCRD(ctx, c, datasourceGVK)
 	if err != nil {
-		return false, fmt.Errorf("checking PersesDatasource CRD: %w", err)
+		err = fmt.Errorf("checking PersesDatasource CRD: %w", err)
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, persesDemotionFailedReason, err.Error())
+		return false, err
 	}
 	if !exists {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
@@ -762,7 +764,8 @@ func deployPersesPrometheusIntegration(
 	}
 
 	if err := cleanupLegacyPersesDatasourceSATokenSecrets(ctx, c, monitoring); err != nil {
-		return true, err
+		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, persesDemotionFailedReason, err.Error())
+		return false, err
 	}
 
 	// Demote foreign Prometheus defaults, then wait for Perses to reconcile the
@@ -782,7 +785,7 @@ func deployPersesPrometheusIntegration(
 			reason = persesDemotionStateUnreadableReason
 		}
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, reason, err.Error())
-		return true, err
+		return false, err
 	}
 	if len(userConflicts) > 0 {
 		message := fmt.Sprintf("user-managed Prometheus PersesDatasource default(s) block promoting %s: %s; clear spec.config.default on those CRs",
@@ -797,7 +800,8 @@ func deployPersesPrometheusIntegration(
 	if pendingName != "" {
 		cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable,
 			persesDemotionPendingReason,
-			fmt.Sprintf("Waiting for Perses to process the change to datasource %s (default clear or plugin change) before promoting the data-science default", pendingName))
+			fmt.Sprintf("Waiting for Perses to process the change to datasource %s before promoting the data-science default; "+
+				"if this persists, check the datasource Available condition and the Perses operator logs", pendingName))
 		return true, nil
 	}
 

@@ -1972,8 +1972,8 @@ func TestDeployPersesPrometheusIntegration_SyncErrorKeepsStampedState(t *testing
 	if err == nil {
 		t.Fatal("the transient lookup failure must fail the reconcile")
 	}
-	if !withheld || len(sources) != 0 {
-		t.Fatalf("mark promotion withheld without queuing default templates, withheld=%v sources=%d", withheld, len(sources))
+	if withheld || len(sources) != 0 {
+		t.Fatalf("a lookup error must not decide the promotion gate or queue templates, blocked=%v sources=%d", withheld, len(sources))
 	}
 	// Read persisted state rather than the in-memory object passed to the action.
 	stored := &v1alpha1.Monitoring{}

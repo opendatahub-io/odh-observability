@@ -2483,8 +2483,9 @@ func TestPersesPrometheusDatasourceTemplateContracts(t *testing.T) {
 		for _, test := range tests {
 			t.Run(apiVersion+"/"+test.name, func(t *testing.T) {
 				resources := renderObservabilityTemplate(t, test.template, map[string]any{
-					"Namespace":        testMonitoringNamespace,
-					"PersesAPIVersion": apiVersion,
+					"Namespace":                         testMonitoringNamespace,
+					"PersesAPIVersion":                  apiVersion,
+					"PersesPrometheusPromotionWithheld": false,
 				})
 				datasource := findRenderedResource(t, resources, "PersesDatasource", test.datasource)
 				if datasource.GetAPIVersion() != "perses.dev/"+apiVersion {
