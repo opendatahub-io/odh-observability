@@ -37,10 +37,10 @@ import (
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster/olm"
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster/openshift"
 	"gopkg.in/yaml.v3"
-	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -357,7 +357,7 @@ func addKorrel8rAPIServerData(ctx context.Context, c client.Client, monitoring *
 
 	endpointSlices := &discoveryv1.EndpointSliceList{}
 	if err := c.List(ctx, endpointSlices,
-		client.InNamespace(corev1.NamespaceDefault),
+		client.InNamespace(metav1.NamespaceDefault),
 		client.MatchingLabels{discoveryv1.LabelServiceName: kubernetesServiceName},
 	); err != nil {
 		return fmt.Errorf("listing Kubernetes API EndpointSlices for Korrel8r: %w", err)
