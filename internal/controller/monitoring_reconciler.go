@@ -672,8 +672,14 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 
 	persesPrometheusWithheld, err := deployPersesPrometheusIntegration(
 		ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound)
-	if err != nil {
-		return nil, nil, nil, err
+	persesErr := err
+	if persesErr != nil {
+		// Hold the error the way the storage gate holds its verdict: a Perses
+		// demotion failure (including unreadable pending state) must not brick
+		// the whole operator. Withhold and GC-shield the Perses Prometheus
+		// datasources, let every other component render, deploy and collect,
+		// then surface the error so the round still retries.
+		persesPrometheusWithheld = true
 	}
 
 	// The storage gate runs ahead of every claimant it reports on. Its error
@@ -696,7 +702,7 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("rendering templates: %w", err)
 	}
-	return desired, withheldComponents, storageErr, nil
+	return desired, withheldComponents, errors.Join(storageErr, persesErr), nil
 }
 
 func (r *MonitoringReconciler) preparePrometheusWebTLSCA(
@@ -1073,13 +1079,24 @@ func shouldCollectOwnedResource(
 
 	// Perses Prometheus datasources created before componentLabel existed still
 	// need a shield while demotion/promotion is withheld, or GC deletes them
-	// (including the live DS datasource during a user-managed default conflict).
+	// (including the live DS datasources during a user-managed default conflict
+	// — the cluster-wide DS datasource feeds the GPU dashboard fleet panels).
+	// The Kind check keeps the fallback to PersesDatasources: shielding any
+	// owned resource with one of these names would also protect an unrelated
+	// stale resource that happens to share a name. Unlike the LokiStack fallback
+	// below, this matches group+kind across BOTH API versions (v1alpha1 and
+	// v1alpha2): which one is installed depends on the Perses operator version
+	// (see persesGVKs), so a full-GVK comparison would miss one of them.
 	if _, persesWithheld := withheldComponents[componentPersesPrometheus]; persesWithheld {
-		switch obj.GetName() {
-		case persesDataSciencePrometheusDatasourceName,
-			persesClusterPrometheusDatasourceName,
-			persesClusterPrometheusTenancyDatasourceName:
-			return false
+		objGVK := obj.GroupVersionKind()
+		if objGVK.Group == controllergvk.PersesDatasource.Group && objGVK.Kind == controllergvk.PersesDatasource.Kind {
+			switch obj.GetName() {
+			case persesDataSciencePrometheusDatasourceName,
+				persesClusterPrometheusDatasourceName,
+				persesClusterPrometheusTenancyDatasourceName,
+				persesDataScienceClusterPrometheusDatasourceName:
+				return false
+			}
 		}
 	}
 
@@ -1309,13 +1326,15 @@ func usageLogsAwaitingCredential(monitoring *v1alpha1.Monitoring) bool {
 }
 
 // persesPrometheusDemotionPending is true while deployPersesPrometheusIntegration
-// withholds the DS default until Perses reconciles an operator-managed demotion.
+// withholds the DS default until Perses reconciles an operator-managed demotion
+// or a user-managed default conflict is cleared.
 func persesPrometheusDemotionPending(monitoring *v1alpha1.Monitoring) bool {
 	for i := range monitoring.Status.Conditions {
 		condition := &monitoring.Status.Conditions[i]
 		if condition.Type == conditions.ConditionPersesPrometheusDataSourceAvailable &&
 			condition.Status == metav1.ConditionFalse &&
-			condition.Reason == persesDemotionPendingReason {
+			(condition.Reason == persesDemotionPendingReason ||
+				condition.Reason == persesUserManagedDefaultConflictReason) {
 			return true
 		}
 	}
