@@ -152,10 +152,8 @@ const (
 	// Perses operator reconciles datasources from a metadata watch, so its push
 	// to the Perses API follows the spec change within this window.
 	// TODO(RHOAIENG-103303): validate this delay against a live Perses cluster.
-	persesDemotionSettleDelay = 2 * time.Minute
-	// Shared literal for the Kubernetes default namespace and PersesDatasource
-	// spec.config.default field (goconst).
-	defaultName = "default"
+	persesDemotionSettleDelay    = 2 * time.Minute
+	persesDatasourceDefaultField = "default"
 
 	// Operator-rendered Perses Prometheus datasources that must stay non-default.
 	persesClusterPrometheusDatasourceName            = "cluster-prometheus-datasource"
@@ -938,6 +936,24 @@ func savePersesDemotionPendingEntries(ctx context.Context, c client.Client, moni
 	return nil
 }
 
+func isForeignPersesPrometheusDefault(ds *unstructured.Unstructured) (bool, error) {
+	if ds.GetName() == persesDataSciencePrometheusDatasourceName {
+		return false, nil
+	}
+	pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
+	if err != nil {
+		return false, fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", ds.GetNamespace(), ds.GetName(), err)
+	}
+	if pluginKind != persesPrometheusDatasourcePluginKind {
+		return false, nil
+	}
+	isDefault, _, err := unstructured.NestedBool(ds.Object, "spec", "config", persesDatasourceDefaultField)
+	if err != nil {
+		return false, fmt.Errorf("reading PersesDatasource %s/%s default: %w", ds.GetNamespace(), ds.GetName(), err)
+	}
+	return isDefault, nil
+}
+
 // recordPersesDemotionPendingEntries observes every foreign Prometheus
 // default in the list and records it as pending — user-managed ones included,
 // so their later clear is awaited like a demotion — before any write, so a
@@ -947,7 +963,6 @@ func savePersesDemotionPendingEntries(ctx context.Context, c client.Client, moni
 // userConflicts names the foreign defaults this controller does not own.
 func recordPersesDemotionPendingEntries(
 	monitoring *v1alpha1.Monitoring,
-	namespace string,
 	list *unstructured.UnstructuredList,
 	pending []persesDemotionPendingEntry,
 ) ([]persesDemotionPendingEntry, []string, bool, error) {
@@ -956,21 +971,11 @@ func recordPersesDemotionPendingEntries(
 	now := metav1.Now()
 	for i := range list.Items {
 		ds := &list.Items[i]
-		if ds.GetName() == persesDataSciencePrometheusDatasourceName {
-			continue
-		}
-		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
+		isDefault, err := isForeignPersesPrometheusDefault(ds)
 		if err != nil {
-			return nil, nil, false, fmt.Errorf("reading PersesDatasource %s/%s plugin kind: %w", namespace, ds.GetName(), err)
+			return nil, nil, false, err
 		}
-		if pluginKind != persesPrometheusDatasourcePluginKind {
-			continue
-		}
-		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
-		if err != nil {
-			return nil, nil, false, fmt.Errorf("reading PersesDatasource %s/%s default: %w", namespace, ds.GetName(), err)
-		}
-		if !found || !isDefault {
+		if !isDefault {
 			continue
 		}
 		if !isOperatorManagedPersesPrometheusDatasource(monitoring, ds) {
@@ -1042,7 +1047,7 @@ func reconcilePersesPrometheusDefaultDemotion(
 	if err != nil {
 		return "", nil, err
 	}
-	pending, userConflicts, pendingChanged, err := recordPersesDemotionPendingEntries(monitoring, namespace, list, pending)
+	pending, userConflicts, pendingChanged, err := recordPersesDemotionPendingEntries(monitoring, list, pending)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1055,21 +1060,17 @@ func reconcilePersesPrometheusDefaultDemotion(
 	// Demote operator-managed defaults; user-managed CRs are never written.
 	for i := range list.Items {
 		ds := &list.Items[i]
-		if ds.GetName() == persesDataSciencePrometheusDatasourceName {
-			continue
+		isDefault, err := isForeignPersesPrometheusDefault(ds)
+		if err != nil {
+			return "", nil, err
 		}
-		pluginKind, _, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "kind")
-		if err != nil || pluginKind != persesPrometheusDatasourcePluginKind {
-			continue
-		}
-		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
-		if err != nil || !found || !isDefault {
+		if !isDefault {
 			continue
 		}
 		if !isOperatorManagedPersesPrometheusDatasource(monitoring, ds) {
 			continue
 		}
-		if err := unstructured.SetNestedField(ds.Object, false, "spec", "config", defaultName); err != nil {
+		if err := unstructured.SetNestedField(ds.Object, false, "spec", "config", persesDatasourceDefaultField); err != nil {
 			return "", nil, fmt.Errorf("clearing PersesDatasource %s/%s default: %w", namespace, ds.GetName(), err)
 		}
 		if err := c.Update(ctx, ds); err != nil {
@@ -1207,7 +1208,7 @@ func persesDemotionSynced(
 			changed = true
 			continue
 		}
-		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", defaultName)
+		isDefault, found, err := unstructured.NestedBool(ds.Object, "spec", "config", persesDatasourceDefaultField)
 		if err != nil {
 			return "", append(append(kept, entry), pending[i+1:]...), changed,
 				fmt.Errorf("reading PersesDatasource %s/%s default: %w", namespace, entry.Name, err)
@@ -1279,13 +1280,19 @@ func persesDatasourceSyncedWithPerses(ds *unstructured.Unstructured, entry perse
 		if !ok {
 			continue
 		}
-		if fmt.Sprint(cond["type"]) != persesDatasourceAvailableConditionType {
+		conditionType, _, err := unstructured.NestedString(cond, "type")
+		if err != nil || conditionType != persesDatasourceAvailableConditionType {
 			continue
 		}
-		if fmt.Sprint(cond["status"]) != string(metav1.ConditionTrue) {
+		status, _, err := unstructured.NestedString(cond, "status")
+		if err != nil || status != conditionStatusTrue {
 			return false
 		}
-		if observed, has := int64FromUnstructured(cond["observedGeneration"]); has && observed > 0 {
+		observed, _, err := unstructured.NestedInt64(cond, "observedGeneration")
+		if err != nil {
+			return false
+		}
+		if observed > 0 {
 			// Perses must have observed the generation containing the clear;
 			// comparing against entry.Generation would accept a generation that
 			// still carried default:true.
@@ -1305,21 +1312,6 @@ func persesDatasourceSyncedWithPerses(ds *unstructured.Unstructured, entry perse
 		return time.Since(settledSince) >= persesDemotionSettleDelay
 	}
 	return false
-}
-
-func int64FromUnstructured(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int64:
-		return n, true
-	case int32:
-		return int64(n), true
-	case int:
-		return int64(n), true
-	case float64:
-		return int64(n), true
-	default:
-		return 0, false
-	}
 }
 
 // deployPersesGPUHealthDashboard deploys the GPU health dashboard when built-in

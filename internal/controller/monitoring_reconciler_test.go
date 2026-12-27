@@ -2609,6 +2609,146 @@ func TestReconcile_PersesDemotionStateUnreadableConditionPersists(t *testing.T) 
 	}
 }
 
+func TestPersesPrometheusDemotionPending(t *testing.T) {
+	for _, tt := range []struct {
+		status metav1.ConditionStatus
+		reason string
+		want   bool
+	}{
+		{metav1.ConditionFalse, persesDemotionPendingReason, true},
+		{metav1.ConditionFalse, persesUserManagedDefaultConflictReason, true},
+		{metav1.ConditionFalse, persesDemotionFailedReason, false},
+		{metav1.ConditionTrue, persesDemotionPendingReason, false},
+	} {
+		m := newMonitoring(v1alpha1.MonitoringInstanceName)
+		m.Status.Conditions = append(m.Status.Conditions, platformcommon.Condition{
+			Type: conditions.ConditionPersesPrometheusDataSourceAvailable, Status: tt.status, Reason: tt.reason,
+		})
+		if got := persesPrometheusDemotionPending(m); got != tt.want {
+			t.Errorf("condition %s/%s: pending=%t, want %t", tt.status, tt.reason, got, tt.want)
+		}
+	}
+}
+
+func TestReconcile_PersesDefaultTransition(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		reason             string
+		conflict           bool
+		observedGeneration int64
+		settleElapsed      bool
+		wantPromotion      bool
+	}{
+		{name: "legacy Perses waits despite Available=True", reason: persesDemotionPendingReason},
+		{name: "legacy Perses promotes after settle delay", settleElapsed: true, wantPromotion: true},
+		{name: "stale generation blocks after settle delay", observedGeneration: 1, settleElapsed: true, reason: persesDemotionPendingReason},
+		{name: "current generation promotes without settle delay", observedGeneration: 2, wantPromotion: true},
+		{name: "user conflict", reason: persesUserManagedDefaultConflictReason, conflict: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := newTestScheme(t)
+			registerOperatorConditionTypes(s)
+			registerClusterServiceVersionTypes(s)
+			registerCRDs(s, controllergvk.PersesV1Alpha2, controllergvk.PersesDatasourceV1Alpha2,
+				controllergvk.PersesDashboardV1Alpha2, controllergvk.MonitoringStack, controllergvk.ThanosQuerier)
+
+			m := monitoringWithUID(newMonitoring(v1alpha1.MonitoringInstanceName))
+			m.Spec.Metrics = &v1alpha1.Metrics{Storage: &v1alpha1.MetricsStorage{}}
+			cm := conditions.NewConditionsManager(m, m.Generation)
+			if tt.wantPromotion {
+				cm.MarkFalse(conditions.ConditionPersesPrometheusDataSourceAvailable, persesDemotionPendingReason, "previous round")
+			} else {
+				cm.MarkTrue(conditions.ConditionPersesPrometheusDataSourceAvailable)
+			}
+
+			ds := persesDatasourceUnstructured(t, "other-prometheus", m.Spec.Namespace, tt.conflict)
+			if !tt.conflict {
+				ds.SetGeneration(2)
+				// Legacy Perses reports Available=True but omits observedGeneration.
+				setPersesDatasourceAvailable(t, ds, tt.observedGeneration)
+				entry := persesDemotionPendingEntry{Name: ds.GetName(), Generation: 1, Since: metav1.Now()}
+				if tt.settleElapsed {
+					// Age the persisted clear instead of sleeping in CI.
+					cleared := metav1.NewTime(time.Now().Add(-persesDemotionSettleDelay - time.Minute))
+					entry.Since = cleared
+					entry.ClearedAt = &cleared
+				}
+				withPersesDemotionPending(t, m, entry)
+			}
+
+			caMeta := metav1.ObjectMeta{Name: prometheusWebTLSCAConfigMapName, Namespace: m.Spec.Namespace}
+			caConfigMap := &corev1.ConfigMap{ObjectMeta: caMeta, Data: map[string]string{serviceCACertificateKey: "test-ca"}}
+			caSecret := &corev1.Secret{ObjectMeta: caMeta, Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{serviceCACertificateKey: []byte("test-ca")}}
+			var dashboardApplied, defaultApplied bool
+			interceptors := selfSubjectRulesReviewInterceptor(nil)
+			// The fake client does not implement SSA for mixed typed/unstructured resources.
+			interceptors.Apply = func(_ context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+				if resource, ok := obj.(client.Object); ok {
+					switch resource.GetName() {
+					case "dashboard-2-gpu-health-admin":
+						dashboardApplied = true
+					case persesDataSciencePrometheusDatasourceName:
+						data, ok := resource.(runtime.Unstructured)
+						if !ok {
+							t.Fatalf("expected unstructured Perses datasource apply, got %T", resource)
+						}
+						isDefault, _, err := unstructured.NestedBool(data.UnstructuredContent(), "spec", "config", persesDatasourceDefaultField)
+						if err != nil || !isDefault {
+							t.Fatalf("expected promoted datasource to be default, got default=%t, err=%v", isDefault, err)
+						}
+						defaultApplied = true
+					}
+				}
+				return nil
+			}
+			liveClient := fake.NewClientBuilder().WithScheme(s).WithObjects(m, ds, caConfigMap, caSecret,
+				newOperatorCondition("opentelemetry-operator.v0.158.0-1"),
+				newOperatorCondition("cluster-observability-operator.v1.4.0"),
+				newOperatorCondition("cert-manager-operator.v1.20.1"),
+				newClusterServiceVersion("cluster-observability-operator.v1.5.2", "Succeeded"),
+				kubernetesAPIServerEndpointSlice(),
+			).WithStatusSubresource(m).Build()
+			if tt.reason == persesDemotionPendingReason {
+				// The cached Monitoring has not seen the pending marker, but a
+				// live datasource read already sees default:false.
+				interceptors.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if cached, ok := obj.(*v1alpha1.Monitoring); ok {
+						cached.SetAnnotations(nil)
+					}
+					return nil
+				}
+			}
+			cli := NewTargetedCacheClient(interceptor.NewClient(liveClient, interceptors), liveClient, nil, nil)
+			r := newTestReconciler(t, s, cli)
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dashboardApplied != tt.wantPromotion || defaultApplied != tt.wantPromotion {
+				t.Fatalf("want dashboard and default applied=%t, got dashboard=%t default=%t", tt.wantPromotion, dashboardApplied, defaultApplied)
+			}
+			if err := liveClient.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
+				t.Fatal(err)
+			}
+			condition := mustFindCondition(t, m, conditions.ConditionPersesPrometheusDataSourceAvailable)
+			if tt.wantPromotion {
+				if condition.Status != metav1.ConditionTrue || len(mustLoadPersesDemotionPendingEntries(t, m)) != 0 {
+					t.Fatalf("promotion must set the condition True and remove pending state, got %s/%s", condition.Status, condition.Reason)
+				}
+			} else {
+				if condition.Status != metav1.ConditionFalse || condition.Reason != tt.reason || result.RequeueAfter != 30*time.Second {
+					t.Fatalf("expected False/%s and a 30s retry, got %s/%s and %s", tt.reason, condition.Status, condition.Reason, result.RequeueAfter)
+				}
+			}
+		})
+	}
+}
+
 // lokiReconcileFixture builds the smallest cluster in which reconcile reaches
 // the Loki section: both stacks configured, the three operators their
 // preconditions demand installed, and the LokiStack kind registered so CRD

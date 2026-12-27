@@ -1521,6 +1521,14 @@ func TestDeployPersesPrometheusIntegration_DemotionFailureBlocksPromote(t *testi
 		WithInterceptorFuncs(interceptor.Funcs{
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 				if _, ok := obj.(*unstructured.Unstructured); ok {
+					stored := &v1alpha1.Monitoring{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(m), stored); err != nil {
+						t.Fatalf("reading Monitoring at demotion: %v", err)
+					}
+					pending := mustLoadPersesDemotionPendingEntries(t, stored)
+					if len(pending) != 1 || pending[0].Name != oldDefault.GetName() {
+						t.Fatalf("pending marker must be persisted before demotion, got %#v", pending)
+					}
 					return errors.New("simulated API failure demoting default")
 				}
 				return c.Update(ctx, obj, opts...)
@@ -1966,9 +1974,14 @@ func TestDeployPersesPrometheusIntegration_SyncErrorKeepsStampedState(t *testing
 	if withheld || len(sources) != 0 {
 		t.Fatalf("nothing may be promoted while a pending entry cannot be checked, withheld=%v sources=%d", withheld, len(sources))
 	}
+	// Read persisted state rather than the in-memory object passed to the action.
+	stored := &v1alpha1.Monitoring{}
+	if err := cli.Get(context.Background(), client.ObjectKeyFromObject(m), stored); err != nil {
+		t.Fatal(err)
+	}
 	// Both entries must survive the failed reconcile — dropping the unchecked
 	// one would let promotion race Perses on the retry.
-	pending := mustLoadPersesDemotionPendingEntries(t, m)
+	pending := mustLoadPersesDemotionPendingEntries(t, stored)
 	if len(pending) != 2 {
 		t.Fatalf("both pending entries must survive the failed reconcile, got %#v", pending)
 	}

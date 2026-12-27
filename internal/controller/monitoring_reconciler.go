@@ -215,7 +215,9 @@ func (r *MonitoringReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	log := logf.FromContext(ctx)
 
 	monitoring := &v1alpha1.Monitoring{}
-	if err := r.Get(ctx, req.NamespacedName, monitoring); err != nil {
+	// Read the pending Perses marker from the API: a cached Monitoring can
+	// predate the marker while the datasource read already sees the demotion.
+	if err := uncachedReader(r.Client).Get(ctx, req.NamespacedName, monitoring); err != nil {
 		if k8serr.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
@@ -356,7 +358,7 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 	cm.MarkTrue(conditions.ConditionMonitoringAvailable)
 
 	// Pre-resolve Perses API version once to avoid redundant API calls across
-	// the three Perses action functions.
+	// the Perses action functions.
 	persesVersion, persesFound, err := resolvePersesAPIVersion(ctx, r.Client)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("resolving Perses API version: %w", err)
@@ -634,7 +636,7 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 	persesVersion string,
 	persesFound bool,
 ) ([]unstructured.Unstructured, map[string]struct{}, error, error) {
-	// Run the action functions to collect template sources. The three Perses
+	// Run the action functions to collect template sources. The two Perses
 	// ones are closures because they also take the pre-resolved API version;
 	// they are otherwise ordinary actions and belong in the same list.
 	var sources []rendertemplate.TemplateSource
@@ -660,10 +662,6 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 			cm *conditions.ConditionsManager, sources *[]rendertemplate.TemplateSource) error {
 			return deployPersesTempoIntegration(ctx, c, m, cm, sources, persesVersion, persesFound)
 		},
-		func(ctx context.Context, c client.Client, m *v1alpha1.Monitoring,
-			cm *conditions.ConditionsManager, sources *[]rendertemplate.TemplateSource) error {
-			return deployPersesGPUHealthDashboard(ctx, c, m, cm, sources, persesVersion, persesFound)
-		},
 	} {
 		if err := action(ctx, r.Client, monitoring, cm, &sources); err != nil {
 			return nil, nil, nil, err
@@ -680,6 +678,13 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 		// datasources, let every other component render, deploy and collect,
 		// then surface the error so the round still retries.
 		persesPrometheusWithheld = true
+	}
+
+	// The dashboard depends on the datasource verdict from this reconcile.
+	if !persesPrometheusWithheld {
+		if err := deployPersesGPUHealthDashboard(ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
 	// The storage gate runs ahead of every claimant it reports on. Its error
@@ -1079,8 +1084,8 @@ func shouldCollectOwnedResource(
 
 	// Perses Prometheus datasources created before componentLabel existed still
 	// need a shield while demotion/promotion is withheld, or GC deletes them
-	// (including the live DS datasources during a user-managed default conflict
-	// — the cluster-wide DS datasource feeds the GPU dashboard fleet panels).
+	// (including the cluster-wide DS datasource used by the GPU dashboard).
+	// This preserves datasource CRs, not the dashboard itself.
 	// The Kind check keeps the fallback to PersesDatasources: shielding any
 	// owned resource with one of these names would also protect an unrelated
 	// stale resource that happens to share a name. Unlike the LokiStack fallback

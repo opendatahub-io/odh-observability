@@ -156,7 +156,7 @@ func isSystemNamespace(namespace *corev1.Namespace) bool {
 	}
 
 	switch namespace.Name {
-	case "", defaultName, kubeSystemNamespace, "kube-public", "kube-node-lease", "openshift", "openshift-infra", "openshift-node":
+	case "", corev1.NamespaceDefault, kubeSystemNamespace, "kube-public", "kube-node-lease", "openshift", "openshift-infra", "openshift-node":
 		return true
 	}
 
