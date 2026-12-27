@@ -2637,13 +2637,17 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 		conflict           bool
 		observedGeneration int64
 		settleElapsed      bool
+		priorSettle        bool
+		unreadablePending  bool
 		wantPromotion      bool
 	}{
 		{name: "legacy Perses waits despite Available=True", reason: persesDemotionPendingReason},
 		{name: "legacy Perses promotes after settle delay", settleElapsed: true, wantPromotion: true},
 		{name: "stale generation blocks after settle delay", observedGeneration: 1, settleElapsed: true, reason: persesDemotionPendingReason},
+		{name: "expired clear from older generation restarts wait", settleElapsed: true, priorSettle: true, reason: persesDemotionPendingReason},
 		{name: "current generation promotes without settle delay", observedGeneration: 2, wantPromotion: true},
 		{name: "user conflict", reason: persesUserManagedDefaultConflictReason, conflict: true},
+		{name: "unreadable pending state", reason: persesDemotionStateUnreadableReason, unreadablePending: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -2667,21 +2671,30 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 				ds.SetGeneration(2)
 				// Legacy Perses reports Available=True but omits observedGeneration.
 				setPersesDatasourceAvailable(t, ds, tt.observedGeneration)
-				entry := persesDemotionPendingEntry{Name: ds.GetName(), Generation: 1, Since: metav1.Now()}
+				ds.SetUID("tracked-datasource")
+				entry := persesDemotionPendingEntry{Name: ds.GetName(), UID: string(ds.GetUID()), Generation: 1, Since: metav1.Now()}
 				if tt.settleElapsed {
 					// Age the persisted clear instead of sleeping in CI.
 					cleared := metav1.NewTime(time.Now().Add(-persesDemotionSettleDelay - time.Minute))
 					entry.Since = cleared
 					entry.ClearedAt = &cleared
+					entry.SettlingGeneration = ds.GetGeneration()
+					if tt.priorSettle {
+						// Another default:true → default:false transition happened between reads.
+						ds.SetGeneration(ds.GetGeneration() + 2)
+					}
 				}
 				withPersesDemotionPending(t, m, entry)
+			}
+			if tt.unreadablePending {
+				m.SetAnnotations(map[string]string{persesDemotionPendingAnnotation: "{not json"})
 			}
 
 			caMeta := metav1.ObjectMeta{Name: prometheusWebTLSCAConfigMapName, Namespace: m.Spec.Namespace}
 			caConfigMap := &corev1.ConfigMap{ObjectMeta: caMeta, Data: map[string]string{serviceCACertificateKey: "test-ca"}}
 			caSecret := &corev1.Secret{ObjectMeta: caMeta, Type: corev1.SecretTypeOpaque,
 				Data: map[string][]byte{serviceCACertificateKey: []byte("test-ca")}}
-			var dashboardApplied, defaultApplied bool
+			var dashboardApplied, scopedDatasourceApplied bool
 			interceptors := selfSubjectRulesReviewInterceptor(nil)
 			// The fake client does not implement SSA for mixed typed/unstructured resources.
 			interceptors.Apply = func(_ context.Context, _ client.WithWatch, obj runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
@@ -2690,15 +2703,8 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 					case "dashboard-2-gpu-health-admin":
 						dashboardApplied = true
 					case persesDataSciencePrometheusDatasourceName:
-						data, ok := resource.(runtime.Unstructured)
-						if !ok {
-							t.Fatalf("expected unstructured Perses datasource apply, got %T", resource)
-						}
-						isDefault, _, err := unstructured.NestedBool(data.UnstructuredContent(), "spec", "config", persesDatasourceDefaultField)
-						if err != nil || !isDefault {
-							t.Fatalf("expected promoted datasource to be default, got default=%t, err=%v", isDefault, err)
-						}
-						defaultApplied = true
+						assertScopedPersesDatasourceApply(t, resource, m.Spec.Namespace, tt.wantPromotion)
+						scopedDatasourceApplied = true
 					}
 				}
 				return nil
@@ -2726,11 +2732,15 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 			cli := NewTargetedCacheClient(interceptor.NewClient(liveClient, interceptors), liveClient, nil, nil)
 			r := newTestReconciler(t, s, cli)
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(m)})
-			if err != nil {
+			if tt.unreadablePending {
+				if !errors.Is(err, errPersesDemotionPendingUnreadable) {
+					t.Fatalf("expected unreadable pending state error, got %v", err)
+				}
+			} else if err != nil {
 				t.Fatal(err)
 			}
-			if dashboardApplied != tt.wantPromotion || defaultApplied != tt.wantPromotion {
-				t.Fatalf("want dashboard and default applied=%t, got dashboard=%t default=%t", tt.wantPromotion, dashboardApplied, defaultApplied)
+			if dashboardApplied != tt.wantPromotion || !scopedDatasourceApplied {
+				t.Fatalf("want dashboard applied=%t and scoped datasource always applied; got dashboard=%t datasource=%t", tt.wantPromotion, dashboardApplied, scopedDatasourceApplied)
 			}
 			if err := liveClient.Get(ctx, client.ObjectKeyFromObject(m), m); err != nil {
 				t.Fatal(err)
@@ -2741,11 +2751,43 @@ func TestReconcile_PersesDefaultTransition(t *testing.T) {
 					t.Fatalf("promotion must set the condition True and remove pending state, got %s/%s", condition.Status, condition.Reason)
 				}
 			} else {
-				if condition.Status != metav1.ConditionFalse || condition.Reason != tt.reason || result.RequeueAfter != 30*time.Second {
-					t.Fatalf("expected False/%s and a 30s retry, got %s/%s and %s", tt.reason, condition.Status, condition.Reason, result.RequeueAfter)
+				if condition.Status != metav1.ConditionFalse || condition.Reason != tt.reason {
+					t.Fatalf("expected False/%s, got %s/%s", tt.reason, condition.Status, condition.Reason)
+				}
+				if !tt.unreadablePending && result.RequeueAfter != 30*time.Second {
+					t.Fatalf("expected a 30s retry, got %s", result.RequeueAfter)
+				}
+				if tt.priorSettle {
+					assertPersesClearRecentlyStamped(t, m, ds.GetGeneration())
 				}
 			}
 		})
+	}
+}
+
+func assertScopedPersesDatasourceApply(t *testing.T, resource client.Object, namespace string, wantDefault bool) {
+	t.Helper()
+	data, ok := resource.(runtime.Unstructured)
+	if !ok {
+		t.Fatalf("expected unstructured Perses datasource apply, got %T", resource)
+	}
+	isDefault, found, err := unstructured.NestedBool(data.UnstructuredContent(), "spec", "config", persesDatasourceDefaultField)
+	if err != nil || !found || isDefault != wantDefault {
+		t.Fatalf("expected default=%t, got default=%t (found=%t), err=%v", wantDefault, isDefault, found, err)
+	}
+	endpoint, _, err := unstructured.NestedString(data.UnstructuredContent(), "spec", "config", "plugin", "spec", "proxy", "spec", "url")
+	wantEndpoint := "https://data-science-thanos-querier-proxy." + namespace + ".svc.cluster.local:8443"
+	if err != nil || endpoint != wantEndpoint {
+		t.Fatalf("expected scoped endpoint %q, got %q, err=%v", wantEndpoint, endpoint, err)
+	}
+}
+
+func assertPersesClearRecentlyStamped(t *testing.T, m *v1alpha1.Monitoring, generation int64) {
+	t.Helper()
+	pending := mustLoadPersesDemotionPendingEntries(t, m)
+	if len(pending) != 1 || pending[0].SettlingGeneration != generation || pending[0].ClearedAt == nil ||
+		time.Since(pending[0].ClearedAt.Time) >= persesDemotionSettleDelay {
+		t.Fatalf("expected a fresh settle window for generation %d, got %#v", generation, pending)
 	}
 }
 

@@ -21,7 +21,7 @@ spec:
         name: prometheus-web-tls-ca
         certPath: service-ca.crt
   config:
-    default: true
+    default: {{ if index . "PersesPrometheusPromotionWithheld" }}false{{ else }}true{{ end }}
     display:
       name: "Data Science Prometheus"
       description: "Data Science Thanos Querier via namespace-enforcing proxy (requires data-science-metrics-view)"

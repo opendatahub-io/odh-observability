@@ -1301,10 +1301,11 @@ func TestDeployPersesPrometheusIntegration_PromotesAfterSettleWhenAvailableLacks
 	settled.SetGeneration(2)
 	setPersesDatasourceAvailable(t, settled, 0) // no observedGeneration
 	withPersesDemotionPending(t, m, persesDemotionPendingEntry{
-		Name:       persesClusterPrometheusDatasourceName,
-		Generation: 1,
-		Since:      metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - time.Minute)},
-		ClearedAt:  &metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - 30*time.Second)},
+		Name:               persesClusterPrometheusDatasourceName,
+		Generation:         1,
+		Since:              metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - time.Minute)},
+		ClearedAt:          &metav1.Time{Time: time.Now().Add(-persesDemotionSettleDelay - 30*time.Second)},
+		SettlingGeneration: settled.GetGeneration(),
 	})
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(m, settled).Build()
 
@@ -1971,8 +1972,8 @@ func TestDeployPersesPrometheusIntegration_SyncErrorKeepsStampedState(t *testing
 	if err == nil {
 		t.Fatal("the transient lookup failure must fail the reconcile")
 	}
-	if withheld || len(sources) != 0 {
-		t.Fatalf("nothing may be promoted while a pending entry cannot be checked, withheld=%v sources=%d", withheld, len(sources))
+	if !withheld || len(sources) != 0 {
+		t.Fatalf("mark promotion withheld without queuing default templates, withheld=%v sources=%d", withheld, len(sources))
 	}
 	// Read persisted state rather than the in-memory object passed to the action.
 	stored := &v1alpha1.Monitoring{}

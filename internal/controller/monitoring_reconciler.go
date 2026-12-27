@@ -668,9 +668,14 @@ func (r *MonitoringReconciler) renderMonitoringResources(
 		}
 	}
 
-	persesPrometheusWithheld, err := deployPersesPrometheusIntegration(
+	persesPrometheusWithheld, persesErr := deployPersesPrometheusIntegration(
 		ctx, r.Client, monitoring, cm, &sources, persesVersion, persesFound)
-	persesErr := err
+	data["PersesPrometheusPromotionWithheld"] = persesPrometheusWithheld
+	if persesPrometheusWithheld {
+		// Update the namespace-scoped route even while promotion is blocked.
+		// Keeping the legacy endpoint would leave isolation to NetworkPolicy alone.
+		sources = append(sources, src(PersesDatasourcePrometheusTemplate))
+	}
 	if persesErr != nil {
 		// Hold the error the way the storage gate holds its verdict: a Perses
 		// demotion failure (including unreadable pending state) must not brick
