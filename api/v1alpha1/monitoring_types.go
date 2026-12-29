@@ -263,6 +263,45 @@ type UsageLogs struct {
 	// +optional
 	// +kubebuilder:validation:MaxProperties=20
 	Attributes map[string]string `json:"attributes,omitempty"`
+
+	// Queue sizes the disk queue that holds records for the Exporters until each
+	// destination has accepted them. Exporters that support persistent queues are
+	// queued on a PersistentVolume per collector replica, so an accepted record
+	// survives a collector restart and a destination outage. That guarantee applies
+	// only to those exporters: debug and file exporters, kafka exporters, and any
+	// other exporter type the operator has not verified to accept queue settings, do
+	// not receive a persistent queue and keep their configuration as written. Records
+	// sent to a kafka exporter use the exporter's default in-memory queue and are not
+	// durable across a collector restart. The local Loki write is best effort and
+	// does not use it.
+	// Ignored when there are no exporters: the collector then runs without a volume.
+	// +optional
+	Queue *UsageLogsQueue `json:"queue,omitempty"`
+}
+
+// UsageLogsQueue configures the PersistentVolumeClaim each collector replica queues
+// forwarded records on. Switching between "no exporters" and "some exporters" recreates
+// the collector, because the OpenTelemetryCollector mode (deployment vs statefulset)
+// is immutable.
+type UsageLogsQueue struct {
+	// Size is the requested capacity of each replica's volume. Changing it does not
+	// resize existing claims: volumeClaimTemplates are immutable on a StatefulSet.
+	// +optional
+	// +kubebuilder:default="2Gi"
+	// +kubebuilder:validation:MaxLength=16
+	// +kubebuilder:validation:Pattern=`^[1-9][0-9]*(Mi|Gi|Ti)$`
+	Size string `json:"size,omitempty"`
+
+	// StorageClassName selects the storage class for the queue volume. Empty uses
+	// the cluster default. A class that does not exist, or a cluster with no default,
+	// leaves the claim Pending, so the collector pod cannot start and both the local
+	// Loki write and forwarding stop. The claim comes from the StatefulSet's
+	// volumeClaimTemplates, which are immutable: correcting this field does not
+	// update an existing claim, which must be deleted manually.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // LokiStorageConfig defines storage configuration for LokiStack.
