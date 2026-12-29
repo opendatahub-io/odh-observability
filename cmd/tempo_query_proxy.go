@@ -143,9 +143,8 @@ type tempoProxy struct {
 	maxResponseSize        int64
 	accessLog              logr.Logger
 	verifiedProjectStorage bool
-	// upstreamSlots bounds concurrent upstream requests: each one buffers
-	// up to maxResponseSize bytes, so an unbounded fan-out is an unbounded
-	// memory commitment.
+	// upstreamSlots bounds requests holding upstream and projected JSON,
+	// from before the fetch until the downstream write finishes.
 	upstreamSlots chan struct{}
 }
 
@@ -170,7 +169,10 @@ func runTempoQueryProxy(argv []string) error {
 	}
 
 	upstreamURL, err := url.Parse(*upstream)
-	if err != nil || upstreamURL.Scheme == "" || upstreamURL.Host == "" {
+	if err != nil {
+		return fmt.Errorf("parse --upstream URL: %w", err)
+	}
+	if upstreamURL.Scheme == "" || upstreamURL.Host == "" {
 		return fmt.Errorf("invalid --upstream URL %q: missing scheme or host", *upstream)
 	}
 
@@ -208,6 +210,7 @@ func runTempoQueryProxy(argv []string) error {
 		Handler:           p,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		WriteTimeout:      60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -307,12 +310,17 @@ func (p *tempoProxy) serve(w http.ResponseWriter, r *http.Request) {
 		// (/api/v2/search) is deliberately not proxied: it is not required
 		// by the supported clients and its response shape would need its own
 		// isolation review.
+		if r.Method == http.MethodHead && !authz.allowAll {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "HEAD is not supported for project trace search", http.StatusMethodNotAllowed)
+			return
+		}
 		if p.projectReadsAvailable(w, authz) {
-			p.serveSearch(w, r, authz)
+			p.withResponseSlot(w, r, authz, p.serveSearch)
 		}
 	case isTrace:
 		if p.projectReadsAvailable(w, authz) {
-			p.serveTrace(w, r, authz)
+			p.withResponseSlot(w, r, authz, p.serveTrace)
 		}
 	default:
 		// Fail closed: the exposed surface is deliberately minimal. In
@@ -320,6 +328,19 @@ func (p *tempoProxy) serve(w http.ResponseWriter, r *http.Request) {
 		// would reveal foreign service and namespace names.
 		http.Error(w, "not found", http.StatusNotFound)
 	}
+}
+
+func (p *tempoProxy) withResponseSlot(w http.ResponseWriter, r *http.Request, authz tempoProxyAuthzResult, serve func(http.ResponseWriter, *http.Request, tempoProxyAuthzResult)) {
+	wait, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case p.upstreamSlots <- struct{}{}:
+		defer func() { <-p.upstreamSlots }()
+	case <-wait.Done():
+		http.Error(w, "trace query capacity unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	serve(w, r, authz)
 }
 
 func (p *tempoProxy) projectReadsAvailable(w http.ResponseWriter, authz tempoProxyAuthzResult) bool {
@@ -944,7 +965,7 @@ func scopedSearchQuery(callerQuery string, namespaces []string) (string, bool) {
 		return "", false
 	}
 	scope := []string{
-		tempoProxyNamespaceAttribute + " =~ \"" + strings.Join(quotedNamespaces(namespaces), "|") + "\"",
+		tempoProxyNamespaceAttribute + " =~ " + strconv.Quote("^(?:"+strings.Join(quotedNamespaces(namespaces), "|")+")$"),
 		tempoProxyTrustMatcher,
 	}
 	all := make([]string, 0, len(conditions)+len(scope))
@@ -1273,8 +1294,8 @@ func (p *tempoProxy) forward(w http.ResponseWriter, r *http.Request, transform u
 }
 
 // fetchBody performs the upstream call for a request and returns the raw
-// response body and status. It applies the concurrency slot, the response
-// size cap, and the proxy service account authentication.
+// response body and status. It applies the response size cap and the proxy
+// service account authentication. The caller holds a response slot.
 func (p *tempoProxy) fetchBody(r *http.Request) ([]byte, int) {
 	upstreamReq := r.Clone(r.Context())
 	upstreamReq.URL.Scheme = p.upstream.Scheme
@@ -1296,17 +1317,6 @@ func (p *tempoProxy) fetchBody(r *http.Request) ([]byte, int) {
 	// to transparently decode compression.
 	upstreamReq.Header.Set("Accept-Encoding", "identity")
 
-	select {
-	case p.upstreamSlots <- struct{}{}:
-	case <-r.Context().Done():
-		return []byte("upstream unavailable\n"), http.StatusServiceUnavailable
-	}
-	// The slot bounds upstream buffering, not the client write: a slow or
-	// stalled client must not hold it. Released after the body is read (and
-	// on every early return below).
-	releaseSlot := sync.OnceFunc(func() { <-p.upstreamSlots })
-	defer releaseSlot()
-
 	resp, err := p.upstreamClient.Do(upstreamReq)
 	if err != nil {
 		return []byte("upstream unavailable\n"), http.StatusBadGateway
@@ -1314,7 +1324,6 @@ func (p *tempoProxy) fetchBody(r *http.Request) ([]byte, int) {
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, p.maxResponseSize+1))
-	releaseSlot()
 	if err != nil {
 		return []byte("upstream read error\n"), http.StatusBadGateway
 	}

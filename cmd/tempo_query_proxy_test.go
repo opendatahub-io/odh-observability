@@ -252,7 +252,7 @@ func TestProxyServeHTTP(t *testing.T) {
 			t.Fatalf("upstream path = %q", *upstreamPath)
 		}
 		got := upstreamQuery.Get("q")
-		want := `{ resource.k8s.namespace.name =~ "project-a" && resource.odh_collector_attributed = true }`
+		want := `{ resource.k8s.namespace.name =~ "^(?:project-a)$" && resource.odh_collector_attributed = true }`
 		if got != want {
 			t.Fatalf("upstream q = %q, want %q", got, want)
 		}
@@ -365,14 +365,14 @@ func TestScopedSearchQuery(t *testing.T) {
 			name:       "empty query becomes the bare scope",
 			traceQL:    "",
 			namespaces: []string{"project-a"},
-			want:       `{ resource.k8s.namespace.name =~ "project-a" && ` + trust + ` }`,
+			want:       `{ resource.k8s.namespace.name =~ "^(?:project-a)$" && ` + trust + ` }`,
 			ok:         true,
 		},
 		{
 			name:       "empty span set is scoped",
 			traceQL:    "{}",
 			namespaces: []string{"project-a"},
-			want:       `{ resource.k8s.namespace.name =~ "project-a" && ` + trust + ` }`,
+			want:       `{ resource.k8s.namespace.name =~ "^(?:project-a)$" && ` + trust + ` }`,
 			ok:         true,
 		},
 		{
@@ -382,7 +382,7 @@ func TestScopedSearchQuery(t *testing.T) {
 			name:       "caller predicates are conjoined per span",
 			traceQL:    `{ resource.service.name = "my-svc" }`,
 			namespaces: []string{"project-a", "project-b"},
-			want:       `{ resource.service.name = "my-svc" && resource.k8s.namespace.name =~ "project-a|project-b" && ` + trust + ` }`,
+			want:       `{ resource.service.name = "my-svc" && resource.k8s.namespace.name =~ "^(?:project-a|project-b)$" && ` + trust + ` }`,
 			ok:         true,
 		},
 		{
@@ -394,7 +394,7 @@ func TestScopedSearchQuery(t *testing.T) {
 			name:       "regex metacharacters in namespace names are quoted",
 			traceQL:    `{}`,
 			namespaces: []string{"a.b", "c+d"},
-			want:       `{ resource.k8s.namespace.name =~ "a\.b|c\+d" && ` + trust + ` }`,
+			want:       `{ resource.k8s.namespace.name =~ "^(?:a\\.b|c\\+d)$" && ` + trust + ` }`,
 			ok:         true,
 		},
 		{
@@ -939,6 +939,29 @@ func TestProxyOversizedRestrictedTraceMatchesAbsent(t *testing.T) {
 	}
 }
 
+func TestTempoResponseSlotCoversResponseWrite(t *testing.T) {
+	p := &tempoProxy{upstreamSlots: make(chan struct{}, 1)}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	p.withResponseSlot(httptest.NewRecorder(), req, tempoProxyAuthzResult{}, func(w http.ResponseWriter, r *http.Request, _ tempoProxyAuthzResult) {
+		if len(p.upstreamSlots) != 1 {
+			t.Fatal("response handler did not hold a slot")
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		cancel()
+		rec := httptest.NewRecorder()
+		p.withResponseSlot(rec, r.WithContext(ctx), tempoProxyAuthzResult{}, func(http.ResponseWriter, *http.Request, tempoProxyAuthzResult) {
+			t.Fatal("a second request acquired the occupied slot")
+		})
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("second request status = %d, want 503", rec.Code)
+		}
+		p.writeResponse(w, http.StatusOK, []byte(`{"traces":[]}`))
+	})
+	if len(p.upstreamSlots) != 0 {
+		t.Fatal("response slot was not released after writing")
+	}
+}
+
 func TestProxyServeHTTPAccessControl(t *testing.T) {
 	fx := newTempoProxyFixture(t)
 	p, do, upstream := fx.p, fx.do, fx.upstream
@@ -982,6 +1005,16 @@ func TestProxyServeHTTPAccessControl(t *testing.T) {
 		p.ServeHTTP(rec, req)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("status = %d, want 405", rec.Code)
+		}
+	})
+
+	t.Run("HEAD on project search is rejected", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/api/traces/v1/redhat-ods-monitoring/tempo/api/search", nil)
+		req.Header.Set("Authorization", "Bearer user-token")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+			t.Fatalf("status = %d, Allow = %q; want 405 with Allow: GET", rec.Code, rec.Header().Get("Allow"))
 		}
 	})
 

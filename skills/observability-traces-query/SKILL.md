@@ -29,13 +29,19 @@ The caller needs:
 - Python 3.11 or newer;
 - the OpenShift CLI, with access to the cluster for fresh endpoint discovery;
 - a validated inventory from `observability-endpoint-discovery`;
-- network access to the selected ready Tempo gateway;
+- network access to the selected ready Tempo gateway or Monolithic query proxy;
 - an already-authorized bearer token when the inventory reports
   `auth: "caller-bearer"`; and
 - the service CA bundle when the inventory reports `tls: "service-ca"`.
 
 The skill accepts the token only through `--bearer-token-env` and the CA only
 through `--ca-file`. It never obtains credentials or disables TLS verification.
+
+Tempo Monolithic project readers must use `data-science-tempo-query-proxy`,
+not the direct gateway used in the cluster-wide example below. The proxy
+supports v1 search and get-by-ID. For project reads, TraceQL is limited to an
+empty spanset or a single equality on `resource.service.name` or
+`resource.k8s.namespace.name`. V2 search and tag discovery are not supported.
 
 ## Workflow
 

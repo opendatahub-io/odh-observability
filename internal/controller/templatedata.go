@@ -90,6 +90,8 @@ const (
 	tempoStackGatewayServiceName      = "tempo-data-science-tempostack-gateway"
 	tempoStackGatewayOTLPPort         = 8090
 	tempoStackGatewayHTTPPort         = 8080
+	tempoQueryProxyServiceName        = "data-science-tempo-query-proxy"
+	tempoQueryProxyHTTPSPort          = 8443
 
 	defaultKorrel8rCPURequest         = "50m"
 	defaultKorrel8rMemoryRequest      = "64Mi"
@@ -859,8 +861,8 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayHTTPPort, namespace)
 		// User-facing queries (Perses) go through the tempo query proxy, which
 		// enforces per-user namespace isolation.
-		templateData["TempoPersesQueryEndpoint"] = fmt.Sprintf("https://data-science-tempo-query-proxy.%s.svc.cluster.local:8443/api/traces/v1/%s/tempo",
-			namespace, namespace)
+		templateData["TempoPersesQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:%d/api/traces/v1/%s/tempo",
+			tempoQueryProxyServiceName, namespace, tempoQueryProxyHTTPSPort, namespace)
 		templateData["Size"] = traces.Storage.Size
 	case v1alpha1.StorageBackendS3, v1alpha1.StorageBackendGCS:
 		templateData["TempoGatewayService"] = tempoStackGatewayServiceName

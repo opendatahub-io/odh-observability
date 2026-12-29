@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -322,6 +323,7 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 	foreignTID := fmt.Sprintf("%016x%016x", nowNano+2, nowNano+3)
 	mixedTID := fmt.Sprintf("%016x%016x", nowNano+4, nowNano+5)
 	ownSpanID := fmt.Sprintf("%016x", nowNano)
+	ownChildSpanID := fmt.Sprintf("%016x", nowNano+1)
 	foreignSpanID := fmt.Sprintf("%016x", nowNano+2)
 	rootSpanID := fmt.Sprintf("%016x", nowNano+4)
 	childSpanID := fmt.Sprintf("%016x", nowNano+5)
@@ -382,7 +384,7 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 		foreignService, foreignTID, mixedTID, foreignSpanID, childSpanID, rootSpanID)
 
 	script := buildTempoRBACProbeScript(tc.MonitoringNamespace, ownNS, foreignNS,
-		ownService, foreignService, mixedService, ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID,
+		ownService, foreignService, mixedService, ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, ownChildSpanID,
 		fmt.Sprintf("https://%s-headless.%s.svc.cluster.local:4318/v1/traces",
 			OpenTelemetryCollectorServiceName, tc.MonitoringNamespace))
 
@@ -435,6 +437,9 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 	}
 	ownSpan := probeTraceSpan{namespace: ownNS}
 	foreignSpan := probeTraceSpan{namespace: foreignNS}
+	assertTempoProbeTrace(t, logs, "own-parent-child", ownTID, map[string]probeTraceSpan{
+		ownSpanID: ownSpan, ownChildSpanID: {namespace: ownNS, parent: ownSpanID},
+	})
 	assertTempoProbeTrace(t, logs, "control", mixedTID, map[string]probeTraceSpan{
 		rootSpanID: ownSpan, childSpanID: {namespace: foreignNS, parent: rootSpanID},
 	})
@@ -562,7 +567,7 @@ func (tc *MonitoringTestCtx) ensureTempoProxyProbeNetworkPolicy(t *testing.T, na
 // meaningless. A crafted early-closing query must be rejected, and
 // denied/unauthenticated callers get 403/401.
 func buildTempoRBACProbeScript(
-	monitoringNamespace, ownNS, foreignNS, ownService, foreignService, mixedService, ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, collectorURL string,
+	monitoringNamespace, ownNS, foreignNS, ownService, foreignService, mixedService, ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, ownChildSpanID, collectorURL string,
 ) string {
 	return fmt.Sprintf(`set -eu
 fail() { printf 'FAILED: %%s\n' "$1" | tee /dev/termination-log; exit 1; }
@@ -586,12 +591,17 @@ root_sid=%q
 child_sid=%q
 
 own_sid=%q
+own_child_sid=%q
 
 push_trace() {
-  ns_label="$1"; svc="$2"; tid="$3"; label="$4"; sid="$5"
+  ns_label="$1"; svc="$2"; tid="$3"; label="$4"; sid="$5"; child="${6:-}"
   now=$(date +%%s)
   start="${now}000000000"
   end="${now}120000000"
+  child_json=''
+  if [ -n "$child" ]; then
+    child_json=$(printf ',{"traceId":"%%s","spanId":"%%s","parentSpanId":"%%s","name":"e2e-own-child","kind":1,"startTimeUnixNano":"%%s","endTimeUnixNano":"%%s"}' "$tid" "$child" "$sid" "$start" "$end")
+  fi
   body=$(cat <<EOF
 {"resourceSpans":[
  {"resource":{"attributes":[
@@ -599,7 +609,7 @@ push_trace() {
    {"key":"service.name","value":{"stringValue":"$svc"}}]},
   "scopeSpans":[{"scope":{"name":"s"},"spans":[
    {"traceId":"$tid","spanId":"$sid","name":"e2e-$label","kind":1,
-    "startTimeUnixNano":"$start","endTimeUnixNano":"$end"}]}]}]}
+    "startTimeUnixNano":"$start","endTimeUnixNano":"$end"}$child_json]}]}]}
 EOF
 )
   code=$(curl --noproxy '*' -sS --max-time 20 --cacert "$ca" \
@@ -637,7 +647,7 @@ emit() { printf 'MIXED %%s ' "$1"; base64 < "$2" | tr -d '\n'; printf '\n'; }
 own_ok=0
 status=000
 for attempt in $(seq 1 20); do
-  push_trace "$foreign_ns" "$own_svc" "$own_tid" "own" "$own_sid" || true
+  push_trace "$foreign_ns" "$own_svc" "$own_tid" "own" "$own_sid" "$own_child_sid" || true
   for _ in $(seq 1 6); do
     status=$(search "$VIEW_TOKEN" /tmp/ownbody '{}')
     if [ "$status" = 200 ] && grep -q "$own_tid" /tmp/ownbody; then own_ok=1; break; fi
@@ -788,6 +798,7 @@ code=$(curl --noproxy '*' -sS --max-time 30 --cacert "$ca" \
   "$base/api/v2/search/tag/resource.service.name/values") || fail "tag values transport"
 [ "$code" = 404 ] || fail "tag values got HTTP $code want 404"
 
+emit own-parent-child /tmp/own-trace.body
 emit control /tmp/mixed-admin.body
 emit own /tmp/mixed-trace.body
 emit foreign /tmp/mixed-trace-fx.body
@@ -797,7 +808,7 @@ emit foreign-search /tmp/mixed-fx.body
 echo PROBE_OK
 `, tempoQueryProxyServiceName, monitoringNamespace, monitoringNamespace,
 		collectorURL, ownNS, foreignNS, ownService, foreignService, mixedService,
-		ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID)
+		ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, ownChildSpanID)
 }
 
 // createTempoRBACIngestPod runs the foreign-namespace ingester: it pushes
@@ -843,6 +854,72 @@ func (tc *MonitoringTestCtx) createTempoRBACIngestPod(t *testing.T, name, namesp
 	t.Cleanup(func() {
 		tc.DeleteResource(WithMinimalObject(gvk.Pod, types.NamespacedName{Name: name, Namespace: namespace}), WithIgnoreNotFound(true))
 	})
+}
+
+// TestTempoRBACForeignIngestPayloads exercises the rendered shell without a
+// cluster. In particular it catches a malformed JSON body before the probe
+// can spend minutes waiting for a trace the collector never accepted.
+func TestTempoRBACForeignIngestPayloads(t *testing.T) {
+	t.Parallel()
+	// Capture curl's --data-binary argument and finish after one loop iteration.
+	const capture = `
+curl() {
+  while [ "$#" -gt 1 ]; do
+    if [ "$1" = --data-binary ]; then
+      printf '%s' "$2" >&2
+      printf '\n--end-payload--\n' >&2
+      printf '200'
+      return 0
+    fi
+    shift
+  done
+  return 1
+}
+sleep() { exit 0; }
+`
+	const rootID = "1111111111111111"
+	const foreignID = "2222222222222222"
+	const childID = "3333333333333333"
+	const foreignTraceID = "11111111111111111111111111111111"
+	const mixedTraceID = "22222222222222222222222222222222"
+	script := buildTempoRBACIngestScript("wrong-project", "foreign-service", foreignTraceID, mixedTraceID,
+		foreignID, childID, rootID, "https://collector.invalid/v1/traces")
+	cmd := exec.Command("sh", "-c", capture+script)
+	stderr := new(strings.Builder)
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("render ingest payloads: %v (%s)", err, stderr)
+	}
+	bodies := strings.Split(strings.TrimSuffix(stderr.String(), "\n--end-payload--\n"), "\n--end-payload--\n")
+	want := []struct{ trace, span, parent string }{
+		{foreignTraceID, foreignID, ""}, {mixedTraceID, childID, rootID},
+	}
+	if len(bodies) != len(want) {
+		t.Fatalf("expected two OTLP posts, got %d: %s", len(bodies), stderr)
+	}
+	for i, body := range bodies {
+		var doc struct {
+			ResourceSpans []struct {
+				ScopeSpans []struct {
+					Spans []struct {
+						TraceID      string `json:"traceId"`
+						SpanID       string `json:"spanId"`
+						ParentSpanID string `json:"parentSpanId"`
+					} `json:"spans"`
+				} `json:"scopeSpans"`
+			} `json:"resourceSpans"`
+		}
+		if err := json.Unmarshal([]byte(body), &doc); err != nil {
+			t.Fatalf("POST %d is malformed: %v", i+1, err)
+		}
+		if len(doc.ResourceSpans) != 1 || len(doc.ResourceSpans[0].ScopeSpans) != 1 || len(doc.ResourceSpans[0].ScopeSpans[0].Spans) != 1 {
+			t.Fatalf("POST %d must contain one OTLP span: %s", i+1, body)
+		}
+		span := doc.ResourceSpans[0].ScopeSpans[0].Spans[0]
+		if got := (struct{ trace, span, parent string }{span.TraceID, span.SpanID, span.ParentSpanID}); got != want[i] {
+			t.Fatalf("POST %d identity = %+v, want %+v", i+1, got, want[i])
+		}
+	}
 }
 
 // buildTempoRBACIngestScript renders the foreign-namespace ingester loop: it

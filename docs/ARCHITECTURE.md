@@ -280,7 +280,7 @@ All templates are embedded via `//go:embed` and rendered with Go's `text/templat
 | Template | Resources Created |
 |----------|-------------------|
 | `tempo-monolithic.tmpl.yaml` | TempoMonolithic CR (PV backend); `query.rbac.enabled=true` for gateway-side attribute redaction |
-| `tempo-stack.tmpl.yaml` | TempoStack CR (S3/GCS backend); `template.gateway.rbac.enabled=true` |
+| `tempo-stack.tmpl.yaml` | TempoStack CR (S3/GCS backend); existing gateway behavior unchanged |
 | `tempo-traces-rbac.tmpl.yaml` | `data-science-traces-view` aggregated ClusterRole (project Stage-1) |
 | `data-science-tempo-query-proxy.tmpl.yaml` | Tempo query proxy: ServiceAccount, upstream Stage-1 ClusterRole/ClusterRoleBinding, Deployment, Service, NetworkPolicy, Route |
 | `instrumentation.tmpl.yaml` | Instrumentation CR for auto-instrumentation |
@@ -307,7 +307,11 @@ the metrics lane's kube-rbac-proxy + prom-label-proxy pair:
   gateway access. The `odh-observability.io` group is only ever evaluated by
   the query proxy. Genuine cluster-wide readers keep tenant-wide access
   through the gateway Route via their own
-  `get tempo.grafana.com/<tenant>` grant.
+  `get tempo.grafana.com/<tenant>` grant. Existing cluster-wide bindings to
+  `admin`, `edit`, or `view` inherit the project permission in all projects
+  visible to the caller; they do not gain the gateway grant. Authorization
+  matches namespace names, not UIDs: reusing a name while its old traces are
+  retained can make those traces visible to the replacement project.
 - `data-science-tempo-query-proxy.tmpl.yaml` runs the `tempo-query-proxy`
   subcommand of the operator image. It authenticates the caller's bearer
   token and resolves their scope: a cluster-scoped SelfSubjectAccessReview
