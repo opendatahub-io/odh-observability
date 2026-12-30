@@ -55,6 +55,8 @@ const (
 	envTestUpgradeReport            = "E2E_TEST_UPGRADE_REPORT"
 	envTestAIGridEnabled            = "E2E_TEST_AI_GRID_ENABLED"
 	envTestAIGridConfig             = "E2E_TEST_AI_GRID_CONFIG"
+	envTestRequireDownstreamImage   = "E2E_TEST_REQUIRE_DOWNSTREAM_IMAGE"
+	envTestDownstreamImage          = "E2E_TEST_DOWNSTREAM_IMAGE"
 )
 
 // TestPackages is set at build time via -ldflags.
@@ -276,6 +278,8 @@ func EnvTestFlags() []string {
 		envTestUpgradeReport:            "-upgrade-report",
 		envTestAIGridEnabled:            "-ai-grid-enabled",
 		envTestAIGridConfig:             "-ai-grid-config",
+		envTestRequireDownstreamImage:   "-require-downstream-image",
+		envTestDownstreamImage:          "-downstream-image",
 	}
 
 	var flags []string
