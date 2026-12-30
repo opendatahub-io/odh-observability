@@ -56,6 +56,8 @@ const (
 	AlertmanagerRouteTemplate                        = "resources/alertmanager-route.tmpl.yaml"
 	TempoMonolithicTemplate                          = "resources/tempo-monolithic.tmpl.yaml"
 	TempoStackTemplate                               = "resources/tempo-stack.tmpl.yaml"
+	TempoTracesRBACTemplate                          = "resources/tempo-traces-rbac.tmpl.yaml"
+	TempoQueryProxyTemplate                          = "resources/data-science-tempo-query-proxy.tmpl.yaml"
 	OpenTelemetryCollectorTemplate                   = "resources/opentelemetry-collector.tmpl.yaml"
 	CollectorServiceMonitorsTemplate                 = "resources/collector-servicemonitors.tmpl.yaml"
 	CollectorMonitorServiceTemplate                  = "resources/collector-monitor-service.tmpl.yaml"
@@ -126,7 +128,7 @@ const (
 	legacyPersesDatasourceServiceAccount           = "data-science-prometheus-cluster-proxy"
 
 	PersesTempoDatasourceName = "tempo-datasource"
-	PersesTempoDashboardName  = "data-science-tempo-traces"
+	PersesTempoDashboardName  = "dashboard-data-science-tempo-traces"
 
 	defaultMonitoringNamespace           = "opendatahub"
 	clusterLoggingNamespace              = "openshift-logging"
@@ -289,9 +291,20 @@ func deployTracingStack(
 	}
 
 	cm.MarkTrue(conditions.ConditionTempoAvailable)
-	*sources = append(*sources, src(tempoTemplate), src(TempoRouteTemplate))
+	*sources = append(*sources,
+		src(tempoTemplate),
+		src(TempoServiceCAConfigMapTemplate),
+		src(TempoRouteTemplate),
+	)
 	if tempoGVK == gvk.TempoMonolithic {
-		*sources = append(*sources, src(TempoMonolithicNetworkPolicyTemplate))
+		// The per-user namespace isolation (traces Stage-1 + tempo query
+		// proxy) ships for Tempo Monolithic only (RHAI-133383); TempoStack
+		// deployments keep their existing gateway-only behavior.
+		*sources = append(*sources,
+			src(TempoTracesRBACTemplate),
+			src(TempoQueryProxyTemplate),
+			src(TempoMonolithicNetworkPolicyTemplate),
+		)
 	}
 	return nil
 }

@@ -45,6 +45,15 @@ rules:
     resources: ["{{ include "odh-observability.monitoringNamespace" . }}"]
     resourceNames: ["traces"]
     verbs: ["create", "get"]
+  # Tempo traces project Stage-1 (operator must hold what it grants: creating
+  # the aggregated data-science-traces-view ClusterRole requires this exact
+  # permission, or the API server rejects it as escalation). The
+  # odh-observability.io group is a virtual permission evaluated only by the
+  # tempo query proxy, never by the Tempo gateway.
+  - apiGroups: ["odh-observability.io"]
+    resources: ["{{ include "odh-observability.monitoringNamespace" . }}"]
+    resourceNames: ["traces"]
+    verbs: ["get"]
   # OpenTelemetry
   - apiGroups: ["opentelemetry.io"]
     resources: ["opentelemetrycollectors", "instrumentations"]
@@ -94,6 +103,8 @@ rules:
       - data-science-collector-mlflow-trace-export
       - data-science-collector-tempo-trace-export
       - data-science-metrics-view
+      - data-science-tempo-query-proxy
+      - data-science-traces-view
       - data-science-usage-logs-processor
       - generate-processors-cluster-prometheus-reader
       - generate-processors-role
@@ -113,6 +124,7 @@ rules:
       - data-science-prometheus-cluster-proxy-auth-delegator
       - data-science-prometheus-namespace-proxy
       - data-science-prometheus-namespace-proxy-auth-delegator
+      - data-science-tempo-query-proxy
       - data-science-thanos-querier-proxy
       - data-science-thanos-querier-proxy-auth-delegator
       - data-science-usage-logs-processor

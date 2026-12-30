@@ -56,6 +56,9 @@ func monitoringTestSuite(t *testing.T) {
 
 	monitoringServiceCtx.ensurePrerequisites(t)
 
+	// Run before any other phase that can create and retain Tempo storage.
+	t.Run("Tempo project trace isolation", monitoringServiceCtx.ValidateTracesProjectRBAC)
+
 	t.Run("Baseline without metrics", func(t *testing.T) {
 		phaseCtx := monitoringServiceCtx.WithT(t)
 		t.Cleanup(phaseCtx.resetMonitoringConfigToManaged)
@@ -578,9 +581,10 @@ func (tc *MonitoringTestCtx) ValidateOpenTelemetryCollectorConfigurations(t *tes
 			},
 			monitoringCondition: jq.Match(`.spec.traces != null`),
 			validation: jq.Match(`
-				(.spec.config.exporters | has("debug") and has("%s") and has("%s")) and
-				(.spec.config.service.pipelines.traces.exporters | contains(["debug", "%s", "%s"]))
-			`, OtlpHttpCustomExporter, OtlpTempoExporter, OtlpHttpCustomExporter, OtlpTempoExporter),
+				(.spec.config.exporters | has("%s") and has("%s")) and
+				(.spec.config.service.pipelines.traces.exporters == ["%s"]) and
+				(.spec.config.service.pipelines."traces/external".exporters == ["%s"])
+			`, OtlpHttpCustomExporter, OtlpTempoExporter, OtlpTempoExporter, OtlpHttpCustomExporter),
 		},
 	}
 
@@ -2540,8 +2544,8 @@ func (tc *MonitoringTestCtx) ValidatePersesDatasourceConfiguration(t *testing.T)
 		withMonitoringTraces(TracesStorageBackendPV, "", "", ""),
 	)
 
-	expectedTempoEndpoint := fmt.Sprintf("https://tempo-data-science-tempomonolithic-gateway.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
-		tc.MonitoringNamespace, tc.MonitoringNamespace)
+	expectedTempoEndpoint := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/api/traces/v1/%s/tempo",
+		tempoQueryProxyServiceName, tc.MonitoringNamespace, tc.MonitoringNamespace)
 
 	tc.EnsureResourceExists(
 		WithMinimalObject(gvk.PersesDatasource, types.NamespacedName{Name: "tempo-datasource", Namespace: tc.MonitoringNamespace}),

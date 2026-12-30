@@ -196,7 +196,10 @@ func (tc *MonitoringTestCtx) ValidateTempoGatewayTenantConfiguration(t *testing.
 			jq.Match(`.spec.config.exporters."otlp/tempo".auth.authenticator == "bearertokenauth"`),
 			jq.Match(`.spec.config.exporters."otlp/tempo".headers."X-Scope-OrgID" == "%s"`, tc.MonitoringNamespace),
 			jq.Match(`.spec.config.service.pipelines.traces.receivers | contains(["otlp"])`),
-			jq.Match(`.spec.config.service.pipelines.traces.processors | contains(["memory_limiter", "k8sattributes", "resourcedetection", "batch"])`),
+			jq.Match(`.spec.config.service.pipelines.traces.processors == [
+				"memory_limiter", "transform/sanitize_trace_identity", "k8sattributes/otlp",
+				"transform/mark_trace_trust", "resourcedetection", "batch"
+			]`),
 			jq.Match(`.spec.config.service.pipelines.traces.exporters | contains(["otlp/tempo"])`),
 		)),
 		WithCustomErrorMsg("trace collector must forward through the TLS Tempo gateway with the active tenant"),

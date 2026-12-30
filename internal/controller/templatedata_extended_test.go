@@ -1266,6 +1266,37 @@ func TestBuildTemplateData_BasicNoFeatures(t *testing.T) {
 	if data["PersesAPIVersion"] != "v1alpha2" {
 		t.Errorf("PersesAPIVersion: want 'v1alpha2', got %v", data["PersesAPIVersion"])
 	}
+	if data["TempoVerifiedProjectStorage"] != false {
+		t.Errorf("TempoVerifiedProjectStorage: want false without the annotation, got %v", data["TempoVerifiedProjectStorage"])
+	}
+}
+
+func TestBuildTemplateData_TempoVerifiedProjectStorageAnnotation(t *testing.T) {
+	s := newTestScheme(t)
+	cli := fake.NewClientBuilder().WithScheme(s).Build()
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.SetAnnotations(map[string]string{tempoVerifiedProjectStorageAnnotation: "true"})
+	data, err := buildTemplateData(context.Background(), cli, m, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if data["TempoVerifiedProjectStorage"] != true {
+		t.Errorf("TempoVerifiedProjectStorage: want true with the annotation, got %v", data["TempoVerifiedProjectStorage"])
+	}
+
+	// Any other value keeps project reads fail-closed.
+	for _, v := range []string{"", "false", "TRUE", "1"} {
+		m := newMonitoring(v1alpha1.MonitoringInstanceName)
+		m.SetAnnotations(map[string]string{tempoVerifiedProjectStorageAnnotation: v})
+		data, err := buildTemplateData(context.Background(), cli, m, "")
+		if err != nil {
+			t.Fatalf("unexpected error for %q: %v", v, err)
+		}
+		if data["TempoVerifiedProjectStorage"] != false {
+			t.Errorf("TempoVerifiedProjectStorage: want false for annotation %q, got %v", v, data["TempoVerifiedProjectStorage"])
+		}
+	}
 }
 
 func TestBuildTemplateData_UsesConfiguredGatewayNamespace(t *testing.T) {

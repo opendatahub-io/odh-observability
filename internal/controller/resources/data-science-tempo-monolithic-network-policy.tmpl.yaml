@@ -45,6 +45,15 @@ spec:
           port: 4317
         - protocol: TCP
           port: 4318
+    # The tempo query proxy reads traces through the Tempo gateway query
+    # endpoint on behalf of authorized project users.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: data-science-tempo-query-proxy
+      ports:
+        - protocol: TCP
+          port: 8080
     # Prometheus scrapes the Tempo metrics endpoint.
     - from:
         - podSelector:
@@ -54,12 +63,11 @@ spec:
       ports:
         - protocol: TCP
           port: 3200
-    # Perses reads traces through the Tempo gateway query endpoint.
+    # Korrel8r keeps the direct gateway path. Perses uses the query proxy.
     - from:
         - podSelector:
             matchLabels:
-              instance: data-science-perses
-              app.kubernetes.io/name: data-science-perses
+              app.kubernetes.io/name: korrel8r
       ports:
         - protocol: TCP
           port: 8080

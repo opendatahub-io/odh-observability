@@ -316,8 +316,14 @@ Use the exact namespace value as the Tempo tenant. Common query paths include
 `/api/search` below that base and the Tempo trace lookup APIs. For direct gateway
 requests, preserve the tenant path and send `X-Scope-OrgID: MONITORING_NAMESPACE`
 when the gateway requires the tenant header. Use the service CA and caller
-authorization. There is no Route created by this operator for Tempo; use a
-permitted in-cluster caller or report a port-forward fallback.
+authorization. The operator also creates `data-science-tempo-route` for
+cluster-wide readers; verify the Route is admitted before advertising it.
+
+On Tempo Monolithic, project readers use `data-science-tempo-query-proxy`
+(HTTPS Service port `8443`) or the admitted
+`data-science-tempo-query-proxy-route`, with the same tenant path. Verify that
+project reads are enabled and use the caller's bearer token. Do not substitute
+the direct gateway when the caller has only project access.
 
 ### 7. Discover Perses and its configured datasources
 
@@ -358,8 +364,8 @@ The expected RHOAI datasource roles are:
   requires `namespace=`.
 - `cluster-prometheus-datasource` — cluster-wide OpenShift metrics via `:9091`;
   caller RBAC applies.
-- `tempo-datasource` — RHOAI Tempo query gateway with the monitoring namespace
-  tenant.
+- `tempo-datasource` — Tempo query proxy for Monolithic, or direct gateway for
+  TempoStack, with the monitoring namespace tenant.
 
 Treat deployed datasource URLs as corroboration and dashboard routing. The
 direct, authorized endpoint records discovered in the previous steps remain the

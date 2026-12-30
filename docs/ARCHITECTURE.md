@@ -234,7 +234,7 @@ Action functions run sequentially in a fixed order. Each function checks whether
 | 2 | `deployOperatorMonitoring` | Always | `PrometheusRule` | None | operator-prometheusrules |
 | 3 | `deployMonitoringAdmissionPolicies` | Always | None | None | monitoring-admission-policies |
 | 4 | `deployMonitoringStackWithQuerierAndRestrictions` | `spec.metrics` | `MonitoringStack`, `ThanosQuerier` | `MonitoringStackAvailable`, `ThanosQuerierAvailable` | 14 templates (see inventory) |
-| 5 | `deployTracingStack` | `spec.traces` | `TempoMonolithic`/`TempoStack`, `Instrumentation` | `TempoAvailable`, `InstrumentationAvailable` | Tempo template + instrumentation |
+| 5 | `deployTracingStack` | `spec.traces` | `TempoMonolithic`/`TempoStack`, `Instrumentation` | `TempoAvailable`, `InstrumentationAvailable` | Tempo template, traces RBAC, query proxy, Route (+ NetworkPolicy for monolithic) |
 | 6 | `deployOpenTelemetryCollector` | `spec.metrics` or `spec.traces` | `OpenTelemetryCollector` | `OpenTelemetryCollectorAvailable` (current-generation `Ready=True`) | collector, RBAC, ServiceMonitors, Prometheus service |
 | 7 | `deployDCGMExporterDependency` | `spec.metrics` with the built-in DCGM scrape enabled | `Service`, `EndpointSlice`, `OperatorCondition`/`ClusterExtension` (GPU Operator) | `DCGMExporterAvailable` | None -- condition-only check; the collector gates its own scrape job |
 | 8 | `deployAlerting` | `spec.alerting` | `PrometheusRule` | `AlertingAvailable` | None -- condition-only check |
@@ -279,10 +279,120 @@ All templates are embedded via `//go:embed` and rendered with Go's `text/templat
 
 | Template | Resources Created |
 |----------|-------------------|
-| `tempo-monolithic.tmpl.yaml` | TempoMonolithic CR (PV backend) |
-| `tempo-stack.tmpl.yaml` | TempoStack CR (S3/GCS backend) |
+| `tempo-monolithic.tmpl.yaml` | TempoMonolithic CR (PV backend); `query.rbac.enabled=true` for gateway-side attribute redaction |
+| `tempo-stack.tmpl.yaml` | TempoStack CR (S3/GCS backend); existing gateway behavior unchanged |
+| `tempo-traces-rbac.tmpl.yaml` | `data-science-traces-view` aggregated ClusterRole (project Stage-1) |
+| `data-science-tempo-query-proxy.tmpl.yaml` | Tempo query proxy: ServiceAccount, upstream Stage-1 ClusterRole/ClusterRoleBinding, Deployment, Service, NetworkPolicy, Route |
 | `instrumentation.tmpl.yaml` | Instrumentation CR for auto-instrumentation |
 | `tempo-service-ca-configmap.tmpl.yaml` | CA ConfigMap for Tempo TLS |
+
+### Trace query RBAC and namespace isolation
+
+Tempo's OpenShift gateway (Observatorium API) authorizes the whole tenant with
+a **cluster-scoped** SubjectAccessReview on `get tempo.grafana.com/<tenant>
+named traces`, and its optional query RBAC (`--traces.query-rbac`) only
+**redacts** span attributes by `k8s.namespace.name` — foreign traces,
+trace IDs, `service.name` and `k8s.namespace.name` remain visible by design.
+Neither mechanism provides the namespace isolation project users need, so
+`odh-observability` enforces it with a query proxy, the Tempo counterpart of
+the metrics lane's kube-rbac-proxy + prom-label-proxy pair:
+
+- `tempo-traces-rbac.tmpl.yaml` aggregates the **project Stage-1** — `get`
+  on `odh-observability.io/<tenant>`/`traces` — into OpenShift
+  `admin`/`edit`/`view` (no ClusterRoleBinding). This permission is
+  deliberately NOT the gateway's SAR shape: RBAC aggregation cannot be
+  scoped to namespaced bindings, so aggregating the gateway's own
+  `tempo.grafana.com` shape would also expand every existing
+  ClusterRoleBinding of admin/edit/view into direct, unfiltered tenant-wide
+  gateway access. The `odh-observability.io` group is only ever evaluated by
+  the query proxy. Genuine cluster-wide readers keep tenant-wide access
+  through the gateway Route via their own
+  `get tempo.grafana.com/<tenant>` grant. Existing cluster-wide bindings to
+  `admin`, `edit`, or `view` inherit the project permission in all projects
+  visible to the caller; they do not gain the gateway grant. Authorization
+  matches namespace names, not UIDs: reusing a name while its old traces are
+  retained can make those traces visible to the replacement project.
+- `data-science-tempo-query-proxy.tmpl.yaml` runs the `tempo-query-proxy`
+  subcommand of the operator image. It authenticates the caller's bearer
+  token and resolves their scope: a cluster-scoped SelfSubjectAccessReview
+  in the gateway's own shape detects cluster-wide access (no filtering),
+  and an authorization-filtered project list plus a namespaced
+  SelfSubjectAccessReview per project against the project Stage-1 keeps
+  only namespaces the caller is actually entitled to. Restricted search
+  queries are rebuilt as ONE TraceQL span set: the caller's conditions,
+  a `resource.k8s.namespace.name =~ "<allowed>"` matcher and a
+  `resource.odh_collector_attributed = true` trust matcher are conjoined
+  with `&&`, so every caller predicate, the scope and the trust requirement
+  apply to the same span and only authorized, trusted spans can match.
+  Only the dashboard's empty spanset and single equality predicates on
+  `resource.service.name` or `resource.k8s.namespace.name` are accepted.
+  Trace-wide expressions are rejected before forwarding. Tempo 2.10 search
+  serializes each matched span's attributes by bare name. Inside the verified
+  ingestion boundary, the Monolithic collector reserves the identity keys
+  in resource, instrumentation-scope and span attributes before setting them
+  on the resource only. The proxy rejects missing, duplicate or mistyped
+  identity keys; flattening alone is not evidence of ownership. Responses are rebuilt on a
+  allowlist: search span sets are a match set, not an inventory of the
+  trace, so trace-wide fields (rootServiceName, rootTraceName,
+  serviceStats) are never emitted, trace timing is recomputed from the kept
+  spans only (or omitted), and upstream metrics, statuses and unknown
+  fields are dropped. Spans without BOTH an allowed namespace attribute and
+  the collector provenance marker are removed (fail closed), traces left
+  without allowed spans are dropped, upstream error bodies are scrubbed
+  (status passed through), and unparseable bodies fail
+  closed with 502. ResourceSpans without the namespace attribute or the
+  provenance marker are dropped in get-by-ID responses too (fail closed);
+  parent and link references to spans outside the visible set are stripped
+  (a mixed-namespace trace must not reveal hidden spans through its kept
+  spans), and a filtered-away trace yields the byte-identical 404 of an
+  absent one so trace existence is not disclosed. The response is
+  reduced to the ResourceSpans array (the v2 envelope keeps only its trace
+  object). Only the v1 search and get-by-ID APIs are exposed — v2 search
+  and tag-value discovery are deliberately not proxied. A short, filtered
+  result page is returned as-is instead of re-querying with a grown limit.
+  Known limitation: namespaces are enumerated from the caller's project
+  list, so a RoleBinding granting the project Stage-1 without any project
+  visibility (e.g. a direct binding to `data-science-traces-view` without
+  view/edit/admin) is not discovered. Upstream requests use the proxy's
+  own service account, bound by a ClusterRoleBinding that grants the
+  gateway's cluster-scoped Stage-1 to that service account only.
+- Tempo Monolithic keeps `query.rbac` enabled as defense-in-depth behind the
+  proxy: the gateway's direct Route (cluster administrators) still gets
+  attribute redaction. The TempoStack backend is untouched by this feature:
+  it deploys no traces Stage-1 and no proxy, and every consumer (including
+  Perses) keeps the direct gateway URL.
+
+Users query the proxy Route; cluster administrators keep the gateway Route.
+The Perses tempo datasource points at the proxy (the dedicated
+`TempoPersesQueryEndpoint` template value; `TempoQueryEndpoint` keeps the
+direct gateway URL for cluster-internal consumers such as Korrel8r): under
+Perses' delegated (Kubernetes) authorization the caller's token is forwarded
+to the upstream, so the proxy still authorizes per user and each dashboard
+viewer sees only their namespaces. The proxy runs a single replica, matching
+the Thanos querier proxy lane; the Deployment's probes restart a wedged pod
+but a reschedule is a brief availability gap for user trace queries.
+Disabling traces removes the ClusterRole, ClusterRoleBinding and proxy via
+GC.
+
+**Project reads are disabled by default.** The collector strips submitted
+identity and attribution attributes before connection-based pod association,
+then stamps `resource.odh_collector_attributed = true` on attributed
+resources. That marker is not proof of how a historical trace was written.
+The managed opt-in is the Monitoring CR annotation
+`monitoring.opendatahub.io/tempo-project-traces-verified-storage: "true"`:
+the operator renders `--verified-project-storage` onto the proxy Deployment
+only while the annotation is present, so project reads stay fail-closed
+(503) without it. Set it only after independently verifying that the
+upstream is clean and only the trusted, attribution-enabled collector can
+write to it. Do not enable it against the existing shared tenant solely
+because the collector has rolled out. Removing the annotation (or disabling
+traces) restores the fail-closed gate; GC removes the proxy entirely. The
+gate does not restrict cluster-wide reads.
+
+The operator itself must hold the project Stage-1 permission
+(`get odh-observability.io/<tenant> named traces`) to create the aggregated
+ClusterRole without RBAC escalation; the Helm chart and the controller RBAC
+grant it alongside the gateway's own shape.
 
 ### OpenTelemetry Collector
 

@@ -86,8 +86,12 @@ const (
 
 	tempoMonolithicGatewayServiceName = "tempo-data-science-tempomonolithic-gateway"
 	tempoMonolithicGatewayOTLPPort    = 4317
+	tempoMonolithicGatewayHTTPPort    = 8080
 	tempoStackGatewayServiceName      = "tempo-data-science-tempostack-gateway"
 	tempoStackGatewayOTLPPort         = 8090
+	tempoStackGatewayHTTPPort         = 8080
+	tempoQueryProxyServiceName        = "data-science-tempo-query-proxy"
+	tempoQueryProxyHTTPSPort          = 8443
 
 	defaultKorrel8rCPURequest         = "50m"
 	defaultKorrel8rMemoryRequest      = "64Mi"
@@ -155,9 +159,11 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 	}
 
 	templateData := map[string]any{
-		"Namespace":                monitoringNamespace,
-		"GatewayNamespace":         gatewayNamespace,
-		"Traces":                   monitoring.Spec.Traces != nil,
+		"Namespace":        monitoringNamespace,
+		"GatewayNamespace": gatewayNamespace,
+		"Traces":           monitoring.Spec.Traces != nil,
+		"TempoVerifiedProjectStorage": strings.TrimSpace(
+			monitoring.GetAnnotations()[tempoVerifiedProjectStorageAnnotation]) == "true",
 		"Metrics":                  monitoring.Spec.Metrics != nil,
 		"MetricsStorage":           monitoring.Spec.Metrics != nil && monitoring.Spec.Metrics.Storage != nil,
 		"BuiltinDCGMScrapeEnabled": builtinDCGMScrapeEnabled(monitoring.Spec.Metrics),
@@ -337,6 +343,7 @@ func addKorrel8rConfigChecksum(templateData map[string]any) error {
 		"Logs",
 		"ThanosQuerierProxyEndpoint",
 		"TempoQueryEndpoint",
+		"TempoPersesQueryEndpoint",
 		"LokiQueryEndpoint",
 		"Korrel8rRequestTimeout",
 		"Korrel8rSessionTimeout",
@@ -817,6 +824,7 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 		templateData["TempoCAConfigMap"] = ""
 		templateData["TempoEndpoint"] = ""
 		templateData["TempoQueryEndpoint"] = ""
+		templateData["TempoPersesQueryEndpoint"] = ""
 		return nil
 	}
 
@@ -846,15 +854,25 @@ func addTracesTemplateData(templateData map[string]any, traces *v1alpha1.Traces,
 		templateData["TempoGatewayService"] = tempoMonolithicGatewayServiceName
 		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
 			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayOTLPPort)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
-			tempoMonolithicGatewayServiceName, namespace, namespace)
+		// TempoQueryEndpoint keeps the direct gateway URL: Korrel8r runs with a
+		// cluster-accessible identity and its trace correlation must not gain or
+		// lose access through the user-facing proxy.
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:%d/api/traces/v1/%s/tempo",
+			tempoMonolithicGatewayServiceName, namespace, tempoMonolithicGatewayHTTPPort, namespace)
+		// User-facing queries (Perses) go through the tempo query proxy, which
+		// enforces per-user namespace isolation.
+		templateData["TempoPersesQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:%d/api/traces/v1/%s/tempo",
+			tempoQueryProxyServiceName, namespace, tempoQueryProxyHTTPSPort, namespace)
 		templateData["Size"] = traces.Storage.Size
 	case v1alpha1.StorageBackendS3, v1alpha1.StorageBackendGCS:
 		templateData["TempoGatewayService"] = tempoStackGatewayServiceName
 		templateData["TempoEndpoint"] = fmt.Sprintf("%s.%s.svc.cluster.local:%d",
 			tempoStackGatewayServiceName, namespace, tempoStackGatewayOTLPPort)
-		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:8080/api/traces/v1/%s/tempo",
-			tempoStackGatewayServiceName, namespace, namespace)
+		templateData["TempoQueryEndpoint"] = fmt.Sprintf("https://%s.%s.svc.cluster.local:%d/api/traces/v1/%s/tempo",
+			tempoStackGatewayServiceName, namespace, tempoStackGatewayHTTPPort, namespace)
+		// TempoStack keeps the direct gateway URL for every consumer: the
+		// per-user namespace isolation ships for Tempo Monolithic only.
+		templateData["TempoPersesQueryEndpoint"] = templateData["TempoQueryEndpoint"]
 		templateData["Secret"] = traces.Storage.Secret
 	}
 
@@ -884,12 +902,15 @@ func addImageURLs(templateData map[string]any) error {
 	// as a sidecar. There is no digest fallback: an image built before that
 	// subcommand treats "method-gate" as a non-flag and starts the manager,
 	// which never listens on :9092. OPERATOR_IMAGE is set on the operator
-	// Deployment to the operator's own image.
+	// Deployment to the operator's own image. TempoQueryProxyImage runs the
+	// "tempo-query-proxy" subcommand of the same binary under the same
+	// constraint.
 	image := os.Getenv("OPERATOR_IMAGE")
 	if image == "" {
-		return errors.New("OPERATOR_IMAGE is empty: the method-gate sidecar must use this operator image")
+		return errors.New("OPERATOR_IMAGE is empty: the method-gate and tempo-query-proxy sidecars must use this operator image")
 	}
 	templateData["HTTPMethodGateImage"] = image
+	templateData["TempoQueryProxyImage"] = image
 	return nil
 }
 
