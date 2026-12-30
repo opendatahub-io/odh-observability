@@ -100,8 +100,11 @@ func assertTempoProbeTrace(t *testing.T, logs, name, traceID string, want map[st
 			for _, span := range scope.Spans {
 				id := normalizeProbeID(span.SpanID, 8)
 				parent := normalizeProbeID(span.Parent, 8)
-				if !marked || id == "" || normalizeProbeID(span.TraceID, 16) != traceID || (span.Parent != "" && parent == "") {
-					t.Fatalf("%s: invalid identity or missing attribution on span %q", name, span.SpanID)
+				if id == "" || normalizeProbeID(span.TraceID, 16) != traceID || (span.Parent != "" && parent == "") {
+					t.Fatalf("%s: invalid span identity: trace=%q (want %s), span=%q, parent=%q", name, span.TraceID, traceID, span.SpanID, span.Parent)
+				}
+				if !marked {
+					t.Fatalf("%s: missing collector attribution on trace=%s span=%s namespace=%q", name, traceID, id, namespace)
 				}
 				if _, duplicate := got[id]; duplicate {
 					t.Fatalf("%s: duplicate span %s", name, id)
@@ -431,9 +434,14 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 		tc.logProbePodOutput(t, ingestPodName, foreignNS, "tempo-rbac-ingest")
 		t.Fatalf("tempo traces RBAC probe pod did not succeed")
 	}
-	logs, err := tc.podLogTail(types.NamespacedName{Name: probeName, Namespace: ownNS}, "curl", 20)
+	// The response frames are test data, not diagnostics. Tailing CRI log records
+	// can drop early frames or start in the middle of a split response.
+	logs, err := tc.readPodLog(types.NamespacedName{Name: probeName, Namespace: ownNS}, "curl", nil)
 	if err != nil {
-		t.Fatalf("read mixed-trace assertions: %v", err)
+		t.Fatalf("read Tempo probe results: %v", err)
+	}
+	if !strings.HasSuffix(strings.TrimRight(logs, "\r\n"), "\nPROBE_OK") {
+		t.Fatalf("Tempo probe %s/%s exited successfully without its final completion marker", ownNS, probeName)
 	}
 	ownSpan := probeTraceSpan{namespace: ownNS}
 	foreignSpan := probeTraceSpan{namespace: foreignNS}

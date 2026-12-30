@@ -858,6 +858,10 @@ func parseHTTPProbeLog(logs string) (string, int, error) {
 }
 
 func (tc *MonitoringTestCtx) podLogTail(nn types.NamespacedName, container string, lines int64) (string, error) {
+	return tc.readPodLog(nn, container, &lines)
+}
+
+func (tc *MonitoringTestCtx) readPodLog(nn types.NamespacedName, container string, tailLines *int64) (string, error) {
 	if container == "" {
 		return "", errors.New("container name is required")
 	}
@@ -873,7 +877,7 @@ func (tc *MonitoringTestCtx) podLogTail(nn types.NamespacedName, container strin
 	defer cancel()
 	stream, err := clientset.CoreV1().Pods(nn.Namespace).GetLogs(nn.Name, &corev1.PodLogOptions{
 		Container: container,
-		TailLines: &lines,
+		TailLines: tailLines,
 	}).Stream(ctx)
 	if err != nil {
 		return "", err
