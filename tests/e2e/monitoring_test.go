@@ -47,6 +47,11 @@ func monitoringTestSuite(t *testing.T) {
 	tc, err := NewTestContext(t)
 	require.NoError(t, err)
 
+	if testOpts.downstreamImage != "" {
+		require.NoError(t, checkDownstreamController(t.Context(), tc.Client(), testOpts.downstreamImage),
+			"the downstream build must be running before the monitoring suite starts")
+	}
+
 	expectedReplicas := detectExpectedReplicas(t, tc)
 
 	monitoringServiceCtx := MonitoringTestCtx{

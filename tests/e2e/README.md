@@ -59,6 +59,24 @@ make e2e-test-monitoring E2E_TEST_FLAGS="-api-mode=dsc -install-operators=false"
 
 For containerized runs, use `make e2e-test-container` or `make e2e-test-container-dsc`. Both targets select `TestMonitoring` and write JUnit and JSON results under `E2E_ARTIFACTS` (default `./e2e-artifacts`). `make e2e-test` retains its package-wide behavior and also runs the inference test.
 
+### RHOAI 3.7 downstream build verification
+
+Downstream CI must deploy the build result by digest (set
+`RELATED_IMAGE_ODH_OBSERVABILITY_IMAGE` on the platform operator in DSC mode)
+and wait for the rollout. Pass the **same build result**, not a tag or an
+image read back from the cluster, as `E2E_TEST_DOWNSTREAM_IMAGE`. Invoke
+`make e2e-test-monitoring-downstream` instead of `make e2e-test-monitoring`.
+For the E2E container, pass both `E2E_TEST_DOWNSTREAM_IMAGE` and
+`E2E_TEST_REQUIRE_DOWNSTREAM_IMAGE=true`, and select `-test.run=^TestMonitoring$`.
+
+The gate requires a `quay.io/rhoai/odh-observability-rhel9@sha256:…` reference
+and checks the Deployment and running manager pods before changing monitoring
+configuration. An unset value, an upstream fallback, a stale build, or an
+incomplete rollout fails the run. Normal upstream tests do not require the
+RHOAI image.
+
+### Focus on a monitoring group
+
 To focus on a monitoring group while debugging, use Go's subtest selector:
 
 ```bash

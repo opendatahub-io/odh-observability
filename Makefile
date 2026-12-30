@@ -41,30 +41,29 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
-# Cluster-free DCGM fixture guards that share the e2e package: run them in CI
-# even though the live e2e suite itself needs an OpenShift cluster.
-E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseFixtureName)$$
+# Run cluster-free E2E guard tests in CI without an OpenShift cluster.
+E2E_UNIT_TESTS := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseFixtureName|TestDownstreamImageConfiguration|TestDownstreamControllerImageGate)$$
 
 .PHONY: test
 # Keep live E2E packages excluded; explicitly include isolated AI Grid helper
-# tests and the cluster-free DCGM fixture guards that share their package.
+# tests and the cluster-free E2E guard tests.
 # Resolve packages in recipes so discovery failures stop the target.
 test: manifests generate fmt vet logs-query-test billing-csv-test ## Run tests with coverage (full pipeline).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
-		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
+		go test ./tests/e2e/ -run '$(E2E_UNIT_TESTS)' -count=1
 
 .PHONY: unit-test
 unit-test: logs-query-test billing-csv-test ## Run unit tests (no codegen prerequisites).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test $$packages ./tests/e2e/aigrid; \
-		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
+		go test ./tests/e2e/ -run '$(E2E_UNIT_TESTS)' -count=1
 
 .PHONY: test-verbose
 test-verbose: logs-query-test ## Run unit tests with verbose output.
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
 		go test -v $$packages ./tests/e2e/aigrid; \
-		go test -v ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
+		go test -v ./tests/e2e/ -run '$(E2E_UNIT_TESTS)' -count=1
 
 .PHONY: logs-query-test
 logs-query-test: ## Run the observability Python skill tests.
@@ -93,6 +92,10 @@ e2e-test: ## Run e2e tests against a cluster (requires KUBECONFIG).
 .PHONY: e2e-test-monitoring
 e2e-test-monitoring: ## Run only the monitoring e2e suite against a cluster.
 	go test ./tests/e2e/ -v -timeout 120m -count=1 $(E2E_TEST_FLAGS) -run '^TestMonitoring$$'
+
+.PHONY: e2e-test-monitoring-downstream
+e2e-test-monitoring-downstream: ## Run monitoring E2E against the required RHOAI build digest.
+	go test ./tests/e2e/ -v -timeout 120m -count=1 $(E2E_TEST_FLAGS) -run '^TestMonitoring$$' -require-downstream-image=true
 
 .PHONY: e2e-test-coo-compatibility
 e2e-test-coo-compatibility: ## Run COO 1.5 / RHOAI 3.6 compatibility release-gate test (fixed CSV and Perses image contract).

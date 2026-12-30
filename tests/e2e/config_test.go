@@ -46,6 +46,8 @@ type TestContextConfig struct {
 	upgradeReport           string
 	aiGridEnabled           bool
 	aiGridConfig            string
+	requireDownstreamImage  bool
+	downstreamImage         string
 	Timeouts                TestTimeouts
 }
 
@@ -73,6 +75,8 @@ func (c *TestContextConfig) registerFlags() {
 	flag.StringVar(&c.upgradeReport, "upgrade-report", "", "optional path to write JSON upgrade survivability diagnostics (always logged on failure)")
 	flag.BoolVar(&c.aiGridEnabled, "ai-grid-enabled", false, "enable TestAIGridObservability; requires -ai-grid-config")
 	flag.StringVar(&c.aiGridConfig, "ai-grid-config", "", "path to the three-cluster AI Grid YAML configuration")
+	flag.BoolVar(&c.requireDownstreamImage, "require-downstream-image", false, "verify the downstream build image before running TestMonitoring")
+	flag.StringVar(&c.downstreamImage, "downstream-image", "", "expected odh-observability image reference from the downstream build result")
 
 	flag.DurationVar(&c.Timeouts.defaultEventuallyTimeout, "eventually-timeout", 0, "default eventually timeout")
 	flag.DurationVar(&c.Timeouts.defaultEventuallyPollInterval, "eventually-poll-interval", 0, "default eventually poll interval")
@@ -86,6 +90,11 @@ func (c *TestContextConfig) validate() error {
 	case APIModeModule, APIModeDSC:
 	default:
 		return fmt.Errorf("invalid api-mode %q: must be %q or %q", c.apiMode, APIModeModule, APIModeDSC)
+	}
+	if c.requireDownstreamImage || c.downstreamImage != "" {
+		if err := validateDownstreamImage(c.downstreamImage); err != nil {
+			return err
+		}
 	}
 	if c.aiGridEnabled && strings.TrimSpace(c.aiGridConfig) == "" {
 		return errors.New("ai-grid-enabled requires -ai-grid-config or E2E_TEST_AI_GRID_CONFIG")
