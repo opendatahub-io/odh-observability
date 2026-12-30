@@ -180,6 +180,13 @@ var probeProxyPort = intstr.FromInt32(8443)
 func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 	t.Helper()
 	tc = tc.WithT(t)
+	tc.enableTempoProjectReadsOnFreshStorage(t)
+	tc.assertTempoProjectReadResources(t)
+	tc.runTempoProjectReadProbe(t)
+}
+
+func (tc *MonitoringTestCtx) enableTempoProjectReadsOnFreshStorage(t *testing.T) {
+	t.Helper()
 	monitoringKey := types.NamespacedName{Name: tc.MonitoringCRName}
 	monitoring := tc.EnsureResourceExists(WithMinimalObject(gvk.Monitoring, monitoringKey))
 	prior, hadPrior := monitoring.GetAnnotations()[tempoVerifiedProjectStorageAnnotation]
@@ -245,9 +252,10 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 		WithMinimalObject(gvk.Monitoring, monitoringKey),
 		WithMutateFunc(withMonitoringAnnotation(tempoVerifiedProjectStorageAnnotation, "true")),
 	)
+}
 
-	// --- Resource contracts -------------------------------------------------
-
+func (tc *MonitoringTestCtx) assertTempoProjectReadResources(t *testing.T) {
+	t.Helper()
 	const tracesViewRole = "data-science-traces-view"
 	// Matches the project Stage-1 rule this change aggregates into the built-in
 	// project roles; select-based because those roles carry many rules and the
@@ -299,9 +307,10 @@ func (tc *MonitoringTestCtx) ValidateTracesProjectRBAC(t *testing.T) {
 		WithMinimalObject(gvk.Route, types.NamespacedName{Name: tempoQueryProxyServiceName + "-route", Namespace: tc.MonitoringNamespace}),
 		WithCustomErrorMsg("tempo query proxy Route must exist for user-facing trace queries"),
 	)
+}
 
-	// --- Behavioral probe ---------------------------------------------------
-
+func (tc *MonitoringTestCtx) runTempoProjectReadProbe(t *testing.T) {
+	t.Helper()
 	runID := strconv.FormatInt(time.Now().UnixNano(), 10)
 	ownNS := dns1123("tempo-rbac-own-" + runID)
 	foreignNS := dns1123("tempo-rbac-fx-" + runID)
@@ -575,7 +584,8 @@ func (tc *MonitoringTestCtx) ensureTempoProxyProbeNetworkPolicy(t *testing.T, na
 // meaningless. A crafted early-closing query must be rejected, and
 // denied/unauthenticated callers get 403/401.
 func buildTempoRBACProbeScript(
-	monitoringNamespace, ownNS, foreignNS, ownService, foreignService, mixedService, ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, ownChildSpanID, collectorURL string,
+	monitoringNamespace, ownNS, foreignNS, ownService, foreignService, mixedService string,
+	ownTID, foreignTID, mixedTID, rootSpanID, childSpanID, ownSpanID, ownChildSpanID, collectorURL string,
 ) string {
 	return fmt.Sprintf(`set -eu
 fail() { printf 'FAILED: %%s\n' "$1" | tee /dev/termination-log; exit 1; }
@@ -608,7 +618,8 @@ push_trace() {
   end="${now}120000000"
   child_json=''
   if [ -n "$child" ]; then
-    child_json=$(printf ',{"traceId":"%%s","spanId":"%%s","parentSpanId":"%%s","name":"e2e-own-child","kind":1,"startTimeUnixNano":"%%s","endTimeUnixNano":"%%s"}' "$tid" "$child" "$sid" "$start" "$end")
+    child_json=$(printf ',{"traceId":"%%s","spanId":"%%s","parentSpanId":"%%s","name":"e2e-own-child","kind":1,"startTimeUnixNano":"%%s","endTimeUnixNano":"%%s"}' \
+      "$tid" "$child" "$sid" "$start" "$end")
   fi
   body=$(cat <<EOF
 {"resourceSpans":[
@@ -681,7 +692,8 @@ done
   emit diag-own-ns-search /tmp/diag-own-ns.body
   emit diag-own-attr-search /tmp/diag-own-attr.body
   emit diag-own-all-search /tmp/diag-own-all.body
-  fail "own trace (pushed with a foreign-namespace label) never became visible to the view token (status=$status body=$(head -c 1500 /tmp/ownbody 2>/dev/null)) — diagnostics emitted above"
+  own_body_preview=$(head -c 1500 /tmp/ownbody 2>/dev/null || true)
+  fail "own trace never became visible to the view token (status=$status body=$own_body_preview) — diagnostics emitted above"
 }
 grep -q "$own_ns" /tmp/ownbody || fail "collector did not stamp own ns over the pushed label: $(head -c 900 /tmp/ownbody)"
 grep -q "$foreign_ns" /tmp/ownbody && fail "foreign namespace leaked to view user: $(head -c 900 /tmp/ownbody)"
@@ -892,7 +904,8 @@ sleep() { exit 0; }
 	const mixedTraceID = "22222222222222222222222222222222"
 	script := buildTempoRBACIngestScript("wrong-project", "foreign-service", foreignTraceID, mixedTraceID,
 		foreignID, childID, rootID, "https://collector.invalid/v1/traces")
-	cmd := exec.Command("sh", "-c", capture+script)
+	cmd := exec.CommandContext(t.Context(), "sh", "-s")
+	cmd.Stdin = strings.NewReader(capture + script)
 	stderr := new(strings.Builder)
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {

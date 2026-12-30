@@ -1708,7 +1708,7 @@ func TestTempoMonolithicNetworkPolicyAllowsKorrel8rButNotPerses(t *testing.T) {
 	var korrel8rAllowed bool
 	for _, entry := range nestedSlice(t, policy, "spec", "ingress") {
 		rule := asMap(t, entry)
-		for _, peer := range rule["from"].([]any) {
+		for _, peer := range nestedSlice(t, unstructured.Unstructured{Object: rule}, "from") {
 			selector, ok := asMap(t, peer)["podSelector"].(map[string]any)
 			if !ok {
 				continue
@@ -2907,20 +2907,9 @@ func TestTempoQueryProxyTemplateContract(t *testing.T) {
 	containers, _, _ = unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
 	container, _ = containers[0].(map[string]any)
 	args, _, _ = unstructured.NestedStringSlice(container, "args")
-	if !containsExactArg(args, "--verified-project-storage") {
+	if !slices.Contains(args, "--verified-project-storage") {
 		t.Errorf("container args must contain --verified-project-storage with the annotation: %v", args)
 	}
-}
-
-// containsExactArg reports whether args contains arg as a standalone element,
-// not as a prefix of another flag.
-func containsExactArg(args []string, arg string) bool {
-	for _, a := range args {
-		if a == arg {
-			return true
-		}
-	}
-	return false
 }
 
 func renderObservabilityTemplate(t *testing.T, path string, data map[string]any) []unstructured.Unstructured {

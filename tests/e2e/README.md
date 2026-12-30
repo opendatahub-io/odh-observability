@@ -67,6 +67,14 @@ go test ./tests/e2e/ -v -timeout 120m -count=1 -run 'TestMonitoring/Metrics_read
 
 The selected phase performs its own setup and cleanup. To run an off/on case in isolation, select `TestMonitoring/Lifecycle/Group_13:_Lifecycle/Target_Allocator`. The full monitoring suite takes roughly 30–60 minutes depending on cluster performance. Storage and OLM installation can take longer; adjust the timeout flags below if needed.
 
+The project trace isolation probe runs before the other monitoring phases because it requires a test cluster with no existing Tempo PVC. To run only that probe:
+
+```bash
+go test ./tests/e2e/ -v -timeout 150m -count=1 \
+  -run '^TestMonitoring$/^Tempo_project_trace_isolation$' \
+  -api-mode=module -install-operators=false -eventually-timeout=15m
+```
+
 ## Configuration
 
 Pass test flags through `E2E_TEST_FLAGS` for local Make targets. The container runner maps the corresponding `E2E_TEST_*` environment variables to these flags.

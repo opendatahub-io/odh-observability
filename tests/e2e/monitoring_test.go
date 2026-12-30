@@ -56,6 +56,9 @@ func monitoringTestSuite(t *testing.T) {
 
 	monitoringServiceCtx.ensurePrerequisites(t)
 
+	// Run before any other phase that can create and retain Tempo storage.
+	t.Run("Tempo project trace isolation", monitoringServiceCtx.ValidateTracesProjectRBAC)
+
 	t.Run("Baseline without metrics", func(t *testing.T) {
 		phaseCtx := monitoringServiceCtx.WithT(t)
 		t.Cleanup(phaseCtx.resetMonitoringConfigToManaged)
@@ -578,9 +581,10 @@ func (tc *MonitoringTestCtx) ValidateOpenTelemetryCollectorConfigurations(t *tes
 			},
 			monitoringCondition: jq.Match(`.spec.traces != null`),
 			validation: jq.Match(`
-				(.spec.config.exporters | has("debug") and has("%s") and has("%s")) and
-				(.spec.config.service.pipelines.traces.exporters | contains(["debug", "%s", "%s"]))
-			`, OtlpHttpCustomExporter, OtlpTempoExporter, OtlpHttpCustomExporter, OtlpTempoExporter),
+				(.spec.config.exporters | has("%s") and has("%s")) and
+				(.spec.config.service.pipelines.traces.exporters == ["%s"]) and
+				(.spec.config.service.pipelines."traces/external".exporters == ["%s"])
+			`, OtlpHttpCustomExporter, OtlpTempoExporter, OtlpTempoExporter, OtlpHttpCustomExporter),
 		},
 	}
 
@@ -1643,8 +1647,6 @@ func (tc *MonitoringTestCtx) runTracesWithPVBackendTests(t *testing.T) {
 			tc.cleanupGroup(t, "")
 		})
 
-		// The RBAC probe requires storage that no earlier subtest has provisioned.
-		t.Run("Test Tempo project traces RBAC and namespace isolation", tc.ValidateTracesProjectRBAC)
 		t.Run("Test TempoMonolithic CR Creation with PV backend", tc.ValidateTempoMonolithicCRCreation)
 		t.Run("Test Collector MLflow integration RBAC", tc.ValidateCollectorMLflowIntegrationRBAC)
 		t.Run("Test Collector Tempo trace export RBAC", tc.ValidateCollectorTempoTraceExportRBAC)
