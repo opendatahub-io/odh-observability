@@ -800,14 +800,41 @@ func TestDeployPerses_CRDPresent(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(sources) != 2 {
-		t.Errorf("expected 2 sources (Perses + NetworkPolicy), got %d", len(sources))
+	wantSources := []string{
+		PersesRestStatPluginTemplate,
+		PersesTemplate,
+		PersesOperatorAccessNetworkPolicyTemplate,
 	}
+	assertTemplatePaths(t, sources, wantSources)
+	assertTemplateOrder(t, sources, wantSources)
 
 	persesC := findCondition(m, conditions.ConditionPersesAvailable)
 	if persesC == nil || persesC.Status != metav1.ConditionTrue {
 		t.Error("PersesAvailable should be True")
 	}
+}
+
+func TestDeployPerses_V1Alpha1SkipsRestStatPlugin(t *testing.T) {
+	s := newActionsTestScheme(t)
+	registerCRDs(s, gvk.PersesV1Alpha1)
+
+	m := newMonitoring(v1alpha1.MonitoringInstanceName)
+	m.Spec.Metrics = &v1alpha1.Metrics{
+		Storage: &v1alpha1.MetricsStorage{},
+	}
+
+	cm := conditions.NewConditionsManager(m, m.Generation)
+	var sources []rendertemplate.TemplateSource
+
+	err := deployPerses(context.Background(),
+		fake.NewClientBuilder().WithScheme(s).Build(), m, cm, &sources, "v1alpha1", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	wantSources := []string{PersesTemplate, PersesOperatorAccessNetworkPolicyTemplate}
+	assertTemplatePaths(t, sources, wantSources)
+	assertTemplateOrder(t, sources, wantSources)
 }
 
 func TestDeployPerses_ExportersOnly_SkipsPerses(t *testing.T) {

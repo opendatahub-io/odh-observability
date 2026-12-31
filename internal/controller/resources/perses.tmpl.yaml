@@ -15,6 +15,10 @@ spec:
       app.kubernetes.io/instance: data-science-perses
       app.kubernetes.io/managed-by: perses-operator
       app.kubernetes.io/name: data-science-perses
+{{- if eq .PersesAPIVersion "v1alpha2" }}
+    annotations:
+      platform.opendatahub.io/rest-stat-plugin-checksum: "{{ .RestStatPluginChecksum }}"
+{{- end }}
   config:
     database:
       file:
@@ -25,9 +29,46 @@ spec:
       queries_path: "/etc/perses/cue/schemas/queries"
       datasources_path: "/etc/perses/cue/schemas/datasources"
       variables_path: "/etc/perses/cue/schemas/variables"
+{{- if eq .PersesAPIVersion "v1alpha2" }}
+    plugin:
+      path: "/etc/perses/custom-plugins"
+      archive_paths:
+        - "/etc/perses/plugins-archive"
+      enable_dev: false
+{{- end }}
     ephemeral_dashboard:
       enable: true
       cleanup_interval: "1s"
+{{- if eq .PersesAPIVersion "v1alpha2" }}
+  volumes:
+    - name: custom-plugins
+      emptyDir: {}
+    - name: rest-stat-plugin
+      configMap:
+        name: data-science-perses-rest-stat-plugin
+        items:
+          - key: package.json
+            path: package.json
+          - key: mf-manifest.json
+            path: mf-manifest.json
+          - key: query.cue
+            path: schemas/queries/rest-stat-query/query.cue
+  volumeMounts:
+    - name: custom-plugins
+      mountPath: /etc/perses/custom-plugins
+    - name: rest-stat-plugin
+      mountPath: /etc/perses/custom-plugins/RestStatQuery/package.json
+      subPath: package.json
+      readOnly: true
+    - name: rest-stat-plugin
+      mountPath: /etc/perses/custom-plugins/RestStatQuery/mf-manifest.json
+      subPath: mf-manifest.json
+      readOnly: true
+    - name: rest-stat-plugin
+      mountPath: /etc/perses/custom-plugins/RestStatQuery/schemas/queries/rest-stat-query/query.cue
+      subPath: schemas/queries/rest-stat-query/query.cue
+      readOnly: true
+{{- end }}
   livenessProbe:
     initialDelaySeconds: 10
     periodSeconds: 10
