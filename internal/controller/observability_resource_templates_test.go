@@ -2218,9 +2218,10 @@ func TestPersesTemplateContract(t *testing.T) {
 	t.Parallel()
 
 	resources := renderObservabilityTemplate(t, PersesTemplate, map[string]any{
-		"Namespace":        testMonitoringNamespace,
-		"PersesAPIVersion": "v1alpha2",
-		"PersesImage":      "example.invalid/perses:test",
+		"Namespace":              testMonitoringNamespace,
+		"PersesAPIVersion":       "v1alpha2",
+		"PersesImage":            "example.invalid/perses:test",
+		"RestStatPluginChecksum": restStatPluginChecksum(),
 	})
 	perses := findRenderedResource(t, resources, "Perses", "data-science-perses")
 

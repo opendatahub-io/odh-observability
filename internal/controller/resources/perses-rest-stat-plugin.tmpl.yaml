@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: data-science-perses-rest-stat-plugin
+  namespace: {{.Namespace}}
+  labels:
+    platform.opendatahub.io/part-of: monitoring
+data:
+  package.json: |
+{{ .RestStatPluginPackageJSON | indent 4 }}
+  mf-manifest.json: |
+{{ .RestStatPluginManifestJSON | indent 4 }}
+  query.cue: |
+{{ .RestStatPluginQuerySchema | indent 4 }}

@@ -41,6 +41,13 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+ODH_DASHBOARD_REF ?= HEAD
+
+.PHONY: sync-rest-stat-plugin
+sync-rest-stat-plugin: ## Sync vendored RestStatQuery plugin artifacts from ODH_DASHBOARD_DIR.
+	@test -n "$(ODH_DASHBOARD_DIR)" || { echo "ODH_DASHBOARD_DIR is required"; exit 1; }
+	./hack/sync-rest-stat-plugin.sh "$(ODH_DASHBOARD_DIR)" "$(ODH_DASHBOARD_REF)"
+
 # Cluster-free DCGM fixture guards that share the e2e package: run them in CI
 # even though the live e2e suite itself needs an OpenShift cluster.
 E2E_DCGM_FIXTURE_GUARD := ^(TestDCGM.*Exposition|TestFederatedFixtureQueriesUseFixtureName)$$

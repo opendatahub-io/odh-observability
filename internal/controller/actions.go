@@ -84,6 +84,7 @@ const (
 	TempoRouteTemplate                               = "resources/tempo-route.tmpl.yaml"
 	ThanosQuerierRouteTemplate                       = "resources/thanos-querier-route.tmpl.yaml"
 	PersesTemplate                                   = "resources/perses.tmpl.yaml"
+	PersesRestStatPluginTemplate                     = "resources/perses-rest-stat-plugin.tmpl.yaml"
 	PersesTempoDatasourceTemplate                    = "resources/perses-tempo-datasource.tmpl.yaml"
 	PersesTempoDashboardV1Alpha1Template             = "resources/perses-tempo-dashboard-v1alpha1.tmpl.yaml"
 	PersesTempoDashboardV1Alpha2Template             = "resources/perses-tempo-dashboard-v1alpha2.tmpl.yaml"
@@ -604,6 +605,16 @@ func deployPerses(
 	}
 
 	cm.MarkTrue(conditions.ConditionPersesAvailable)
+	if persesVersion == persesV1Alpha2 {
+		// The plugin module must exist before Perses starts; the Perses CR mounts
+		// its metadata and CUE schema from this ConfigMap.
+		*sources = append(*sources,
+			src(PersesRestStatPluginTemplate),
+			src(PersesTemplate),
+			src(PersesOperatorAccessNetworkPolicyTemplate),
+		)
+		return nil
+	}
 	*sources = append(*sources, src(PersesTemplate), src(PersesOperatorAccessNetworkPolicyTemplate))
 	return nil
 }

@@ -334,6 +334,7 @@ read endpoints, and verification.
 | Template | Resources Created |
 |----------|-------------------|
 | `perses.tmpl.yaml` | Perses CR |
+| `perses-rest-stat-plugin.tmpl.yaml` | ConfigMap with the vendored RestStatQuery plugin metadata and CUE schema (v1alpha2 only) |
 | `perses-operator-access-network-policy.tmpl.yaml` | NetworkPolicy for Perses operator |
 | `perses-tempo-datasource.tmpl.yaml` | PersesDatasource for Tempo |
 | `perses-tempo-dashboard-v1alpha1.tmpl.yaml` | PersesDashboard (v1alpha1 API) |
@@ -344,6 +345,8 @@ read endpoints, and verification.
 | `perses-datasource-data-science-cluster.tmpl.yaml` | PersesDatasource for the Data Science stack cluster-wide (:8444, no `namespace=`, **caller token**, not default) |
 | `perses-gpu-health-dashboard-v1alpha1.tmpl.yaml` | PersesDashboard (v1alpha1 API) -- GPU health, fleet `accelerator_*` panels pinned to `data-science-cluster-prometheus-datasource`, workload correlation to `data-science-prometheus-datasource`, and capacity to `cluster-prometheus-datasource` |
 | `perses-gpu-health-dashboard-v1alpha2.tmpl.yaml` | PersesDashboard (v1alpha2 API) -- GPU health, fleet `accelerator_*` panels pinned to `data-science-cluster-prometheus-datasource`, workload correlation to `data-science-prometheus-datasource`, and capacity to `cluster-prometheus-datasource` |
+
+On Perses v1alpha2, the operator installs the generic RestStatQuery plugin module into the managed Perses server. The Perses CR gets a writable `emptyDir` at `/etc/perses/custom-plugins`; the ConfigMap's `package.json`, `mf-manifest.json`, and `query.cue` are mounted there with `subPath` so the schema directory is visible to Perses 0.54. `plugin.path` points at that directory and `archive_paths` remains `/etc/perses/plugins-archive`, so the built-in plugins still load. A checksum annotation on the Perses pod template rolls the server when any vendored artifact changes. The v1alpha1 Perses template is unchanged. The vendored artifacts come from `odh-dashboard`; `internal/controller/resources/perses-rest-stat-plugin/SOURCE_COMMIT` records their exact revision and `make sync-rest-stat-plugin ODH_DASHBOARD_DIR=/path/to/odh-dashboard` refreshes them.
 
 Perses metrics access model (four lanes — pick by **where the series live**, not by dashboard title):
 
