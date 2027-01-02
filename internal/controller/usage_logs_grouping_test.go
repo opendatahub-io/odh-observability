@@ -121,6 +121,11 @@ func assertUsageLogsGroupingConfig(t *testing.T, collector *unstructured.Unstruc
 		grouping := slices.Index(processors, "groupbyattrs/maas")
 		batch := slices.Index(processors, "batch")
 		require.NotEqual(t, -1, grouping, "pipeline %s must group MaaS attributes", name)
+		if batch == -1 {
+			// Disk mode batches in each exporter's persistent queue instead of a processor.
+			require.Equal(t, len(processors)-1, grouping, "pipeline %s must end with MaaS grouping when it has no batch processor", name)
+			continue
+		}
 		require.Greater(t, batch, grouping, "pipeline %s must group MaaS attributes before batching", name)
 	}
 }
@@ -129,20 +134,23 @@ func renderUsageLogsCollectorTemplate(t *testing.T) unstructured.Unstructured {
 	t.Helper()
 
 	resources := renderObservabilityTemplate(t, UsageLogsOpenTelemetryCollectorTemplate, map[string]any{
-		"Namespace":                 "redhat-ods-monitoring",
-		"UsageLogsCollectorName":    "data-science-usage-logs",
-		"UsageLogs":                 true,
-		"UsageLogsEndpoint":         "https://loki.example.svc.cluster.local:8080/otlp",
-		"UsageLogsExporters":        map[string]string{},
-		"UsageLogsExporterNames":    []string{},
-		"UsageLogsCredentialSecret": "",
-		"UsageLogsAttributes":       map[string]string{},
-		"UsageLogsAttributeNames":   []string{},
-		"CollectorReplicas":         1,
-		"CollectorCPULimit":         "500m",
-		"CollectorMemoryLimit":      "1Gi",
-		"CollectorCPURequest":       "100m",
-		"CollectorMemoryRequest":    "256Mi",
+		"Namespace":                      "redhat-ods-monitoring",
+		"UsageLogsCollectorName":         "data-science-usage-logs",
+		"UsageLogs":                      true,
+		"UsageLogsEndpoint":              "https://loki.example.svc.cluster.local:8080/otlp",
+		"UsageLogsExporters":             map[string]string{},
+		"UsageLogsExporterNames":         []string{},
+		"UsageLogsQueuedExporterNames":   []string{},
+		"UsageLogsUnqueuedExporterNames": []string{},
+		"UsageLogsDiskQueue":             false,
+		"UsageLogsCredentialSecret":      "",
+		"UsageLogsAttributes":            map[string]string{},
+		"UsageLogsAttributeNames":        []string{},
+		"CollectorReplicas":              1,
+		"CollectorCPULimit":              "500m",
+		"CollectorMemoryLimit":           "1Gi",
+		"CollectorCPURequest":            "100m",
+		"CollectorMemoryRequest":         "256Mi",
 	})
 	require.Len(t, resources, 1)
 	return resources[0]

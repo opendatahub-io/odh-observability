@@ -309,50 +309,12 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 
 	// Handle Removed state.
 	if monitoring.Spec.ManagementState == platformcommon.Removed {
-		log.Info("ManagementState is Removed, deleting all owned resources")
-		if err := r.deleteAllOwned(ctx, monitoring); err != nil {
-			log.Error(err, "Failed to delete owned resources during Removed state cleanup")
-			return ctrl.Result{}, err
-		}
-		cm.MarkNotConfigured(conditions.ConditionMonitoringDependenciesReady, "Removed", "Monitoring is in Removed state")
-		cm.MarkNotConfigured(conditions.ConditionMonitoringAvailable, "Removed", "Monitoring is in Removed state")
-		cm.MarkFalse(string(platformcommon.ConditionTypeReady), "Removed", "Monitoring is in Removed state")
-		cm.MarkFalse(string(platformcommon.ConditionTypeProvisioningSucceeded), "Removed", "Monitoring is in Removed state")
-		cm.MarkFalse(string(platformcommon.ConditionTypeDegraded), "NotDegraded", "")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.reconcileRemoved(ctx, monitoring, cm)
 	}
 
-	if err := validateMonitoringNamespace(monitoring); err != nil {
-		message := err.Error()
-		cm.MarkFalse(conditions.ConditionMonitoringAvailable, "MonitoringNamespaceMismatch", message)
-		cm.MarkFalse(conditions.ConditionKorrel8rAvailable, "MonitoringNamespaceMismatch", message)
-		cm.MarkFalse(string(platformcommon.ConditionTypeProvisioningSucceeded), "MonitoringNamespaceMismatch", message)
-		cm.MarkFalse(string(platformcommon.ConditionTypeReady), "MonitoringNamespaceMismatch", message)
-		cm.MarkFalse(string(platformcommon.ConditionTypeDegraded), "NotDegraded", "")
-		return ctrl.Result{}, nil
+	if handled, err := r.reconcilePreconditions(ctx, monitoring, cm); handled {
+		return ctrl.Result{}, err
 	}
-
-	// Check prerequisite operators.
-	cooInfo, err := checkMonitoringPreconditionsWithCOOVersion(ctx, r.Client, monitoring)
-	markCOOVersionCompatibility(cm, cooInfo)
-	if err != nil {
-		var missingOperators *missingOperatorsError
-		if !errors.As(err, &missingOperators) {
-			return ctrl.Result{}, err
-		}
-		message := fmt.Sprintf("Required monitoring dependencies are missing: %s", err.Error())
-		cm.MarkFalse(conditions.ConditionMonitoringDependenciesReady,
-			conditions.MissingOperatorReason,
-			message)
-		cm.MarkFalse(conditions.ConditionMonitoringAvailable,
-			conditions.MissingOperatorReason,
-			message)
-		cm.AggregateReady()
-		log.Error(err, "Monitoring preconditions failed")
-		return ctrl.Result{}, nil
-	}
-	cm.MarkTrue(conditions.ConditionMonitoringDependenciesReady)
-	cm.MarkTrue(conditions.ConditionMonitoringAvailable)
 
 	// Pre-resolve Perses API version once to avoid redundant API calls across
 	// the three Perses action functions.
@@ -389,6 +351,14 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 		cm.MarkFalse(conditions.ConditionMonitoringStackAvailable,
 			"PrometheusCAUnavailable", "Waiting for OpenShift service CA injection and Prometheus CA Secret")
 		deployResources = withoutMonitoringStack(desired)
+	}
+
+	// Delete the existing usage logs collector only once its replacement has
+	// rendered and every preparation step has passed: the apply below then
+	// creates the new mode. A failure earlier in the round returns before this
+	// runs, leaving the working collector in place.
+	if err := recreateUsageLogsCollectorOnModeChange(ctx, r.Client, monitoring, desired); err != nil {
+		return ctrl.Result{}, fmt.Errorf("recreating usage logs collector on mode change: %w", err)
 	}
 
 	// Apply desired resources via the deploy library (SSA with caching).
@@ -437,10 +407,74 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 	// previous handshake value untouched.
 	stampPlatform = caReady
 
+	return postDeployResult(monitoring, cm, caReady, requeueNeeded, gcFailed), nil
+}
+
+// reconcileRemoved deletes all owned resources and marks the Monitoring as
+// removed. It reports the result for the Removed branch of reconcile.
+func (r *MonitoringReconciler) reconcileRemoved(ctx context.Context, monitoring *v1alpha1.Monitoring, cm *conditions.ConditionsManager) error {
+	log := logf.FromContext(ctx)
+	log.Info("ManagementState is Removed, deleting all owned resources")
+	if err := r.deleteAllOwned(ctx, monitoring); err != nil {
+		log.Error(err, "Failed to delete owned resources during Removed state cleanup")
+		return err
+	}
+	cm.MarkNotConfigured(conditions.ConditionMonitoringDependenciesReady, "Removed", "Monitoring is in Removed state")
+	cm.MarkNotConfigured(conditions.ConditionMonitoringAvailable, "Removed", "Monitoring is in Removed state")
+	cm.MarkFalse(string(platformcommon.ConditionTypeReady), "Removed", "Monitoring is in Removed state")
+	cm.MarkFalse(string(platformcommon.ConditionTypeProvisioningSucceeded), "Removed", "Monitoring is in Removed state")
+	cm.MarkFalse(string(platformcommon.ConditionTypeDegraded), "NotDegraded", "")
+	return nil
+}
+
+// reconcilePreconditions validates the monitoring namespace and checks
+// prerequisite operators. When it reports handled, the caller must stop and
+// return the error unchanged; markCOOVersionCompatibility is applied on every
+// path so the COO compatibility condition always reflects the latest verdict.
+func (r *MonitoringReconciler) reconcilePreconditions(ctx context.Context, monitoring *v1alpha1.Monitoring, cm *conditions.ConditionsManager) (bool, error) {
+	log := logf.FromContext(ctx)
+
+	if err := validateMonitoringNamespace(monitoring); err != nil {
+		message := err.Error()
+		cm.MarkFalse(conditions.ConditionMonitoringAvailable, "MonitoringNamespaceMismatch", message)
+		cm.MarkFalse(conditions.ConditionKorrel8rAvailable, "MonitoringNamespaceMismatch", message)
+		cm.MarkFalse(string(platformcommon.ConditionTypeProvisioningSucceeded), "MonitoringNamespaceMismatch", message)
+		cm.MarkFalse(string(platformcommon.ConditionTypeReady), "MonitoringNamespaceMismatch", message)
+		cm.MarkFalse(string(platformcommon.ConditionTypeDegraded), "NotDegraded", "")
+		return true, nil
+	}
+
+	// Check prerequisite operators.
+	cooInfo, err := checkMonitoringPreconditionsWithCOOVersion(ctx, r.Client, monitoring)
+	markCOOVersionCompatibility(cm, cooInfo)
+	if err != nil {
+		var missingOperators *missingOperatorsError
+		if !errors.As(err, &missingOperators) {
+			return true, err
+		}
+		message := fmt.Sprintf("Required monitoring dependencies are missing: %s", err.Error())
+		cm.MarkFalse(conditions.ConditionMonitoringDependenciesReady,
+			conditions.MissingOperatorReason,
+			message)
+		cm.MarkFalse(conditions.ConditionMonitoringAvailable,
+			conditions.MissingOperatorReason,
+			message)
+		cm.AggregateReady()
+		log.Error(err, "Monitoring preconditions failed")
+		return true, nil
+	}
+	cm.MarkTrue(conditions.ConditionMonitoringDependenciesReady)
+	cm.MarkTrue(conditions.ConditionMonitoringAvailable)
+	return false, nil
+}
+
+// postDeployResult decides the requeue behavior once desired state has been
+// applied and the garbage collection sweep has run.
+func postDeployResult(monitoring *v1alpha1.Monitoring, cm *conditions.ConditionsManager, caReady, requeueNeeded, gcFailed bool) ctrl.Result {
 	if !caReady {
 		cm.MarkFalse(string(platformcommon.ConditionTypeProvisioningSucceeded),
 			"PrometheusCAUnavailable", "Waiting for Prometheus CA Secret before applying MonitoringStack")
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: 15 * time.Second}
 	}
 
 	// The GPU Operator itself is not watched (only core kinds are). An Unknown
@@ -449,7 +483,7 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 	// non-True verdict gets the slower bounded refresh added in the defer, since
 	// installing the operator without an exporter Service produces no event.
 	if requeueNeeded || usageLogsAwaitingCredential(monitoring) || dcgmExporterCheckPending(monitoring) {
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: 30 * time.Second}
 	}
 
 	// Every earlier return after the garbage collection sweep either already
@@ -459,10 +493,10 @@ func (r *MonitoringReconciler) reconcile(ctx context.Context, monitoring *v1alph
 	// stale owned resources could outlive their desired state indefinitely
 	// while status reports success.
 	if gcFailed {
-		return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
+		return ctrl.Result{RequeueAfter: 1 * time.Minute}
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{}
 }
 
 func initializeCOOVersionCompatibilityCondition(cm *conditions.ConditionsManager, monitoring *v1alpha1.Monitoring) bool {

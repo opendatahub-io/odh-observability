@@ -27,6 +27,7 @@ import (
 	rendertemplate "github.com/opendatahub-io/odh-platform-utilities/pkg/render/template"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -1568,6 +1569,116 @@ func TestExporterSchemaValidate_DebugInvalidVerbosity(t *testing.T) {
 	}
 }
 
+func TestExporterSchemaValidate_File(t *testing.T) {
+	config := map[string]any{
+		"path":           "/var/log/usage-logs/usage.log",
+		"rotation":       map[string]any{"max_megabytes": 100, "max_days": 7, "max_backups": 10, "localtime": true},
+		"flush_interval": "1s",
+		"format":         "json",
+	}
+	err := validateExporterSchema("file", config)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestExporterSchemaValidate_FileMissingPath(t *testing.T) {
+	config := map[string]any{
+		"format": "json",
+	}
+	err := validateExporterSchema("file", config)
+	if err == nil {
+		t.Fatal("expected error for file exporter missing required path")
+	}
+}
+
+func TestExporterSchemaValidate_FileDisallowedField(t *testing.T) {
+	config := map[string]any{
+		"path":          "/var/log/usage-logs/usage.log",
+		"sending_queue": map[string]any{"enabled": true},
+	}
+	err := validateExporterSchema("file", config)
+	if err == nil {
+		t.Fatal("expected error for file exporter with disallowed sending_queue field")
+	}
+}
+
+func TestWithDiskQueue_FileExporterUntouched(t *testing.T) {
+	configYAML := `path: /var/log/usage-logs/usage.log
+rotation:
+  max_megabytes: 100
+flush_interval: 1s
+`
+	if exporterSupportsQueueRetry("file") {
+		t.Fatal("exporterSupportsQueueRetry('file'): want false, the file exporter does not accept queue/retry settings")
+	}
+
+	queued, err := withDiskQueue("file", configYAML, usageLogsQueueSize)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if queued != configYAML {
+		t.Errorf("withDiskQueue must leave the file exporter config verbatim.\nwant:\n%s\ngot:\n%s", configYAML, queued)
+	}
+
+	var config map[string]any
+	if err := yaml.Unmarshal([]byte(queued), &config); err != nil {
+		t.Fatalf("failed to unmarshal result: %v", err)
+	}
+	for _, key := range []string{"sending_queue", "retry_on_failure"} {
+		if _, ok := config[key]; ok {
+			t.Errorf("withDiskQueue must not inject %q into the file exporter config", key)
+		}
+	}
+}
+
+func TestWithDiskQueue_FileAuditExporterUntouched(t *testing.T) {
+	configYAML := `path: /var/log/usage-logs/usage.log
+rotation:
+  max_megabytes: 100
+flush_interval: 1s
+`
+	if exporterSupportsQueueRetry("file/audit") {
+		t.Fatal("exporterSupportsQueueRetry('file/audit'): want false, the file exporter does not accept queue/retry settings")
+	}
+
+	queued, err := withDiskQueue("file/audit", configYAML, usageLogsQueueSize)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if queued != configYAML {
+		t.Errorf("withDiskQueue must leave the file/audit exporter config verbatim.\nwant:\n%s\ngot:\n%s", configYAML, queued)
+	}
+
+	var config map[string]any
+	if err := yaml.Unmarshal([]byte(queued), &config); err != nil {
+		t.Fatalf("failed to unmarshal result: %v", err)
+	}
+	for _, key := range []string{"sending_queue", "retry_on_failure"} {
+		if _, ok := config[key]; ok {
+			t.Errorf("withDiskQueue must not inject %q into the file/audit exporter config", key)
+		}
+	}
+}
+
+func TestWithDiskQueue_UnknownExporterTypeUntouched(t *testing.T) {
+	// A type without a schema
+	// is not confirmed to accept the injected fields, so the config must pass
+	// through unchanged rather than risk the collector rejecting it at startup.
+	configYAML := `some_field: some-value`
+	if exporterSupportsQueueRetry("somefancyexporter") {
+		t.Fatal("exporterSupportsQueueRetry('somefancyexporter'): want false for an unverified exporter type")
+	}
+
+	queued, err := withDiskQueue("somefancyexporter", configYAML, usageLogsQueueSize)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if queued != configYAML {
+		t.Errorf("withDiskQueue must leave an unverified exporter type's config verbatim.\nwant:\n%s\ngot:\n%s", configYAML, queued)
+	}
+}
+
 func TestExporterSchemaValidate_PrometheusRemoteWrite(t *testing.T) {
 	config := map[string]any{
 		"endpoint": "https://prometheus.example.com:9090/api/v1/write",
@@ -1585,5 +1696,405 @@ func TestExporterSchemaValidate_UnknownTypePassesThrough(t *testing.T) {
 	err := validateExporterSchema("completely_custom", config)
 	if err != nil {
 		t.Fatalf("unknown exporter types should pass validation, got: %v", err)
+	}
+}
+
+// The file exporter's flush_interval must accept exactly what the collector's
+// time.ParseDuration-based decoder accepts.
+func TestGoDurationRE_MatchesParseDuration(t *testing.T) {
+	for _, v := range []string{
+		"1s", "250ms", "1.5s", "1h30m", "2m30.5s", "0", "+0", "-5s", ".5s", "5.s",
+		"1µs", "1us", "10ns", "",
+		"1", "5", "s", "1d", "1w", "1 s", "1s ", "1h-30m", "--1s", "1.2.3s", "1S", "0s0",
+	} {
+		_, err := time.ParseDuration(v)
+		if got, want := goDurationRE.MatchString(v), err == nil; got != want {
+			t.Errorf("%q: regex match=%v, ParseDuration ok=%v", v, got, want)
+		}
+	}
+}
+
+// The file exporter's compression is "" (none) or "zstd". validateExporters is the
+// single validation path for metrics, traces and usage-log exporters.
+func TestValidateExporters_FileCompression(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config  string
+		wantErr bool
+	}{
+		"empty": {`{"path":"/tmp/out.json","compression":""}`, false},
+		"zstd":  {`{"path":"/tmp/out.json","compression":"zstd"}`, false},
+		"gzip":  {`{"path":"/tmp/out.json","compression":"gzip"}`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := validateExporters(map[string]kruntime.RawExtension{"file": {Raw: []byte(tc.config)}})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// An explicit null is accepted for the file exporter's object fields and the key
+// stays in the rendered config, where the collector sees it: a present null
+// rotation enables rotation with default settings.
+func TestValidateExporters_FileNullRotation(t *testing.T) {
+	for _, field := range []string{"rotation", "group_by", "compression_params"} {
+		out, err := validateExporters(map[string]kruntime.RawExtension{
+			"file": {Raw: []byte(`{"path":"/tmp/out.json","` + field + `":null}`)},
+		})
+		if err != nil {
+			t.Errorf("null %s must be accepted: %v", field, err)
+			continue
+		}
+		if !strings.Contains(out["file"], field+": null") {
+			t.Errorf("%s key must remain in the output:\n%s", field, out["file"])
+		}
+	}
+}
+
+// A negative flush_interval parses as a duration but is rejected by the collector at
+// startup, so it must be refused here, before the live collector is replaced.
+func TestValidateExporters_FileFlushIntervalSign(t *testing.T) {
+	for value, wantErr := range map[string]bool{
+		"0": false, "+0": false, "-0": false, "0s": false, "-0s": false,
+		"1s": false, "+1.5s": false, "1h30m": false,
+		"-1s": true, "-1h30m": true, "-.5s": true,
+		// Match the pattern but overflow time.Duration, in either direction.
+		"99999999999h": true, "-99999999999h": true, "9223372036854775808ns": true,
+	} {
+		_, err := validateExporters(map[string]kruntime.RawExtension{
+			"file": {Raw: []byte(`{"path":"/tmp/out.json","flush_interval":"` + value + `"}`)},
+		})
+		if (err != nil) != wantErr {
+			t.Errorf("flush_interval %q: err=%v, wantErr=%v", value, err, wantErr)
+		}
+	}
+}
+
+// fileexporter enables rotation whenever the key is present, null included, and
+// refuses to start with append: true, so that pairing is rejected before deployment.
+func TestValidateExporters_FileAppendWithRotation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config  string
+		wantErr bool
+	}{
+		"append with null rotation":   {`{"path":"/p","append":true,"rotation":null}`, true},
+		"append with object rotation": {`{"path":"/p","append":true,"rotation":{"max_megabytes":10}}`, true},
+		"append false, null rotation": {`{"path":"/p","append":false,"rotation":null}`, false},
+		"append unset, null rotation": {`{"path":"/p","rotation":null}`, false},
+		"object rotation":             {`{"path":"/p","rotation":{"max_megabytes":10}}`, false},
+		"append without rotation":     {`{"path":"/p","append":true}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := validateExporters(map[string]kruntime.RawExtension{"file": {Raw: []byte(tc.config)}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if !tc.wantErr && strings.Contains(tc.config, `"rotation":null`) && !strings.Contains(out["file"], "rotation: null") {
+				t.Errorf("rotation: null must stay in the output:\n%s", out["file"])
+			}
+		})
+	}
+}
+
+// flush_interval also accepts a bare number, which the collector reads as nanoseconds:
+// mapstructure sets an integer-backed duration from a float by truncating toward zero.
+// Existing CRs may carry one. The sign and range checks apply to the converted value, so
+// -0.5 (0) is valid and -1.5 (-1) is not; numeric strings and booleans stay invalid.
+func TestValidateExporters_FileFlushIntervalNumeric(t *testing.T) {
+	for literal, wantErr := range map[string]bool{
+		"0": false, "5": false, "1000000000": false,
+		"5.5": false, "0.5": false, "-0.5": false, "1e3": false,
+		"-5": true, "-1.5": true, "-1e3": true,
+		"1e19": true, "-1e19": true, "9223372036854775808": true,
+		`"5"`: true, "true": true,
+	} {
+		_, err := validateExporters(map[string]kruntime.RawExtension{
+			"file": {Raw: []byte(`{"path":"/tmp/out.json","flush_interval":` + literal + `}`)},
+		})
+		if (err != nil) != wantErr {
+			t.Errorf("flush_interval %s: err=%v, wantErr=%v", literal, err, wantErr)
+		}
+	}
+}
+
+// fileexporter refuses to start on these combinations, so they are rejected before the
+// live collector is replaced.
+func TestValidateExporters_FileCrossFieldRules(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config  string
+		wantErr bool
+	}{
+		"group_by, no asterisk":          {`{"path":"/data/out.json","group_by":{"enabled":true}}`, true},
+		"group_by, two asterisks":        {`{"path":"/data/*/*.json","group_by":{"enabled":true}}`, true},
+		"group_by, leading asterisk":     {`{"path":"*/out.json","group_by":{"enabled":true}}`, true},
+		"group_by, one asterisk":         {`{"path":"/data/*.json","group_by":{"enabled":true}}`, false},
+		"group_by disabled, no asterisk": {`{"path":"/data/out.json","group_by":{"enabled":false}}`, false},
+		"group_by null, no asterisk":     {`{"path":"/data/out.json","group_by":null}`, false},
+		"permissions without create":     {`{"path":"/p","directory_permissions":"0755"}`, true},
+		"permissions, create false":      {`{"path":"/p","create_directory":false,"directory_permissions":"0755"}`, true},
+		"permissions not octal":          {`{"path":"/p","create_directory":true,"directory_permissions":"0789"}`, true},
+		"permissions beyond 0777":        {`{"path":"/p","create_directory":true,"directory_permissions":"1777"}`, true},
+		"permissions negative":           {`{"path":"/p","create_directory":true,"directory_permissions":"-755"}`, true},
+		"permissions valid":              {`{"path":"/p","create_directory":true,"directory_permissions":"0750"}`, false},
+		"create_directory without perms": {`{"path":"/p","create_directory":true}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := validateExporters(map[string]kruntime.RawExtension{"file": {Raw: []byte(tc.config)}})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// testDefaultQueueSize stands in for the capacity derived from the volume.
+const testDefaultQueueSize = 1_000_000
+
+// A disabled queue may carry settings that are only valid while it is off. withDiskQueue
+// enables the queue, so unusable queue settings are replaced with defaults and batch
+// settings the collector would refuse on an enabled queue are rejected, while values the
+// user chose that stay valid are kept.
+func TestWithDiskQueue_DisabledQueueCapacity(t *testing.T) {
+	const head = "endpoint: https://hub.example.com/otlp\n"
+	for name, tc := range map[string]struct {
+		queue         string // the sending_queue flow mapping
+		wantErr       string // substring of the rejection, empty when accepted
+		wantSize      any    // expected queue_size
+		wantSizer     any    // expected sizer, "<absent>" for no key, nil when unchecked
+		wantConsumers any    // expected num_consumers, nil when it must stay absent
+	}{
+		"capacity zero":     {queue: "{enabled: false, queue_size: 0}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"capacity null":     {queue: "{enabled: false, queue_size: null}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"capacity negative": {queue: "{enabled: false, queue_size: -1}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"capacity 250":      {queue: "{enabled: false, queue_size: 250}", wantSize: 250, wantSizer: "<absent>"},
+		"capacity unset":    {queue: "{enabled: false}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+
+		"consumers zero":     {queue: "{enabled: false, num_consumers: 0}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"consumers negative": {queue: "{enabled: false, num_consumers: -2}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"consumers null":     {queue: "{enabled: false, num_consumers: null}", wantSize: testDefaultQueueSize, wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items"},
+		"consumers 4":        {queue: "{enabled: false, num_consumers: 4}", wantSize: testDefaultQueueSize, wantConsumers: 4, wantSizer: "items"},
+
+		"batch sizer requests":      {queue: "{enabled: false, batch: {sizer: requests}}", wantErr: "batch.sizer"},
+		"batch flush_timeout zero":  {queue: "{enabled: false, batch: {flush_timeout: 0s}}", wantErr: "flush_timeout"},
+		"batch flush_timeout minus": {queue: "{enabled: false, batch: {flush_timeout: -1s}}", wantErr: "flush_timeout"},
+		"batch min_size negative":   {queue: "{enabled: false, batch: {min_size: -1}}", wantErr: "min_size"},
+		"batch max_size negative":   {queue: "{enabled: false, batch: {max_size: -1}}", wantErr: "max_size"},
+		"batch max below min":       {queue: "{enabled: false, batch: {min_size: 100, max_size: 50}}", wantErr: "greater or equal"},
+		"batch duplicate keys":      {queue: "{enabled: false, batch: {partition: {metadata_keys: [Tenant, tenant]}}}", wantErr: "repeats"},
+		"batch min above capacity":  {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {min_size: 500}}", wantErr: "queue_size"},
+		"batch sizers differ":       {queue: "{enabled: false, sizer: requests, queue_size: 250, batch: {sizer: items, min_size: 500}}", wantSize: 250, wantSizer: "requests"},
+		// Unset fields take the collector's values: min_size 8192, and a sizer inherited
+		// from an explicit queue sizer, otherwise items.
+		"batch max below default min":      {queue: "{enabled: false, batch: {max_size: 100}}", wantErr: "greater or equal"},
+		"batch max with explicit min":      {queue: "{enabled: false, batch: {min_size: 10, max_size: 100}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"empty batch, default sizers":      {queue: "{enabled: false, batch: {}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"inherited items, default min big": {queue: "{enabled: false, sizer: items, batch: {}}", wantErr: "queue_size"},
+		"inherited items, queue holds min": {queue: "{enabled: false, sizer: items, queue_size: 20000, batch: {}}", wantSize: 20000, wantSizer: "items"},
+		"inherited requests sizer":         {queue: "{enabled: false, sizer: requests, batch: {}}", wantErr: "batch.sizer"},
+		// An absent batch sizer inherits the queue sizer; a present null keeps items.
+		"null batch sizer keeps items":    {queue: "{enabled: false, sizer: requests, batch: {sizer: null}}", wantSize: usageLogsQueueSize, wantSizer: "requests"},
+		"absent batch sizer inherits":     {queue: "{enabled: false, sizer: requests, batch: {}}", wantErr: "batch.sizer"},
+		"null batch sizer, items queue":   {queue: "{enabled: false, sizer: items, queue_size: 20000, batch: {sizer: null}}", wantSize: 20000, wantSizer: "items"},
+		"null batch sizer still checked":  {queue: "{enabled: false, sizer: items, batch: {sizer: null}}", wantErr: "queue_size"},
+		"null queue sizer is the default": {queue: "{enabled: false, sizer: null, batch: {}}", wantErr: "batch.sizer"},
+		"empty batch sizer rejected":      {queue: "{enabled: false, batch: {sizer: \"\"}}", wantErr: "batch.sizer"},
+		"non-string batch sizer rejected": {queue: "{enabled: false, batch: {sizer: 5}}", wantErr: "batch.sizer"},
+		// The collector loads these fields as integers, truncating a float toward zero,
+		// so every check and the normalization use the truncated value.
+		"fractional capacity below one": {queue: "{enabled: false, queue_size: 0.5}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		"fractional capacity kept":      {queue: "{enabled: false, queue_size: 250.9}", wantSize: 250.9, wantSizer: "<absent>"},
+		"fractional consumers below one": {
+			queue: "{enabled: false, num_consumers: 0.9}", wantSize: testDefaultQueueSize,
+			wantConsumers: usageLogsQueueNumConsumers, wantSizer: "items",
+		},
+		"fractional consumers kept":         {queue: "{enabled: false, num_consumers: 4.7}", wantSize: testDefaultQueueSize, wantConsumers: 4.7, wantSizer: "items"},
+		"fractional max not below min":      {queue: "{enabled: false, batch: {min_size: 100.9, max_size: 100.2}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"fractional max truncates to unset": {queue: "{enabled: false, batch: {max_size: 0.9}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"fractional min truncates to zero":  {queue: "{enabled: false, batch: {min_size: -0.5}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"fractional min within capacity":    {queue: "{enabled: false, sizer: items, queue_size: 250.5, batch: {min_size: 250.9}}", wantSize: 250.5, wantSizer: "items"},
+		"fractional min above capacity":     {queue: "{enabled: false, sizer: items, queue_size: 250.5, batch: {min_size: 251.1}}", wantErr: "queue_size"},
+		"fractional max below min":          {queue: "{enabled: false, batch: {min_size: 100, max_size: 99.9}}", wantErr: "greater or equal"},
+		"fractional timeout truncates to 0": {queue: "{enabled: false, batch: {flush_timeout: 0.5}}", wantErr: "flush_timeout"},
+		"out of range min rejected":         {queue: "{enabled: false, batch: {min_size: 1e30}}", wantErr: "out of range"},
+		"out of range capacity replaced":    {queue: "{enabled: false, queue_size: 1e30}", wantSize: usageLogsQueueSize, wantSizer: "<absent>"},
+		// A present null decodes as zero (DecodeNil); only an absent key keeps the default.
+		"null min lets max stay small":      {queue: "{enabled: false, batch: {min_size: null, max_size: 500}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"absent min, small max rejected":    {queue: "{enabled: false, batch: {max_size: 500}}", wantErr: "greater or equal"},
+		"null max is unbounded":             {queue: "{enabled: false, batch: {max_size: null}}", wantSize: testDefaultQueueSize, wantSizer: "items"},
+		"null min, items queue holds it":    {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {min_size: null}}", wantSize: 250, wantSizer: "items"},
+		"absent min, items queue too small": {queue: "{enabled: false, sizer: items, queue_size: 250, batch: {}}", wantErr: "queue_size"},
+		"batch valid": {
+			queue:    "{enabled: false, queue_size: 250, batch: {sizer: items, flush_timeout: 2s, min_size: 100, max_size: 200}}",
+			wantSize: 250, wantSizer: "<absent>",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := withDiskQueue("otlphttp/hub", head+"sending_queue: "+tc.queue+"\n", testDefaultQueueSize)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want rejection containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]any
+			if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			queue, _ := cfg["sending_queue"].(map[string]any)
+			if queue["enabled"] != true {
+				t.Errorf("queue must be enabled: %v", queue)
+			}
+			if queue["queue_size"] != tc.wantSize {
+				t.Errorf("queue_size: want %v, got %v", tc.wantSize, queue["queue_size"])
+			}
+			if tc.wantSizer != nil {
+				sizer, present := queue["sizer"]
+				if tc.wantSizer == "<absent>" {
+					if present {
+						t.Errorf("sizer must stay unset, got %v", sizer)
+					}
+				} else if !present || sizer != tc.wantSizer {
+					t.Errorf("sizer: want %v, got %v (present=%v)", tc.wantSizer, sizer, present)
+				}
+			}
+			if got, present := queue["num_consumers"]; present != (tc.wantConsumers != nil) || (present && got != tc.wantConsumers) {
+				t.Errorf("num_consumers: want %v, got %v (present=%v)", tc.wantConsumers, got, present)
+			}
+		})
+	}
+}
+
+// An explicitly disabled batch is never validated by the collector, so its other fields
+// are left alone; the same fields on an enabled batch are rejected. Either way the queue
+// itself stays persistent.
+func TestWithDiskQueue_DisabledBatchIsNotValidated(t *testing.T) {
+	const head = "endpoint: https://hub.example.com/otlp\n"
+
+	for name, queue := range map[string]string{
+		"enabled true":  "{batch: {enabled: true, flush_timeout: 0s}}",
+		"enabled unset": "{batch: {flush_timeout: 0s}}",
+	} {
+		t.Run("zero timeout rejected, "+name, func(t *testing.T) {
+			_, err := withDiskQueue("otlphttp/hub", head+"sending_queue: "+queue+"\n", testDefaultQueueSize)
+			if err == nil || !strings.Contains(err.Error(), "flush_timeout") {
+				t.Fatalf("want flush_timeout rejection, got %v", err)
+			}
+		})
+	}
+
+	t.Run("zero timeout accepted when disabled", func(t *testing.T) {
+		out, err := withDiskQueue("otlphttp/hub", head+"sending_queue: {batch: {enabled: false, flush_timeout: 0s}}\n", testDefaultQueueSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		queue, _ := cfg["sending_queue"].(map[string]any)
+		if queue["enabled"] != true || queue["storage"] != usageLogsFileStorageExtension {
+			t.Errorf("the queue must stay persistent: %v", queue)
+		}
+		batch, _ := queue["batch"].(map[string]any)
+		if batch["enabled"] != false {
+			t.Errorf("the user's disabled batch must be kept as written: %v", queue["batch"])
+		}
+	})
+
+	t.Run("non-boolean enabled rejected", func(t *testing.T) {
+		_, err := withDiskQueue("otlphttp/hub", head+"sending_queue: {batch: {enabled: \"no\"}}\n", testDefaultQueueSize)
+		if err == nil || !strings.Contains(err.Error(), "enabled") {
+			t.Fatalf("want enabled rejection, got %v", err)
+		}
+	})
+}
+
+// encoding is a pointer in the collector's file exporter config, so an explicit null
+// is the same as leaving it out and the key stays in the rendered config.
+func TestValidateExporters_FileNullEncoding(t *testing.T) {
+	out, err := validateExporters(map[string]kruntime.RawExtension{
+		"file": {Raw: []byte(`{"path":"/tmp/out.json","encoding":null}`)},
+	})
+	if err != nil {
+		t.Fatalf("null encoding must be accepted: %v", err)
+	}
+	if !strings.Contains(out["file"], "encoding: null") {
+		t.Errorf("encoding key must remain in the output:\n%s", out["file"])
+	}
+
+	if _, err := validateExporters(map[string]kruntime.RawExtension{
+		"file": {Raw: []byte(`{"path":"/tmp/out.json","encoding":5}`)},
+	}); err == nil {
+		t.Error("a non-string encoding must still be rejected")
+	}
+}
+
+// The collector decodes a null scalar as its zero value, which is valid for these
+// optional file exporter fields, so an explicit null is accepted and kept in the
+// rendered config. Other value shapes, such as arrays, stay rejected.
+func TestValidateExporters_FileNullScalars(t *testing.T) {
+	for _, field := range []string{"flush_interval", "append", "compression", "create_directory", "directory_permissions"} {
+		t.Run(field, func(t *testing.T) {
+			out, err := validateExporters(map[string]kruntime.RawExtension{
+				"file": {Raw: []byte(`{"path":"/tmp/out.json","` + field + `":null}`)},
+			})
+			if err != nil {
+				t.Fatalf("null %s must be accepted: %v", field, err)
+			}
+			if !strings.Contains(out["file"], field+": null") {
+				t.Errorf("%s key must remain in the output:\n%s", field, out["file"])
+			}
+
+			if _, err := validateExporters(map[string]kruntime.RawExtension{
+				"file": {Raw: []byte(`{"path":"/tmp/out.json","` + field + `":["x"]}`)},
+			}); err == nil {
+				t.Errorf("an array %s must still be rejected", field)
+			}
+		})
+	}
+
+	// path and format have zero values the collector rejects, so null stays invalid.
+	for name, raw := range map[string]string{
+		"path":   `{"path":null}`,
+		"format": `{"path":"/tmp/out.json","format":null}`,
+	} {
+		if _, err := validateExporters(map[string]kruntime.RawExtension{"file": {Raw: []byte(raw)}}); err == nil {
+			t.Errorf("null %s must still be rejected", name)
+		}
+	}
+
+	// A null scalar does not trip the cross-field rules.
+	if _, err := validateExporters(map[string]kruntime.RawExtension{
+		"file": {Raw: []byte(`{"path":"/tmp/out.json","append":null,"rotation":{},"create_directory":null,"directory_permissions":null}`)},
+	}); err != nil {
+		t.Errorf("null append/create_directory/directory_permissions must not conflict with other fields: %v", err)
+	}
+}
+
+// An untouched sending_queue is sized from the queue volume: each exporter that
+// queues gets an equal share of the usable bytes, in records, rather than the
+// fixed request count that would leave most of the volume unused.
+func TestUsageLogsQueueCapacity(t *testing.T) {
+	for name, tc := range map[string]struct {
+		volume    string
+		exporters int
+		want      int
+	}{
+		"default volume, one exporter": {"2Gi", 1, 1431655},
+		"shared by two exporters":      {"2Gi", 2, 715827},
+		"custom volume":                {"1Gi", 1, 715827},
+		"tiny volume":                  {"1Mi", 1, 699},
+		"no queued exporters":          {"2Gi", 0, usageLogsQueueSize},
+		"unparseable volume":           {"bogus", 1, usageLogsQueueSize},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := usageLogsQueueCapacity(tc.volume, tc.exporters); got != tc.want {
+				t.Errorf("usageLogsQueueCapacity(%q, %d) = %d, want %d", tc.volume, tc.exporters, got, tc.want)
+			}
+		})
 	}
 }

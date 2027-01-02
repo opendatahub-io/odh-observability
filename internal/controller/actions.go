@@ -132,6 +132,9 @@ const (
 	clusterLoggingNamespace              = "openshift-logging"
 	ClusterLoggingNamespace              = clusterLoggingNamespace
 	usageLogsLokiStackResourceName       = "data-science-usage-logs-lokistack"
+	usageLogsCollectorResourceName       = "data-science-usage-logs"
+	otcModeDeployment                    = "deployment"
+	otcModeStatefulSet                   = "statefulset"
 	lokiStackResourceName                = "data-science-lokistack"
 	clusterLogForwarderResourceName      = "data-science-cluster-log-forwarder"
 	Korrel8rServiceName                  = "korrel8r"
@@ -935,6 +938,80 @@ func deployUsageLogsCollector(
 		src(UsageLogsOpenTelemetryCollectorNPTemplate),
 	)
 
+	return nil
+}
+
+// recreateUsageLogsCollectorOnModeChange deletes the existing collector when
+// the rendered replacement runs in a different OpenTelemetryCollector mode (a
+// statefulset with exporters, a deployment without). The operator's webhook
+// rejects an in-place change of mode, so the only way from a Deployment to a
+// StatefulSet (the default-on rollout of disk mode, and any later switch back
+// to memory) is delete and create. The create is the apply that follows; the
+// pause between the two is the collector's downtime, during which the
+// gateway-side shippers retry. PersistentVolumeClaims of a deleted StatefulSet
+// are left in place by the operator, so a switch back to disk finds its queue
+// again.
+//
+// It runs after rendering and after every preparation step, immediately before
+// the apply: the replacement has already been produced, so a gate refusal, a
+// failed preparation, or a rendering error earlier in the round leaves the
+// working collector intact. The delete is gated on the rendered set carrying
+// the replacement collector, so a round whose gates withheld the pipeline
+// deletes nothing.
+func recreateUsageLogsCollectorOnModeChange(ctx context.Context, c client.Client, monitoring *v1alpha1.Monitoring, desired []unstructured.Unstructured) error {
+	want := ""
+	for i := range desired {
+		obj := &desired[i]
+		if obj.GroupVersionKind() != gvk.OpenTelemetryCollector ||
+			obj.GetName() != usageLogsCollectorResourceName ||
+			obj.GetNamespace() != monitoringNamespace(monitoring) {
+			continue
+		}
+		mode, _, err := unstructured.NestedString(obj.Object, "spec", "mode")
+		if err != nil {
+			return fmt.Errorf("reading rendered usage logs collector mode: %w", err)
+		}
+		want = mode
+	}
+	if want == "" {
+		return nil
+	}
+
+	collector := &unstructured.Unstructured{}
+	collector.SetGroupVersionKind(gvk.OpenTelemetryCollector)
+
+	err := c.Get(ctx, types.NamespacedName{
+		Name:      usageLogsCollectorResourceName,
+		Namespace: monitoringNamespace(monitoring),
+	}, collector)
+	switch {
+	case k8serr.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("getting usage logs collector: %w", err)
+	}
+
+	have, _, _ := unstructured.NestedString(collector.Object, "spec", "mode")
+	if have == "" || have == want {
+		return nil
+	}
+
+	// An opted-out collector is not this operator's to delete, the same
+	// exemption the garbage collector honors: whoever set the annotation owns
+	// the object, including its mode.
+	if isNotManagedByODHOperator(collector) {
+		return nil
+	}
+
+	// Delete only the object that was read: a UID precondition keeps a
+	// replacement created between the cached read and the delete (or an object
+	// swapped in under the same name) from being removed. A UID mismatch
+	// surfaces as a conflict and fails the round, so the retry re-reads.
+	uid := collector.GetUID()
+	preconditions := client.Preconditions{UID: &uid}
+	if err := c.Delete(ctx, collector, preconditions); err != nil && !k8serr.IsNotFound(err) {
+		return fmt.Errorf("recreating usage logs collector to change mode %q to %q: %w", have, want, err)
+	}
 	return nil
 }
 

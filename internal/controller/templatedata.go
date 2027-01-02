@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -31,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/opendatahub-io/odh-platform-utilities/pkg/cluster"
@@ -40,6 +42,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -176,6 +179,8 @@ func buildTemplateData(ctx context.Context, c client.Client, monitoring *v1alpha
 		"TracesExporterNames":             []string{},
 		"UsageLogsExporters":              make(map[string]string),
 		"UsageLogsExporterNames":          []string{},
+		"UsageLogsQueuedExporterNames":    []string{},
+		"UsageLogsUnqueuedExporterNames":  []string{},
 		"UsageLogsCredentialSecret":       "",
 		"UsageLogsAttributes":             make(map[string]string),
 		"UsageLogsAttributeNames":         []string{},
@@ -724,7 +729,9 @@ func addUsageLogsData(monitoring *v1alpha1.Monitoring, lokiStackName, monitoring
 
 	// Independent of the Loki storage resolution above: the collector is named whether or
 	// not it is configured, because the reconciler looks it up either way.
-	templateData["UsageLogsCollectorName"] = "data-science-usage-logs"
+	templateData["UsageLogsCollectorName"] = usageLogsCollectorResourceName
+
+	addUsageLogsQueueData(usageLogs, templateData)
 
 	if usageLogs == nil {
 		templateData["UsageLogs"] = false
@@ -750,12 +757,427 @@ func addUsageLogsData(monitoring *v1alpha1.Monitoring, lokiStackName, monitoring
 	return addUsageLogsExportersData(usageLogs, templateData)
 }
 
+const (
+	// defaultUsageLogsDiskSize is the per-replica queue volume when usageLogs.queue.size is unset.
+	defaultUsageLogsDiskSize = "2Gi"
+	// usageLogsQueueSize is the fallback capacity, in the queue's sizer unit
+	// (requests unless the user set sizer), for a queue whose queue_size is unset
+	// or unusable but whose sizer the user chose. An untouched sending_queue gets
+	// its capacity from the queue volume instead; see usageLogsQueueCapacity.
+	usageLogsQueueSize = 1000
+	// usageLogsQueueRecordSize estimates the on-disk size of one queued record. It
+	// is the same rough 1.2 KB the batch cap uses.
+	usageLogsQueueRecordSize = 1200
+	// usageLogsQueueVolumeHeadroomPercent is the share of the queue volume the
+	// persistent queues may fill. The rest stays free for file_storage compaction,
+	// which rewrites the queue files when the collector rebinds the volume.
+	usageLogsQueueVolumeHeadroomPercent = 80
+	// usageLogsQueueFlushTimeout and usageLogsQueueMinSize shape the batching that
+	// replaces the batch processor in disk mode: batching must happen at the queue,
+	// because a processor batch is memory the sender was already told was delivered.
+	usageLogsQueueFlushTimeout = "1s"
+	usageLogsQueueMinSize      = 256
+	// usageLogsQueueMaxSize caps a batch, counted in records. Without it a backlog
+	// drains in batches as large as everything that piled up, and a destination's own
+	// size limit (a message broker's maximum message size, an HTTP body limit) turns
+	// the oversized batch into a permanent error that drops it instead of retrying.
+	// At roughly 1.2 KB per record 500 records stay well under a 1 MB limit.
+	usageLogsQueueMaxSize = 500
+	// usageLogsQueueNumConsumers is exporterhelper's default consumer count, used when a
+	// disabled queue carried a count the collector rejects once the queue is enabled.
+	usageLogsQueueNumConsumers = 10
+	// usageLogsFileStorageExtension is the extension every persistent queue uses.
+	usageLogsFileStorageExtension = "file_storage"
+)
+
+// usageLogsDiskQueue reports whether the collector keeps a disk queue: exactly when there
+// are exporters to forward to. The local Loki write is best effort and needs none, so a
+// cluster that only stores locally runs the collector as a Deployment without a volume.
+func usageLogsDiskQueue(usageLogs *v1alpha1.UsageLogs) bool {
+	return usageLogs != nil && len(usageLogs.Exporters) > 0
+}
+
+// usageLogsQueueVolumeSize resolves usageLogs.queue.size, defaulting when unset.
+func usageLogsQueueVolumeSize(usageLogs *v1alpha1.UsageLogs) string {
+	if usageLogs != nil && usageLogs.Queue != nil && usageLogs.Queue.Size != "" {
+		return usageLogs.Queue.Size
+	}
+	return defaultUsageLogsDiskSize
+}
+
+// addUsageLogsQueueData resolves the disk queue the forwarding exporters use.
+func addUsageLogsQueueData(usageLogs *v1alpha1.UsageLogs, templateData map[string]any) {
+	size := usageLogsQueueVolumeSize(usageLogs)
+	storageClass := ""
+	if usageLogs != nil && usageLogs.Queue != nil {
+		storageClass = usageLogs.Queue.StorageClassName
+	}
+
+	templateData["UsageLogsDiskQueue"] = usageLogsDiskQueue(usageLogs)
+	templateData["UsageLogsDiskSize"] = size
+	templateData["UsageLogsDiskStorageClass"] = storageClass
+}
+
+// exporterSupportsQueueRetry reports whether the exporter type is confirmed to
+// accept exporterhelper's sending_queue and retry_on_failure settings. Types
+// with a schema are decided by it (debug prints records and file writes to
+// local disk itself, so neither queues or retries). A type without a schema is
+// not confirmed to accept them and keeps the user's config verbatim, because
+// the collector rejects unknown fields at startup.
+func exporterSupportsQueueRetry(exporterName string) bool {
+	exporterType := getExporterType(exporterName)
+	s, exists := metricsExporterSchemas[exporterType]
+	if !exists {
+		return false
+	}
+	return slices.Contains(s.AllowedFields, "sending_queue") &&
+		slices.Contains(s.AllowedFields, "retry_on_failure")
+}
+
+// usageLogsQueueCapacity returns the per-exporter capacity, in records, for an
+// untouched sending_queue. Every exporter that queues shares the volume, so each
+// gets an equal share of the usable bytes, divided by the estimated record size.
+// An unparseable volume or no queued exporters falls back to usageLogsQueueSize.
+func usageLogsQueueCapacity(volumeSize string, queuedExporters int) int {
+	if queuedExporters < 1 {
+		return usageLogsQueueSize
+	}
+	volume, err := resource.ParseQuantity(volumeSize)
+	if err != nil {
+		return usageLogsQueueSize
+	}
+	usable := volume.Value() * int64(usageLogsQueueVolumeHeadroomPercent) / 100
+	capacity := usable / int64(queuedExporters) / usageLogsQueueRecordSize
+	if capacity < 1 {
+		return 1
+	}
+	return int(capacity)
+}
+
+// withDiskQueue makes an exporter's queue persistent. The exporter keeps any sending_queue
+// tuning the user wrote (sizer, queue_size, batch, num_consumers) but cannot turn the queue
+// off or point it elsewhere, and retries never expire: a record the collector acknowledged
+// must stay queued through an outage, not be dropped after the default five minutes. An
+// untouched queue is sized in records from the queue volume (defaultQueueSize).
+//
+// Exporters that do not support the queue and retry settings are returned
+// untouched, and the mutated config is re-validated before it is handed back,
+// so the live collector is never replaced by a config the exporter type
+// rejects.
+func withDiskQueue(exporterName, configYAML string, defaultQueueSize int) (string, error) {
+	config := map[string]any{}
+	if err := yaml.Unmarshal([]byte(configYAML), &config); err != nil {
+		return "", fmt.Errorf("failed to unmarshal exporter config: %w", err)
+	}
+
+	if !exporterSupportsQueueRetry(exporterName) {
+		return configYAML, nil
+	}
+
+	queue, _ := config["sending_queue"].(map[string]any)
+	if queue == nil {
+		queue = map[string]any{}
+	}
+	queue["enabled"] = true
+	queue["storage"] = usageLogsFileStorageExtension
+	// wait_for_result cannot be true with persistent storage: the queue would
+	// hold the sender's thread for every retry of every batch, and the collector
+	// rejects the pairing at startup. Forced rather than rejected so a user
+	// copy-pasting an in-memory exporter's tuning does not take the pipeline
+	// down over a flag that means nothing on disk.
+	queue["wait_for_result"] = false
+	// The collector requires a positive consumer count on an enabled queue, but not on
+	// a disabled one. Only a count that is present and unusable is replaced; an unset
+	// count keeps the exporter's own default.
+	if consumers, ok := queue["num_consumers"]; ok && nonPositiveNumber(consumers) {
+		queue["num_consumers"] = usageLogsQueueNumConsumers
+	}
+	_, sizerSet := queue["sizer"]
+	_, sizeSet := queue["queue_size"]
+	switch {
+	case !sizerSet && !sizeSet:
+		// The queue is untouched: count records, not requests, and size it from
+		// the volume so an outage can use the disk instead of stopping after a
+		// few thousand requests.
+		queue["sizer"] = "items"
+		queue["queue_size"] = defaultQueueSize
+	case !sizeSet || nonPositiveNumber(queue["queue_size"]):
+		// The user chose the sizer, so the capacity is counted in their unit. A
+		// disabled queue may carry a capacity the collector never validated (zero,
+		// say); enabling it makes that capacity invalid, so it is replaced with
+		// the fallback. A positive capacity of the user's choosing is kept.
+		queue["queue_size"] = usageLogsQueueSize
+	}
+	if userBatch, ok := queue["batch"]; ok {
+		if err := validateUserQueueBatch(queue, userBatch); err != nil {
+			return "", err
+		}
+	} else {
+		minSize := usageLogsQueueMinSize
+		maxSize := usageLogsQueueMaxSize
+		// When the queue counts the same unit the batch will (items), a batch
+		// must not wait for more items than the queue can even hold: it would
+		// never fill, and only the flush timeout would ship it. The injected
+		// default is capped at the queue's capacity; a queue sized in another
+		// unit (or unsetting the sizer, leaving requests) is not comparable and
+		// keeps the default, and a user-supplied batch block is never touched.
+		if queueSizer, _ := queue["sizer"].(string); queueSizer == "items" {
+			if capacity := queueCapacity(queue["queue_size"]); capacity > 0 {
+				minSize = min(minSize, capacity)
+				maxSize = max(minSize, min(maxSize, capacity))
+			}
+		}
+		queue["batch"] = map[string]any{
+			"sizer":         "items",
+			"flush_timeout": usageLogsQueueFlushTimeout,
+			"min_size":      minSize,
+			"max_size":      maxSize,
+		}
+	}
+	config["sending_queue"] = queue
+
+	retry, _ := config["retry_on_failure"].(map[string]any)
+	if retry == nil {
+		retry = map[string]any{}
+	}
+	retry["enabled"] = true
+	retry["max_elapsed_time"] = 0
+	config["retry_on_failure"] = retry
+
+	// The injected settings must survive the exporter's own schema: a field
+	// this type disallows would be rejected by the collector at startup, after
+	// the live collector had already been replaced.
+	if err := validateExporterSchema(exporterName, config); err != nil {
+		return "", fmt.Errorf("injected queue settings are invalid for exporter '%s': %w", exporterName, err)
+	}
+
+	out, err := yaml.Marshal(config)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal exporter config: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// stringList reads a YAML list, keeping only its string items.
+func stringList(v any) []string {
+	items, _ := v.([]any)
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if str, ok := item.(string); ok {
+			out = append(out, str)
+		}
+	}
+	return out
+}
+
+// collectorInt reads a YAML number the way the collector loads it into an integer
+// field (queue_size, num_consumers, min_size, max_size, or an integer-backed
+// duration): mapstructure truncates a float toward zero, so 5.5 is 5 and -0.5 is 0.
+// Every check uses this value, never the raw float. isNumber is false for any other
+// type, which is left to the exporter's own decoding. A float that is not finite or
+// does not fit an int64 has no such conversion and is an error.
+func collectorInt(v any) (int64, bool, error) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true, nil
+	case int32:
+		return int64(x), true, nil
+	case int64:
+		return x, true, nil
+	case float64:
+		if !(x >= -(1<<63) && x < 1<<63) {
+			return 0, true, fmt.Errorf("%v is out of range", x)
+		}
+		return int64(x), true, nil
+	default:
+		return 0, false, nil
+	}
+}
+
+// Collector defaults (exporterhelper) that a partly written batch block keeps for the
+// fields it leaves out.
+const (
+	collectorQueueSizer   = "requests"
+	collectorBatchSizer   = "items"
+	collectorBatchMinSize = 8192
+)
+
+// resolveQueueBatchSizers returns the queue and batch sizers the collector will use.
+// The collector inherits the queue sizer only when the queue sets "sizer" and the batch
+// block does not: a present key, null included, counts as set, and a null leaves the
+// default in place. A null queue sizer is therefore the queue default. The batch sizer
+// must end up as items or bytes.
+func resolveQueueBatchSizers(queue, batch map[string]any) (string, string, error) {
+	queueSizerRaw, queueSizerSet := queue["sizer"]
+	queueSizerText, _ := queueSizerRaw.(string)
+	queueSizer := cmp.Or(queueSizerText, collectorQueueSizer)
+
+	batchSizer := collectorBatchSizer
+	if raw, set := batch["sizer"]; !set {
+		if queueSizerSet {
+			batchSizer = queueSizer
+		}
+	} else if raw != nil {
+		text, isString := raw.(string)
+		if !isString {
+			return "", "", fmt.Errorf("sending_queue.batch.sizer must be items or bytes, got %v", raw)
+		}
+		batchSizer = text
+	}
+	if batchSizer != "items" && batchSizer != "bytes" {
+		return "", "", fmt.Errorf("sending_queue.batch.sizer must be items or bytes, got %q (inherited from the queue sizer when unset)", batchSizer)
+	}
+	return queueSizer, batchSizer, nil
+}
+
+// validateBatchFlushTimeout checks a present flush_timeout: a duration string or a
+// number of nanoseconds, positive once the collector has loaded it.
+func validateBatchFlushTimeout(batch map[string]any) error {
+	timeout, set := batch["flush_timeout"]
+	if !set {
+		return nil
+	}
+	if text, isString := timeout.(string); isString {
+		if d, err := time.ParseDuration(text); err != nil || d <= 0 {
+			return fmt.Errorf("sending_queue.batch.flush_timeout must be a positive duration, got %q", text)
+		}
+		return nil
+	}
+	if n, isNumber, err := collectorInt(timeout); err != nil || !isNumber || n <= 0 {
+		return fmt.Errorf("sending_queue.batch.flush_timeout must be a positive duration, got %v", timeout)
+	}
+	return nil
+}
+
+// batchSizeBounds returns the min_size and max_size the collector will load, as
+// integers: an absent min_size is the collector default and an absent max_size is
+// unbounded (0), while a present null is 0 for either. Both must be non-negative.
+func batchSizeBounds(batch map[string]any) (int64, int64, error) {
+	minSize := int64(collectorBatchMinSize)
+	maxSize := int64(0)
+	for _, bound := range []struct {
+		key   string
+		value *int64
+	}{{"min_size", &minSize}, {"max_size", &maxSize}} {
+		raw, set := batch[bound.key]
+		if !set {
+			continue
+		}
+		// The collector decodes with DecodeNil, so a present null lands on an integer
+		// field as zero rather than leaving the default: only an absent key keeps it.
+		if raw == nil {
+			*bound.value = 0
+			continue
+		}
+		n, isNumber, convErr := collectorInt(raw)
+		if convErr != nil {
+			return 0, 0, fmt.Errorf("sending_queue.batch.%s %w", bound.key, convErr)
+		}
+		if isNumber {
+			*bound.value = n
+		}
+		if *bound.value < 0 {
+			return 0, 0, fmt.Errorf("sending_queue.batch.%s must be non-negative, got %v", bound.key, raw)
+		}
+	}
+	return minSize, maxSize, nil
+}
+
+// validateUserQueueBatch rejects a user-supplied sending_queue.batch that the collector
+// refuses on an enabled queue. withDiskQueue enables the queue, so settings that were
+// harmless while it was off now stop the collector at startup, after the live collector
+// was replaced. They are rejected with the reason instead of being rewritten, because
+// the batch tuning is the user's, and a batch the user disabled is left alone.
+//
+// Checks use the values the collector will see: an absent batch sizer inherits the
+// queue sizer when the queue sets one and otherwise is items, a null batch sizer keeps
+// the items default, and an unset min_size is 8192.
+func validateUserQueueBatch(queue map[string]any, rawBatch any) error {
+	batch, ok := rawBatch.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	// "enabled: false" switches batching off whatever else the block holds, so the
+	// collector never validates the rest. A non-boolean value it refuses outright.
+	if enabled, set := batch["enabled"]; set {
+		on, isBool := enabled.(bool)
+		if !isBool {
+			return fmt.Errorf("sending_queue.batch.enabled must be true or false, got %v", enabled)
+		}
+		if !on {
+			return nil
+		}
+	}
+
+	queueSizer, batchSizer, err := resolveQueueBatchSizers(queue, batch)
+	if err != nil {
+		return err
+	}
+
+	if err := validateBatchFlushTimeout(batch); err != nil {
+		return err
+	}
+
+	minSize, maxSize, err := batchSizeBounds(batch)
+	if err != nil {
+		return err
+	}
+	if maxSize > 0 && maxSize < minSize {
+		return fmt.Errorf("sending_queue.batch.max_size (%d) must be greater or equal to min_size (%d, default %d when unset)",
+			maxSize, minSize, collectorBatchMinSize)
+	}
+
+	if partition, _ := batch["partition"].(map[string]any); partition != nil {
+		seen := map[string]struct{}{}
+		for _, key := range stringList(partition["metadata_keys"]) {
+			lower := strings.ToLower(key)
+			if _, dup := seen[lower]; dup {
+				return fmt.Errorf("sending_queue.batch.partition.metadata_keys repeats %q (case-insensitive)", lower)
+			}
+			seen[lower] = struct{}{}
+		}
+	}
+
+	// A batch that waits for more than the queue can hold never fills. The collector
+	// compares the two only when they count the same unit.
+	if batchSizer == queueSizer {
+		if capacity, isNumber, err := collectorInt(queue["queue_size"]); err == nil && isNumber && minSize > capacity {
+			return fmt.Errorf("sending_queue.batch.min_size (%d, default %d when unset) must be less than or equal to queue_size (%d)",
+				minSize, collectorBatchMinSize, capacity)
+		}
+	}
+	return nil
+}
+
+// nonPositiveNumber reports whether v is null or a number the collector loads as zero
+// or less, or cannot load at all. Other types are left to the exporter's own decoding.
+func nonPositiveNumber(v any) bool {
+	if v == nil {
+		return true
+	}
+	n, isNumber, err := collectorInt(v)
+	return err != nil || (isNumber && n <= 0)
+}
+
+// queueCapacity reads a user-supplied queue_size as the count the collector loads;
+// anything that is not a usable number is not a capacity to cap against.
+func queueCapacity(v any) int {
+	n, isNumber, err := collectorInt(v)
+	if err != nil || !isNumber {
+		return 0
+	}
+	return int(n)
+}
+
 // addUsageLogsExportersData validates the usage-log exporters and the resource
 // attributes stamped alongside them. Both feed the remote pipeline only, so the
 // spoke-local write keeps the record shape its dashboards and tenancy proxy expect.
 func addUsageLogsExportersData(usageLogs *v1alpha1.UsageLogs, templateData map[string]any) error {
 	validatedExporters := make(map[string]string)
 	exporterNames := make([]string, 0)
+	queuedNames := make([]string, 0)
+	unqueuedNames := make([]string, 0)
 
 	if len(usageLogs.Exporters) > 0 {
 		var err error
@@ -768,10 +1190,33 @@ func addUsageLogsExportersData(usageLogs *v1alpha1.UsageLogs, templateData map[s
 			exporterNames = append(exporterNames, name)
 		}
 		sort.Strings(exporterNames)
+
+		// Exporters without a persistent queue are batched by a processor in their
+		// own pipeline; the disk-queued ones batch in the queue and must not be.
+		for _, name := range exporterNames {
+			if exporterSupportsQueueRetry(name) {
+				queuedNames = append(queuedNames, name)
+			} else {
+				unqueuedNames = append(unqueuedNames, name)
+			}
+		}
+
+		if disk, _ := templateData["UsageLogsDiskQueue"].(bool); disk {
+			defaultQueueSize := usageLogsQueueCapacity(usageLogsQueueVolumeSize(usageLogs), len(queuedNames))
+			for _, name := range exporterNames {
+				queued, err := withDiskQueue(name, validatedExporters[name], defaultQueueSize)
+				if err != nil {
+					return fmt.Errorf("%w: exporter '%s': %w", errUsageLogsExporterInvalid, name, err)
+				}
+				validatedExporters[name] = queued
+			}
+		}
 	}
 
 	templateData["UsageLogsExporters"] = validatedExporters
 	templateData["UsageLogsExporterNames"] = exporterNames
+	templateData["UsageLogsQueuedExporterNames"] = queuedNames
+	templateData["UsageLogsUnqueuedExporterNames"] = unqueuedNames
 	templateData["UsageLogsCredentialSecret"] = usageLogs.CredentialSecret
 
 	// Sorted so the rendered processor is byte-stable across reconciles; an
@@ -1210,6 +1655,14 @@ type ExporterSchema struct {
 	AllowedFields  []string
 	FieldTypes     map[string]FieldType
 	FieldRules     map[string][]ValidationRule
+	// ConfigRules check constraints that span fields, after the per-field checks.
+	ConfigRules []ConfigRule
+}
+
+// ConfigRule validates a relationship between fields of one exporter config.
+type ConfigRule struct {
+	Name     string
+	Validate func(config map[string]any) error
 }
 
 // FieldType defines the expected type and constraints for a field.
@@ -1219,6 +1672,12 @@ type FieldType struct {
 	MinLength     *int
 	MaxLength     *int
 	AllowedValues []string
+	// Nullable accepts an explicit null. The key stays in the rendered config, so the
+	// collector sees it, and what a null means there depends on the field: a pointer
+	// or struct field (fileexporter's "rotation", null included, enables rotation with
+	// default settings) or, for a scalar, the zero value, since the collector decodes
+	// with DecodeNil. Mark a field nullable only when that zero value is valid.
+	Nullable bool
 }
 
 // ValidationRule defines custom validation logic for a field.
@@ -1226,6 +1685,13 @@ type ValidationRule struct {
 	Name     string
 	Validate func(field string, value any) error
 }
+
+// goDurationRE matches the strings time.ParseDuration accepts: an optional sign
+// followed by one or more number+unit terms (fractions and compounds such as
+// "1.5s" or "1h30m"), or a bare zero.
+//
+//nolint:gochecknoglobals
+var goDurationRE = regexp.MustCompile(`^(?:[+-]?0|[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|µs|μs|ms|s|m|h))+)$`)
 
 //nolint:gochecknoglobals
 var metricsExporterSchemas = map[string]ExporterSchema{
@@ -1288,6 +1754,51 @@ var metricsExporterSchemas = map[string]ExporterSchema{
 			"sampling_thereafter": {Type: "int"},
 		},
 	},
+	// The file exporter writes to local disk directly, so exporterhelper's
+	// sending_queue and retry_on_failure do not apply to it (the CI-pinned
+	// Collector 0.158.0 rejects both at startup). Giving it a schema keeps
+	// withDiskQueue from injecting them and validates user configs here,
+	// before the live collector is replaced. Fields match the Collector
+	// 0.158.0 fileexporter Config.
+	"file": {
+		RequiredFields: []string{"path"},
+		AllowedFields: []string{
+			"path", "append", "rotation", "format", "encoding", "compression",
+			"compression_params", "flush_interval", "group_by", "create_directory",
+			"directory_permissions",
+		},
+		FieldTypes: map[string]FieldType{
+			"path": {
+				Type:      "string",
+				MinLength: new(1),
+				MaxLength: new(2048),
+			},
+			"append":             {Type: "bool", Nullable: true},
+			"rotation":           {Type: "object", Nullable: true},
+			"format":             {Type: "string", AllowedValues: []string{"json", "proto"}},
+			"encoding":           {Type: "string", Nullable: true},
+			"compression":        {Type: "string", AllowedValues: []string{"", "zstd"}, Nullable: true},
+			"compression_params": {Type: "object", Nullable: true},
+			// A duration string, or a bare number, which the collector reads as
+			// nanoseconds (a fraction is truncated). Existing CRs may carry either.
+			"flush_interval": {
+				Type:     "duration",
+				Pattern:  goDurationRE,
+				Nullable: true,
+			},
+			"group_by":              {Type: "object", Nullable: true},
+			"create_directory":      {Type: "bool", Nullable: true},
+			"directory_permissions": {Type: "string", Nullable: true},
+		},
+		FieldRules: map[string][]ValidationRule{
+			"flush_interval": {nonNegativeDurationRule()},
+		},
+		ConfigRules: []ConfigRule{
+			appendExcludesRotationRule(),
+			groupByPathRule(),
+			directoryPermissionsRule(),
+		},
+	},
 	"prometheusremotewrite": {
 		RequiredFields: []string{"endpoint"},
 		AllowedFields: []string{
@@ -1313,6 +1824,110 @@ var metricsExporterSchemas = map[string]ExporterSchema{
 			"endpoint": {secureEndpointRule()},
 		},
 	},
+}
+
+// appendExcludesRotationRule rejects append: true next to a rotation key. fileexporter
+// enables rotation whenever the key is present, null included, and refuses to start
+// with both set.
+func appendExcludesRotationRule() ConfigRule {
+	return ConfigRule{
+		Name: "append_excludes_rotation_check",
+		Validate: func(config map[string]any) error {
+			_, hasRotation := config["rotation"]
+			if appendEnabled, _ := config["append"].(bool); appendEnabled && hasRotation {
+				return errors.New("append and rotation cannot be set together; the rotation key enables rotation even when null")
+			}
+			return nil
+		},
+	}
+}
+
+// groupByPathRule mirrors fileexporter's check on an enabled group_by: the path is
+// split on the asterisk, so it needs exactly one and cannot begin with it.
+func groupByPathRule() ConfigRule {
+	return ConfigRule{
+		Name: "group_by_path_check",
+		Validate: func(config map[string]any) error {
+			groupBy, _ := config["group_by"].(map[string]any)
+			if enabled, _ := groupBy["enabled"].(bool); !enabled {
+				return nil
+			}
+			path, _ := config["path"].(string)
+			parts := strings.Split(path, "*")
+			if len(parts) != 2 {
+				return errors.New("path must contain exactly one * when group_by is enabled")
+			}
+			if parts[0] == "" {
+				return errors.New("path must not start with * when group_by is enabled")
+			}
+			return nil
+		},
+	}
+}
+
+// directoryPermissionsRule mirrors fileexporter's check: directory_permissions applies
+// only when create_directory is true, and must be an octal mode within 0777.
+func directoryPermissionsRule() ConfigRule {
+	return ConfigRule{
+		Name: "directory_permissions_check",
+		Validate: func(config map[string]any) error {
+			permissions, _ := config["directory_permissions"].(string)
+			if permissions == "" {
+				return nil
+			}
+			if create, _ := config["create_directory"].(bool); !create {
+				return errors.New("directory_permissions requires create_directory to be true")
+			}
+			mode, err := strconv.ParseInt(permissions, 8, 32)
+			if err != nil {
+				return fmt.Errorf("directory_permissions %q must be an octal mode such as \"0755\"", permissions)
+			}
+			if mode&0o777 != mode {
+				return fmt.Errorf("directory_permissions %q must be within 0777", permissions)
+			}
+			return nil
+		},
+	}
+}
+
+// nonNegativeDurationRule rejects a negative duration, as a string or a bare number
+// (nanoseconds). time.ParseDuration (and so goDurationRE) accepts negative strings but
+// the collector rejects them at startup. Zero stays valid.
+func nonNegativeDurationRule() ValidationRule {
+	return ValidationRule{
+		Name: "non_negative_duration_check",
+		Validate: func(_ string, value any) error {
+			negative := false
+			switch v := value.(type) {
+			case string:
+				// The pattern admits strings ParseDuration rejects for overflow, in
+				// either sign, so surface that error rather than treat them as valid.
+				d, err := time.ParseDuration(v)
+				if err != nil {
+					return err
+				}
+				negative = d < 0
+			case int:
+				negative = v < 0
+			case int32:
+				negative = v < 0
+			case int64:
+				negative = v < 0
+			case float64:
+				// mapstructure sets an integer-backed duration from a float by
+				// truncating toward zero, so -0.5 is 0 while 5.5 is 5ns. A value that
+				// does not fit an int64 has no such conversion and is refused.
+				if !(v >= -(1<<63) && v < 1<<63) {
+					return fmt.Errorf("duration %v is out of range", v)
+				}
+				negative = int64(v) < 0
+			}
+			if negative {
+				return errors.New("duration must not be negative")
+			}
+			return nil
+		},
+	}
 }
 
 func secureEndpointRule() ValidationRule {
@@ -1377,15 +1992,24 @@ func (s ExporterSchema) Validate(exporterName string, config map[string]any) err
 		}
 	}
 
+	for _, rule := range s.ConfigRules {
+		if err := rule.Validate(config); err != nil {
+			return fmt.Errorf("exporter '%s' failed rule '%s': %w", exporterName, rule.Name, err)
+		}
+	}
+
 	return nil
 }
 
 func validateFieldTypeAndConstraints(exporterName, field string, value any, fieldType FieldType) error {
+	if value == nil && fieldType.Nullable {
+		return nil
+	}
 	if err := validateFieldTypeStrict(value, fieldType.Type); err != nil {
 		return fmt.Errorf("exporter '%s' field '%s': %w", exporterName, field, err)
 	}
 
-	if str, ok := value.(string); ok && fieldType.Type == "string" {
+	if str, ok := value.(string); ok && (fieldType.Type == "string" || fieldType.Type == "duration") {
 		if fieldType.MinLength != nil && len(str) < *fieldType.MinLength {
 			return fmt.Errorf("exporter '%s' field '%s': minimum length %d, got %d",
 				exporterName, field, *fieldType.MinLength, len(str))
@@ -1412,6 +2036,12 @@ func validateFieldTypeStrict(value any, expectedType string) error {
 	case "string":
 		if _, ok := value.(string); !ok {
 			return fmt.Errorf("expected string, got %T", value)
+		}
+	case "duration":
+		switch value.(type) {
+		case string, int, int32, int64, float64:
+		default:
+			return fmt.Errorf("expected duration string or number, got %T", value)
 		}
 	case "int":
 		switch value.(type) {

@@ -7,8 +7,29 @@ metadata:
     app.kubernetes.io/part-of: data-science-observability
     platform.opendatahub.io/component: loki-usage-logs
 spec:
+{{- if .UsageLogsDiskQueue }}
+  # statefulset, not deployment: each replica queues on its own volume, and a restarted
+  # replica must find the volume it left. The mode of an OpenTelemetryCollector is
+  # immutable, so the reconciler recreates the CR when it differs.
+  mode: statefulset
+  volumeClaimTemplates:
+    - metadata:
+        name: usage-logs-queue
+      spec:
+        accessModes: [ReadWriteOnce]
+{{- if .UsageLogsDiskStorageClass }}
+        # Quoted so the value stays a single string scalar: a storage class
+        # name is a DNS subdomain, and an unquoted render could be parsed as
+        # another type or inject fields into the PVC.
+        storageClassName: {{ printf "%q" .UsageLogsDiskStorageClass }}
+{{- end }}
+        resources:
+          requests:
+            storage: {{ .UsageLogsDiskSize }}
+{{- else }}
   mode: deployment
-  replicas: {{.CollectorReplicas}}  
+{{- end }}
+  replicas: {{.CollectorReplicas}}
   resources:
     limits:
       cpu: {{.CollectorCPULimit}}
@@ -22,6 +43,10 @@ spec:
     - name: otlp-tls-certs
       mountPath: /etc/otel-collector/otlp-tls
       readOnly: true
+{{- if .UsageLogsDiskQueue }}
+    - name: usage-logs-queue
+      mountPath: /var/lib/otelcol/file_storage
+{{- end }}
 {{ if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}
     - name: usage-logs-remote-credential
       mountPath: /var/run/secrets/usage-logs-remote
@@ -46,6 +71,18 @@ spec:
     extensions:
       bearertokenauth:
         filename: /var/run/secrets/kubernetes.io/serviceaccount/token
+{{- if .UsageLogsDiskQueue }}
+      # One extension serves every exporter's queue; each queue gets its own namespace
+      # inside it. fsync makes an acknowledged record durable across a node crash, not
+      # only a process crash.
+      file_storage:
+        directory: /var/lib/otelcol/file_storage
+        create_directory: true
+        fsync: true
+        compaction:
+          on_rebound: true
+          directory: /var/lib/otelcol/file_storage
+{{- end }}
 {{- if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}
       # Authenticates the remote write. An exporter selects it with
       # auth: {authenticator: bearertokenauth/remote}. The local write above keeps
@@ -205,8 +242,13 @@ spec:
               - delete_key(resource.attributes, "cluster_name") 
               - delete_key(resource.attributes, "node_name")
 
-      # 7. Batch logs for optimal export performance
+{{- if or .UsageLogs .UsageLogsUnqueuedExporterNames }}
+      # 7. Batch logs for optimal export performance. The local best-effort pipeline
+      # and forwarding pipelines for exporters without a persistent queue use it.
+      # Disk-queued exporters batch in their queue instead: a processor batch is
+      # memory the sender was already told was delivered.
       batch: {}
+{{- end }}
 
 {{- if .UsageLogsAttributeNames }}
       # 8. Identity for records leaving the cluster. Runs after transform/cleanup,
@@ -248,7 +290,7 @@ spec:
 {{- end }}
 
     service:
-      extensions: [bearertokenauth{{ if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}, bearertokenauth/remote{{ end }}]
+      extensions: [bearertokenauth{{ if and .UsageLogsCredentialSecret .UsageLogsExporterNames }}, bearertokenauth/remote{{ end }}{{ if .UsageLogsDiskQueue }}, file_storage{{ end }}]
       telemetry:
         metrics:
           readers:
@@ -269,18 +311,33 @@ spec:
           exporters:
             - otlphttp/loki
 {{- end}}
-{{- if .UsageLogsExporterNames }}
-        # The forwarding write: a pipeline on the same receiver, alongside the local
-        # one above when storage is configured and alone when it is not. It repeats
-        # the enrichment chain rather than branching after it: the processors above
-        # are per-pipeline, and omitting them would drop log_type, which is one of
-        # the few attributes Loki promotes to an index label — the record would
-        # arrive and then be unfindable.
+{{- if .UsageLogsQueuedExporterNames }}
+        # The forwarding write for exporters with a persistent queue. It runs on the
+        # same receiver as the local pipeline and repeats the enrichment chain rather
+        # than branching after it: the processors above are per-pipeline, and
+        # omitting them would drop log_type, which is one of the few attributes Loki
+        # promotes to an index label — the record would arrive and then be
+        # unfindable. There is no batch processor: the queue batches after the
+        # record is on disk, and a processor batch is memory the sender was already
+        # told was delivered.
         logs/remote:
+          receivers: [otlp]
+          processors: [memory_limiter, resource, groupbyattrs/upstream_host, transform, k8sattributes, transform/gateway_k8sattributes, k8sattributes/upstream_pod, transform/upstream_pod_k8sattributes, transform/cleanup{{ if .UsageLogsAttributeNames }}, resource/usage_logs_remote{{ end }}, groupbyattrs/maas]
+          exporters:
+{{- range .UsageLogsQueuedExporterNames }}
+            - {{ . }}
+{{- end }}
+{{- end }}
+{{- if .UsageLogsUnqueuedExporterNames }}
+        # Exporters without a persistent queue (debug, file, kafka, and other types
+        # the operator has not verified) get the same enrichment, then a batch
+        # processor: with no queue to batch for them, this is where records are
+        # grouped for the destination.
+        logs/remote_unqueued:
           receivers: [otlp]
           processors: [memory_limiter, resource, groupbyattrs/upstream_host, transform, k8sattributes, transform/gateway_k8sattributes, k8sattributes/upstream_pod, transform/upstream_pod_k8sattributes, transform/cleanup{{ if .UsageLogsAttributeNames }}, resource/usage_logs_remote{{ end }}, groupbyattrs/maas, batch]
           exporters:
-{{- range .UsageLogsExporterNames }}
+{{- range .UsageLogsUnqueuedExporterNames }}
             - {{ . }}
 {{- end }}
 {{- end }}
